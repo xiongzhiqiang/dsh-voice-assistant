@@ -202,6 +202,33 @@ try {
 	check("识别流水可读（asrLog）", surface.hasAsrLog === true && surface.logLen >= 0, JSON.stringify(surface));
 	check("唤醒自检钩子可用（selfCheck）", surface.hasSelfCheck === true, JSON.stringify(surface));
 
+	// ── 「唤醒自检」按钮真的能用（点得动 + 有反馈）─────────────────────
+	// 这是把"唤不醒只有一个表现"这个黑洞堵掉的入口，坏了就等于没修。
+	await evaluate(`(() => { document.querySelector('.xfv-orb')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); return true; })()`);
+	await sleep(700);
+	const button = await evaluate(`(() => {
+		const el = document.querySelector('[data-xfv="self-check"]');
+		return JSON.stringify({ exists: el !== null, text: el?.textContent ?? "" });
+	})()`);
+	check("面板里有「唤醒自检」按钮", button.exists === true, JSON.stringify(button));
+
+	if (button.exists === true) {
+		await evaluate(`(() => { document.querySelector('[data-xfv="self-check"]').click(); return true; })()`);
+		// 录 3 秒 + 一次本地识别：给足 20 秒（首帧可能还要加载模型）。
+		let hint = "";
+		for (let i = 0; i < 40; i += 1) {
+			await sleep(500);
+			hint = await evaluate(`(() => {
+				const btn = document.querySelector('[data-xfv="self-check"]');
+				return btn?.parentElement?.querySelector('.xfv-asr-hint')?.textContent ?? "";
+			})()`);
+			if (typeof hint === "string" && hint !== "" && hint !== "点一下，说「小凤」" && !hint.includes("正在录")) break;
+		}
+		check("点自检后给了结果反馈（不再只有\"没反应\"）", typeof hint === "string" && hint !== "点一下，说「小凤」" && !hint.includes("正在录"), String(hint));
+	}
+	await evaluate(`(() => { document.querySelector('.xfv-panel .xfv-close')?.click(); return true; })()`);
+	await sleep(300);
+
 	check("无插件相关 JS 异常", consoleErrors.filter((e) => !e.includes("deepseek-account")).length === 0, JSON.stringify(consoleErrors.slice(0, 3)));
 } catch (error) {
 	check("探针执行无异常", false, String(error?.message ?? error));
