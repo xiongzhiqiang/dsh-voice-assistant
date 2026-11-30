@@ -49,6 +49,12 @@
           # 2026-11-25 用户确认改为固定本地 SenseVoice：
           # 断网也能识别，且不受浏览器 Web Speech 可用性影响。
           engine: 'sensevoice'
+          local:
+            enabled: true
+            # V2.4.3：短于此秒数的音频整段直推 decode，不再套宿主 Silero VAD。
+            # 浏览器侧已把「小凤」切成 0.5–0.9s 的片段，二次切句会把整段吞掉
+            # （一个 segment 都不吐 → 一次 decode 都没有 → 返回空文本）。
+            shortUtteranceSeconds: 3
           http:
             baseURL: ''
             apiKey: ''
