@@ -16,7 +16,7 @@ import { API_PREFIX } from "./constants.js";
 const FALLBACK = {
 	wake: { word: "小凤", aliases: ["小风", "晓凤", "小枫"], inlineCommand: true },
 	language: "zh-CN",
-	sleep: { idleTimeoutMs: 60000, keepWakeWord: false, chime: true },
+	sleep: { idleTimeoutMs: 60000, keepWakeWord: true, chime: true },
 	asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
 	tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1" },
 	polish: { enabled: true, style: "clean", timeoutMs: 8000, available: false, model: "" },

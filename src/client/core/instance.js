@@ -237,11 +237,41 @@ export function setController(controller) {
 				return { available: false, error: String(error?.message ?? error) };
 			}
 		},
-		/** 当前 ASR 偏好与生效引擎（真机验证 UI 选择持久化用）。 */
-		asr: () => ({
-			preference: controller.asrPreference ?? null,
-			engine: controller.getSnapshot().engine,
-		}),
+			/** 当前 ASR 偏好与生效引擎（真机验证 UI 选择持久化用）。 */
+			asr: () => ({
+				preference: controller.asrPreference ?? null,
+				engine: controller.getSnapshot().engine,
+			}),
+			/**
+			 * V2.4.2 唤醒链路诊断面（真机断言"接线对了没有"）。
+			 *
+			 * ⚠️ 名字必须是 `wakeInfo` 而不是 `wake`：`wake()` 是**手动唤醒
+			 * 动作钩子**（上面第 68 行），6 个既有冒烟/探针脚本都靠它把
+			 * off → standby → active。第一版我把诊断面也叫 `wake`，直接
+			 * 覆盖了动作钩子，结果所有脚本的"先唤醒"静默失效（拿回一个
+			 * 对象而不是执行唤醒）—— 这类覆盖不会报错，只会让断言假绿/假红。
+			 * 调试面新增字段一律先查同名。
+			 *
+			 * 纯单测只能证明 `findWake` / `HttpAsrEngine` 各自对，证不了
+			 * controller 有没有在状态迁移时真的把档位切过去 —— 而这次报障
+			 * 恰恰是「每一层单看都对，接起来唤不醒」。所以把这几个内部事实
+			 * 摊开给探针读：
+			 *   - `profile`：当前 VAD 档（wake / normal）；
+			 *   - `keepWakeWord`：休眠常听是否开着；
+			 *   - `wanted`：麦克风此刻是否开着；
+			 *   - `preference`：localStorage 里存的开关（null = 没选过）。
+			 */
+			wakeInfo: () => ({
+				status: controller.machine.get(),
+				profile: controller.engine?.profile ?? null,
+				keepWakeWord: controller.keepWakeWord,
+				engineWanted: controller.engine?.wanted ?? null,
+				preference: globalThis.localStorage?.getItem?.("xfv:v1:keep-wake-word") ?? null,
+				word: controller.config.wake.word,
+				aliases: controller.config.wake.aliases.slice(),
+			}),
+			/** 设置面板开关的透传（真机验证"关掉后休眠真关麦"）。 */
+			setKeepWakeWord: (value) => controller.setKeepWakeWord(value),
 			/**
 			 * 再探一次 dsh-ears（排障"时序竞争"用）。
 			 *

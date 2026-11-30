@@ -38,7 +38,11 @@ const messy = normalizeConfig({
 check("唤醒词去空白", messy.wake.word, "小凤");
 check("空语言兜底", messy.language, "zh-CN");
 check("休眠下界夹取", messy.sleep.idleTimeoutMs, 5000);
-check("字符串 true 不算真", messy.sleep.keepWakeWord, false);
+// V2.4.2 起默认 true；「字符串 true」仍不算布尔，落回**新默认值** true。
+// 再补一条显式 false，确认「用户能关掉」没被默认值吃掉。
+check("字符串 true 不算布尔（落回默认 true）", messy.sleep.keepWakeWord, true);
+check("显式 false 能关掉常听", normalizeConfig({ sleep: { keepWakeWord: false } }).sleep.keepWakeWord, false);
+check("默认常听唤醒词", empty.sleep.keepWakeWord, true);
 check("引擎大小写归一", messy.asr.engine, "http");
 check("语速上界夹取", messy.tts.rate, 2);
 check("风格非法兜底", messy.polish.style, "clean");

@@ -104,7 +104,8 @@ V1.8 常用项：
     language: 'zh-CN'
     sleep:
       idleTimeoutMs: 60000              # 静默多久休眠
-      keepWakeWord: false               # false=休眠真关麦（喊不醒，需点球/快捷键）
+      keepWakeWord: true                # true=休眠仍常听「小凤」（本地识别，默认）
+                                        # false=休眠真关麦（需点球/快捷键）
       chime: true                       # 唤醒/休眠提示音
     asr:
       engine: 'auto'                    # auto | ears | webspeech | http
@@ -236,8 +237,11 @@ persona / skills / label / description）需重启 DSH** —— 已建 agent 的
 
 - **说完不提交？** 默认要静音满 5 秒才算一轮结束，中途文字在涨但不发给模型是正常的；
   单击语音球可立即提交。
-- **喊「小凤」叫不醒？** 休眠默认真关麦（`keepWakeWord:false`），这是设计语义；
-  想随时喊醒就把它设为 `true`。
+- **喊「小凤」叫不醒？** V2.4.2 起休眠默认常听唤醒词（内置识别是本地推理，
+  音频只走 127.0.0.1）。先确认：① 首次要点一次语音球（浏览器要求用户手势才
+  给麦克风）；② 设置面板的「休眠常听唤醒词」没有被关掉；③ 识别方式不是
+  「未检测到」。若仍不行，看 V2.4.2 修的三处：短唤醒词不再被 VAD 当噪声丢、
+  繁体/同音写法能命中、休眠真能喊醒。想让休眠真关麦就把开关关掉。
 - **首次无反应？** 浏览器要求用户手势后才给麦克风/音频权限，先点一次语音球。
 - **识别报 `speech-network`？** 浏览器 Web Speech 连不上境外云端，见第 8 节换后端。
 - **侧栏会话全消失 / 新建不出来？** 别慌，数据通常完好。先跑
@@ -273,7 +277,7 @@ npm run probe:session-cmd -- "<带 token 的 URL>"   # 语音会话命令
 # 1) 取 token（按 mtime 取最新日志里的 token）
 # 2) GET /?token=xxx → 303 + Set-Cookie
 # 3) 带 cookie 访问：/plugins/dsh-voice-assistant/api/health
-#    期望：HTTP 200、version=2.4.1、ok=true、problems=[]、asrLocal.native 两项为 true
+#    期望：HTTP 200、version=2.4.2、ok=true、problems=[]、asrLocal.native 两项为 true
 ```
 
 ---
@@ -372,7 +376,7 @@ asr:
 
 ## 9. 版本
 
-`2.4.1` · MIT License · 详细变更与历史踩坑见 [README.md](./README.md)。
+`2.4.2` · MIT License · 详细变更与历史踩坑见 [README.md](./README.md)。
 
 V2.4（本版）回到 V2.2 基线做了四件事：面板顶部防溢出（关闭按钮不再被内容顶出
 视口）、专家桌宠放大一倍、会话按任务名命名（不再叫「默认会话」）、**会话状态机**

@@ -1,7 +1,8 @@
 /** 客户端纯逻辑自检：状态机、唤醒词、播报文本。不需要浏览器。 */
 import { STATES, EVENTS } from "../src/client/core/constants.js";
 import { nextState, VoiceMachine } from "../src/client/core/machine.js";
-import { findWake, normalizeWithMap } from "../src/client/core/wakeword.js";
+import { findWake, normalizeWithMap, phoneticKey } from "../src/client/core/wakeword.js";
+import { readWakePreference, writeWakePreference, WAKE_PREFERENCE_KEY } from "../src/client/core/wake-preference.js";
 import { assistantTextOf, splitForSpeech, stripForSpeech, textFromContent } from "../src/client/core/text.js";
 import { QuestionBridge } from "../src/client/core/questions.js";
 
@@ -112,6 +113,43 @@ const norm = normalizeWithMap("小 凤，A1");
 check("归一化", norm.normalized, "小凤a1");
 check("下标映射长度一致", norm.map.length, norm.normalized.length);
 check("映射指回原文", "小 凤，A1"[norm.map[0]], "小");
+
+// ── V2.4.2 读音等价容错（真机诊断：SenseVoice 把「小凤」写成繁体/同音字）──
+//
+// 这批复现的是真浏览器探针里**全部唤不醒**的写法，逐条钉住 hit / via /
+// rest 三个产出字段 —— 只断言 hit 的话，rest 把原文吃掉的回归照样能过。
+const fuzzyWake = { ...wake, fuzzy: true };
+check("音节归一：小凤与晓峰同 key", phoneticKey("小凤"), phoneticKey("晓峰"));
+check("繁体「小鳳」命中（fuzzy）", findWake("小鳳", fuzzyWake).via, "homophone");
+check("繁体「小鳳」rest 为空", findWake("小鳳", fuzzyWake).rest, "");
+for (const variant of ["晓峰", "小锋", "小奉", "小缝", "小蜂", "小封", "曉鳳", "小峯", "小鋒", "小鳯"]) {
+	check(`同音变体「${variant}」命中`, findWake(variant, fuzzyWake).hit, true);
+}
+check("带语气词「小凤啊」走精确路径", findWake("小凤啊", fuzzyWake).via, "literal");
+check("fuzzy 关闭时繁体不命中（active 态不剥正文）", findWake("小鳳", wake).hit, false);
+// 两道防误唤醒闸：整段长度 > 唤醒词长度+1 一律不走 fuzzy。
+check("「小缝纫机」不被误唤醒", findWake("小缝纫机", fuzzyWake).hit, false);
+check("「校风建设」不走 fuzzy（别名精确匹配另算）", findWake("校风建设", { ...fuzzyWake, aliases: [] }).hit, false);
+check("「今天天气怎么样」不被误唤醒", findWake("今天天气怎么样", fuzzyWake).hit, false);
+check("拼音混写「晓feng」不被误唤醒", findWake("晓feng", fuzzyWake).hit, false);
+check("未命中时 via 为空串", findWake("今天天气怎么样", fuzzyWake).via, "");
+check("精确匹配优先于 fuzzy（小凤走 literal）", findWake("小凤", fuzzyWake).via, "literal");
+
+// ── V2.4.2 休眠常听开关的三态持久化（null = 没选过，用配置默认）────────
+const memStore = (() => {
+	const map = new Map();
+	return {
+		getItem: (key) => (map.has(key) ? map.get(key) : null),
+		setItem: (key, value) => map.set(key, String(value)),
+	};
+})();
+check("没存过时返回 null（不擅自替用户决定）", readWakePreference(memStore), null);
+check("写入 true 可读回", writeWakePreference(true, memStore), true);
+check("刷新后仍是 true", readWakePreference(memStore), true);
+check("关掉后刷新仍是 false（默认值顶不回来）", (writeWakePreference(false, memStore), readWakePreference(memStore)), false);
+check("存储的 key 与 xfv:v1 同族", WAKE_PREFERENCE_KEY.startsWith("xfv:v1:"), true);
+check("坏数据当作没选过", readWakePreference({ getItem: () => "maybe" }), null);
+check("存储抛错时降级为没选过", readWakePreference({ getItem: () => { throw new Error("denied"); } }), null);
 
 // ── 播报文本 ──────────────────────────────────────────────────────────
 check("去加粗标记", stripForSpeech("**重要**：先备份"), "重要：先备份");

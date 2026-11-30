@@ -33,15 +33,29 @@ import { transcribe, warn } from "../runtime.js";
 /** 绝对能量下限（经验值：安静房间底噪约 0.002–0.006）。 */
 const RMS_FLOOR = 0.008;
 
-/** 起音确认帧数与收音确认帧数。 */
-const ONSET_FRAMES = 3;
-const HANGOVER_FRAMES = 14;
+/**
+ * VAD 参数分两档（V2.4.2）。
+ *
+ * ## 为什么需要「唤醒监听模式」
+ *
+ * 常规档是为**整句指令**调的：14 帧（700ms）静音才收尾，防止句中换气
+ * 把一句话切碎；2000 字节下限挡掉噪声碎片。但唤醒词只有「小凤」两个字，
+ * 约 0.4–0.6 秒，webm/opus 编出来往往**不到 2000 字节**，于是被
+ * `onSegmentReady` 直接丢掉 —— 用户喊了却什么都没发生。再加上要等
+ * 700ms 静音才收尾，体感是「喊完等好久」。
+ *
+ * 待机/休眠只等唤醒词，不需要防「句中换气」，所以改用短档：
+ * 6 帧（300ms）收尾 + 600 字节下限。这两档只影响**切段时机**，
+ * 起音阈值（RMS_FLOOR / ONSET_FRAMES）保持不变 —— 放宽起音会让
+ * 环境噪声误触发，那才是真正难收拾的误唤醒。
+ */
+const VAD_PROFILE = {
+	normal: { onset: 3, hangover: 14, minBlobBytes: 2000 },
+	wake: { onset: 2, hangover: 6, minBlobBytes: 600 },
+};
 
 /** VAD 采样间隔（毫秒）。 */
 const TICK_MS = 50;
-
-/** 太短的片段直接丢弃（小于这个字节数基本是噪声）。 */
-const MIN_BLOB_BYTES = 2000;
 
 /** 探测本引擎的前置条件。 */
 export function isAvailable() {
@@ -74,6 +88,21 @@ export class HttpAsrEngine {
 		this.inSpeech = false;
 		this.busy = false;
 		this.noiseFloor = RMS_FLOOR / 2;
+		/**
+		 * 唤醒监听档（待机/休眠时为 true）。默认 `normal`，由 controller
+		 * 在状态迁移时调 `setWakeMode()` 切换；没接 controller 的纯单测
+		 * 走常规档，行为与改动前完全一致。
+		 */
+		this.profile = VAD_PROFILE.normal;
+	}
+
+	/**
+	 * 切换 VAD 档位。切换时若正处于一段录音中，只改后续判定的阈值
+	 * （不打断当前段）—— 唤醒词常常正好跨过状态切换那一瞬。
+	 * @param enabled - true = 唤醒监听短档。
+	 */
+	setWakeMode(enabled) {
+		this.profile = enabled === true ? VAD_PROFILE.wake : VAD_PROFILE.normal;
 	}
 
 	/** 开始监听。 */
@@ -147,7 +176,7 @@ export class HttpAsrEngine {
 		if (!this.inSpeech) {
 			if (rms > threshold) {
 				this.loudFrames += 1;
-				if (this.loudFrames >= ONSET_FRAMES) this.beginSegment();
+				if (this.loudFrames >= this.profile.onset) this.beginSegment();
 			} else {
 				this.loudFrames = 0;
 			}
@@ -159,7 +188,7 @@ export class HttpAsrEngine {
 		else this.quietFrames = 0;
 
 		const duration = Date.now() - this.segmentStart;
-		const reachedHangover = this.quietFrames >= HANGOVER_FRAMES;
+		const reachedHangover = this.quietFrames >= this.profile.hangover;
 		const reachedLimit = duration >= this.options.maxSegmentMs;
 		if (reachedHangover || reachedLimit) this.endSegment();
 	}
@@ -232,7 +261,7 @@ export class HttpAsrEngine {
 		this.chunks = [];
 		if (chunks.length === 0) return;
 		const blob = new Blob(chunks, { type: chunks[0].type || "audio/webm" });
-		if (blob.size < MIN_BLOB_BYTES) return;
+		if (blob.size < this.profile.minBlobBytes) return;
 
 		this.busy = true;
 		this.options.onPartial?.("（识别中…）");

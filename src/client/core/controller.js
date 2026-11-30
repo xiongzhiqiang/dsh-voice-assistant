@@ -67,6 +67,7 @@ import { HttpAsrEngine, isAvailable as httpAsrAvailable } from "./engines/http.j
 import { makeEarsRecognizer, probeEars } from "./engines/ears.js";
 import { makeSpeechRecognizer, probeSpeech, SPEECH_LANGUAGES } from "./engines/speech.js";
 import { readPreference, writePreference, normalizePreference } from "./asr-preference.js";
+import { readWakePreference, writeWakePreference } from "./wake-preference.js";
 
 /** 通知在界面上停留的时长（毫秒）。 */
 const NOTICE_TTL_MS = 4200;
@@ -110,6 +111,13 @@ export class VoiceController {
 		if (this.asrPreference.manual === true) {
 			// 用户选过 sensevoice 时语言一并带过来；其它引擎语言不影响。
 			this.config = { ...this.config, asr: { ...this.config.asr, engine: this.asrPreference.engine } };
+		}
+
+		// V2.4.2：休眠常听开关。用户在设置面板选过就覆盖配置值（刷新保留），
+		// 没选过用配置的默认值（true）。必须在 machine/engine 之前读好。
+		const savedKeepWake = readWakePreference();
+		if (savedKeepWake !== null) {
+			this.config = { ...this.config, sleep: { ...this.config.sleep, keepWakeWord: savedKeepWake } };
 		}
 
 		this.machine = new VoiceMachine(STATES.OFF);
@@ -893,12 +901,25 @@ export class VoiceController {
 		// 每迁一次就换代：在途的识别/播报回调据此自废，避免跨代串台。
 		this.generation += 1;
 
+		// V2.4.2：待机与「常听唤醒词的休眠」都用短档 VAD（300ms 收尾 /
+		// 600 字节下限），让两个字的「小凤」尽快成段、不被当噪声丢掉；
+		// active / thinking / speaking 恢复常规档，避免把整句指令切碎。
+		// Web Speech 引擎没有这个方法，用可选调用兼容。
+		const wakeListening = to === STATES.STANDBY || (to === STATES.SLEEPING && this.keepWakeWord);
+		this.engine.setWakeMode?.(wakeListening);
+
 		if (to === STATES.SLEEPING) {
 			clearTimeout(this.idleTimer);
 			this.idleTimer = null;
 			clearTimeout(this.echoTimer);
 			this.echoTimer = null;
-			this.engine.stop();
+			if (this.keepWakeWord) {
+				// 常听唤醒词：麦克风保持开启，只是继续以短档 VAD 监听。
+				// 唤醒判定在 handleFinal 的 SLEEPING 分支里（SLEEPING + WAKE → ACTIVE）。
+				if (!this.engine.wanted) this.engine.start();
+			} else {
+				this.engine.stop();
+			}
 			// 休眠时丢弃未提交的片段：用户已经离开了，攒着的话下次唤醒
 			// 会被当成新指令一起提交（"你十分钟前说的话又发了一遍"）。
 			this.turnGate.reset();
@@ -1082,7 +1103,10 @@ export class VoiceController {
 		// 回声过滤必须放在最前：待机时的回声虽然不提交，但它可能**含唤醒词**
 		// （助手念"小凤…"时），会把机器从待机唤醒 —— 那就等于自己喊自己。
 		if (this.config.turn?.echoGuard !== false && this.echoGuard.check(text_).echo) return;
-		if (status === STATES.STANDBY) {
+		if (status === STATES.STANDBY || status === STATES.SLEEPING) {
+			// 休眠常听唤醒词时（keepWakeWord），中间结果与待机同样处理。
+			// 注意：内置 ASR 的「中间结果」目前只是「（识别中…）」占位符，
+			// 不会命中；这条分支主要为 Web Speech 这类真·流式引擎留着。
 			const hit = findWake(text_, this.wakeOptions());
 			if (hit.hit) {
 				this.chime("wake");
@@ -1136,9 +1160,15 @@ export class VoiceController {
 			}
 		}
 
-		if (status === STATES.STANDBY) {
+		if (status === STATES.STANDBY || status === STATES.SLEEPING) {
+			// V2.4.2：休眠默认常听唤醒词（keepWakeWord），所以 sleeping 与
+			// standby 走同一条判定。SLEEPING + WAKE → ACTIVE 在状态机里已有。
+			//
+			// 内置 ASR 没有实时中间结果，唤醒就落在**这一段最终结果**上：
+			// VAD 短档（300ms 收尾 / 600 字节下限）保证「小凤」两个字不会
+			// 被当作噪声碎片丢掉，也不必等 700ms 才收尾。
 			const hit = findWake(content, this.wakeOptions());
-			if (!hit.hit) return; // 待机时的日常说话不理会。
+			if (!hit.hit) return; // 待机/休眠时的日常说话不理会。
 			this.chime("wake");
 			this.machine.send(EVENTS.WAKE);
 			// 唤醒词后面带的内容同样进轮次门槛：用户可能还要接着说。
@@ -1177,8 +1207,8 @@ export class VoiceController {
 			if (accepted) this.notice("已插话纠偏。", "info");
 			return;
 		}
-		// speaking / sleeping 期间到达的最终结果一律丢弃：
-		// 那是上一代识别器的残留，处理它会造成重复提交。
+		// speaking 期间到达的最终结果一律丢弃：那是上一代识别器的残留，
+		// 处理它会造成重复提交。（sleeping 已在上面单独处理唤醒词。）
 	}
 
 	/**
@@ -1236,13 +1266,57 @@ export class VoiceController {
 		return true;
 	}
 
-	/** 唤醒匹配参数。 */
+	/**
+	 * 唤醒匹配参数。
+	 *
+	 * `fuzzy`（读音等价容错）**只在待机/休眠态开**：那两个状态等的就是
+	 * 唤醒词，识别器把「小凤」写成「小鳳」「晓峰」时也该唤醒；而 `active`
+	 * 里调 `findWake` 是为了剥掉正文里可能带的前缀，此时若开 fuzzy，
+	 * 会把「小缝纫机」这类正常中文当成唤醒词切掉 —— 那是帮倒忙。
+	 */
 	wakeOptions() {
+		const status = this.machine.get();
 		return {
 			word: this.config.wake.word,
 			aliases: this.config.wake.aliases,
 			inline: this.config.wake.inlineCommand,
+			fuzzy: status === STATES.STANDBY || status === STATES.SLEEPING,
 		};
+	}
+
+	/** 休眠时是否保持唤醒词监听（默认 true，见 config / wake-preference）。 */
+	get keepWakeWord() {
+		return this.config.sleep?.keepWakeWord !== false;
+	}
+
+	/**
+	 * 设置面板开关：改「休眠常听唤醒词」并立刻生效。
+	 *
+	 * 立刻生效是必需的 —— 用户关掉时若正处休眠，麦克风应该**当场**关掉；
+	 * 反之打开时当场开麦。只改配置不碰设备的话，要等下一次休眠才生效，
+	 * 界面上看着像开关没反应。
+	 *
+	 * @param value - true/false。
+	 * @returns 实际生效的值。
+	 */
+	setKeepWakeWord(value) {
+		const next = writeWakePreference(value === true);
+		this.config = { ...this.config, sleep: { ...this.config.sleep, keepWakeWord: next } };
+		const status = this.machine.get();
+		if (status === STATES.SLEEPING) {
+			if (next) {
+				this.engine.setWakeMode?.(true);
+				if (!this.engine.wanted) this.engine.start();
+			} else {
+				this.engine.setWakeMode?.(false);
+				this.engine.stop();
+			}
+		} else if (status === STATES.STANDBY) {
+			this.engine.setWakeMode?.(true);
+		}
+		// 广播一次让面板的勾选状态跟着变（纯 config 变更不会触发重渲染）。
+		this.patch({ keepWakeWordAt: Date.now() });
+		return next;
 	}
 
 	/**

@@ -7,7 +7,7 @@
 一个 DSH bundle 插件：宿主半（配置 / 润色 / 路由 / worker 专家 / **专家技能** /
 **委托中枢** / **互动中枢** / 语音代理）+ 客户端半（浮层 / 状态机 / 唤醒 / 播报）。
 
-版本：`2.4.1`（V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
+版本：`2.4.2`（V2.4.2 = 修「喊小凤唤不醒」：短唤醒词不再被 VAD 丢弃、繁体/同音写法能命中、休眠真能喊醒；V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
 
 > **新用户请先看 [INSTALL.md](./INSTALL.md)** —— 独立的安装与使用说明（前置要求、
 > 安装、配置、语音/专家/会话命令、验证、卸载、识别后端）。本 README 偏设计原理与历史踩坑。
@@ -557,11 +557,11 @@ frontmatter 需要 `name`（小写+连字符）与 `description`；正文就是�
 
 | 需求 | 实现 | 关键代码 |
 |---|---|---|
-| 1. 一直在线待机，语音提示「小凤」唤醒 | `standby` 状态常开麦克风；中间结果（partial）里做**同音归一词匹配**，命中即响上行提示音并进 `active`。别名表覆盖 小风/晓凤/小枫/小丰/小峰/校风 | `core/wakeword.js`、`core/machine.js` |
+| 1. 一直在线待机，语音提示「小凤」唤醒 | `standby` 常开麦克风，识别结果做**同音归一匹配**（别名表 + V2.4.2 的读音等价表），命中即响提示音并进 `active`。⚠️ V2.1 起内置 ASR 没有实时中间结果，`onPartial` 只发占位符，唤醒实际落在 `handleFinal`；Web Speech 那条快速路径才吃 partial | `core/wakeword.js`、`core/machine.js`、`core/controller.js` |
 | 2. 语音转录润色 | 转录先到宿主 `/api/polish`，复用 DSH 当前默认模型（本机是 `deepseek/deepseek-flash`）做"只改表达不改意图"的校对；模型不可用时**降级为规则清理**（去口癖、合并复读、补句号），绝不空转 | `lib/polish.js` |
 | 3. 语音进行 session 轮对话 | 首次使用时自建「小凤语音会话」并 `retain` 住，指令直接 `prompt` 进去；订阅该会话事件流，`turn/end` 取最后一条 assistant 文本作为回答。多轮天然成立（同一会话上下文） | `core/session.js` |
 | 4. 语音回答与播报 | 回答先按 Markdown 清洗（去代码块/链接/表格线，跳过推理块），再按句切分逐句播；引擎可选系统语音或上游 TTS | `core/text.js`、`core/tts.js` |
-| 5. 静默 1 分钟休眠；提示音/agent 消息唤醒后播报 | 进入 `active` 即武装 60s 计时，到点进 `sleeping` 并**释放麦克风**；休眠中收到 `turn/end` → 响提示音 → 直接进 `speaking` 播报 → **播完回 `active`（正在听）**，接着说话即可。手动唤醒走 点击/`Alt+Shift+V` | `core/controller.js`、`core/machine.js` |
+| 5. 静默 1 分钟休眠；提示音/agent 消息唤醒后播报 | 进入 `active` 即武装 60s 计时，到点进 `sleeping`；休眠中收到 `turn/end` → 响提示音 → 直接进 `speaking` 播报 → **播完回 `active`（正在听）**，接着说话即可。手动唤醒走 点击/`Alt+Shift+V`。**V2.4.2 起休眠默认常听唤醒词**（麦克风不关、只做本地识别），喊「小凤」可直接唤醒；关掉开关才释放麦克风 | `core/controller.js`、`core/machine.js` |
 | **6. 声音停止满 5 秒才算一轮说完** | 识别片段先经 `TurnGate` 攒成整轮，静音满 `turn.silenceMs`（默认 5s）才提交一次；单击语音球＝立即提交；连续说话由 `turn.maxTurnMs`（5min）兜底 | `core/turn.js`、`core/controller.js` |
 | **7. 不把模型输出/环境音回灌模型** | 播报后延迟 `ECHO_GUARD_MS` 再开麦切断声学回环；再把助手说过的话归一化后做**双向包含**比对，识别到的回声直接丢弃；思考中默认关麦 | `core/echo.js`、`core/controller.js` |
 | **8. 说话时是「播报中」而非「思考中」；说完回「正在听」继续接收语音** | 回答落地即 `thinking → speaking`；播完 `speaking → active`（**正在听**，接着说话即可，不必再喊唤醒词），静默满 60s 才休眠。用户单击打断＝同样进听写 | `core/machine.js`、`core/controller.js` |
@@ -569,6 +569,7 @@ frontmatter 需要 `name`（小写+连字符）与 `description`；正文就是�
 | **10. 记忆是全局记忆** | `systemPrompt.section()` 的作用域取**调用时服务所在的 ctx**。插件 `apply(ctx)` 拿到的是根 ctx，在那里注册即**对 DSH 全部会话生效** —— 与 `agent.persona`（挂在 agent 作用域、只对常驻这一只生效）的区别就在这一层。默认关闭（往全局提示注入文字有 token 代价，必须显式开） | `lib/identity.js` 的 `registerGlobalMemory`、`lib/config.js` 的 `memory` 块 |
 | **11. 跨会话：可切换 / 可新建 / 可派任务** | 面板「语音去向」显示当前指令进哪个会话；「切换会话…」列出可投喂的目标（过滤 `subagent` 与 `blank`）；「新建会话」开一个新会话并把指令切过去；「回到常驻助手」是回家路。切换时**必须重建整条订阅链**（重置 `cursor` 与 `floorTime`），否则新会话的历史会被当成新事件念出来 | `core/session.js` 的 `listTargets`/`switchTo`/`createAndSwitch`/`switchToPersistent`、`core/controller.js`、`ui/Orb.js` |
 | **12. 提问旁听 + 语音作答**（**只做「模型提问」，不碰「工具审批」**） | 主路径读**原始会话事件流**的 `tool/call`（不受投影的 `timed` 闸门限制），发现 `ask_user_question` 就响提示音 + 念问题 + 念选项；用户说的下一轮发言先按选项/序号匹配，命中即走 `remote.userQuestions.answer` 提交。匹配不上**绝不猜**，交回指令路径。工具审批**明确不做**（放行的是有副作用的操作，语音误听会造成真实损害）。详见下方「提问应答」一节 | `core/questions.js`、`core/session.js` 的 `onQuestionCall`、`core/controller.js` 的 `handleQuestion`/`tryAnswerQuestion` |
+| **13. V2.4.2：喊「小凤」真的能唤醒** | 三层各修一处：① `HttpAsrEngine` 加**唤醒监听档**（待机/休眠用 300ms 收尾 + 600 字节下限，短促两个字不再被 VAD 当噪声丢），切到 `active` 恢复常规档防切碎整句；② `wakeword.js` 加**读音等价表**（小鳳/晓峰/小锋/… 与「小凤」同 key），仅在待机/休眠且整段长度 ≤ 唤醒词+1 时启用防误唤醒；③ `keepWakeWord` 从死配置变成真生效（休眠不关麦、`handleFinal` 加 SLEEPING 分支），默认 true，设置面板可关且落 localStorage | `core/engines/http.js`、`core/wakeword.js`、`core/wake-preference.js`、`core/controller.js`、`ui/Orb.js` |
 
 ### 需求 12：提问应答的两条来源与一条边界
 
@@ -792,7 +793,7 @@ dsh plugin --profile web add "$PWD"
       inlineCommand: true        # 允许"小凤，帮我看下"一句话唤醒+下指令
     sleep:
       idleTimeoutMs: 60000       # 一轮对话后静默多久进入休眠
-      keepWakeWord: false        # true = 休眠时仍监听唤醒词（麦克风常开）
+      keepWakeWord: true         # V2.4.2 默认；休眠仍监听唤醒词（本地识别）
       chime: true                # 唤醒/休眠提示音
     asr:
       engine: auto               # auto | ears | webspeech | http
@@ -888,9 +889,17 @@ dsh plugin --profile web add "$PWD"
 > **首次必须点一次**：浏览器要求用户手势之后才给麦克风和音频输出许可。
 > 插件不会在加载时自动申请（自动申请会被静默拒绝，反而看不出原因）。
 
-> **休眠 ≠ 坏掉**：默认 `keepWakeWord: false`，休眠时麦克风是**真的关掉**的，
-> 所以喊「小凤」叫不醒它 —— 这是"休眠"该有的语义。要它随时能喊醒，
-> 把 `sleep.keepWakeWord` 设成 `true`。
+> **V2.4.2 起休眠也会常听唤醒词**：默认 `keepWakeWord: true`，休眠时麦克风
+> 保持开启、只在本机做唤醒词识别（内置 SenseVoice/Whisper 是本地推理，音频
+> 只走 `127.0.0.1`，不上传云端），所以喊「小凤」随时能叫醒它。
+> 浏览器会常亮录音指示灯；想让休眠真正释放麦克风，在设置面板关掉
+> 「休眠常听唤醒词」，或把 `sleep.keepWakeWord` 设成 `false`（开关选择会
+> 落在 localStorage，优先于配置、刷新保留）。
+>
+> 在此之前的版本里这个配置是**死配置** —— 文档说设 true 就能随时喊醒，
+> 控制器里却从没引用它，休眠无条件关麦，V2.1 内置 ASR 又拿掉了实时中间
+> 结果，于是「喊小凤没反应」成了最常见的报障。V2.4.2 一并修了三处：
+> 唤醒词短片段不再被 VAD 当噪声丢掉、繁体/同音写法能命中、休眠真能喊醒。
 
 ---
 

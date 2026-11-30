@@ -660,6 +660,34 @@ function AsrSection(props) {
 }
 
 /**
+ * 「休眠常听唤醒词」开关（V2.4.2）。
+ *
+ * 不持有 React state：真相在 `controller.config.sleep.keepWakeWord`，
+ * `setKeepWakeWord()` 会 patch 一个字段触发重渲染；多存一份 state 只会漂移。
+ * 与 AsrSection 一样用 `h(Section, …)` 挂载，不能在 renderPanel 里直接调用。
+ *
+ * @param props - `{ controller, snapshot }`。
+ */
+function KeepWakeSection(props) {
+	const { controller, snapshot } = props;
+	void snapshot.keepWakeWordAt; // 读它，确保开关变更后面板会重渲染
+	const on = controller.keepWakeWord !== false;
+	return h(
+		"label",
+		{ className: "xfv-asr-row", title: "关闭后休眠会释放麦克风，需点语音球或快捷键唤醒" },
+		h("span", { className: "xfv-asr-label" }, "休眠常听唤醒词"),
+		h("input", {
+			type: "checkbox",
+			className: "xfv-check",
+			checked: on,
+			"data-xfv": "keep-wake-toggle",
+			onChange: (event) => controller.setKeepWakeWord(event.target.checked),
+		}),
+		h("span", { className: "xfv-asr-hint" }, on ? "喊「小凤」随时唤醒（本地识别）" : "休眠时释放麦克风"),
+	);
+}
+
+/**
  * 渲染设置/状态面板。
  * @param controller - 语音控制器。
  * @param snapshot - 当前快照。
@@ -713,6 +741,11 @@ function renderPanel(controller, snapshot, onClose) {
 				: "已关闭",
 		),
 		row("休眠", `${Math.round(controller.config.sleep.idleTimeoutMs / 1000)} 秒无语音（播报完也按这个计时）`),
+		// V2.4.2：休眠常听唤醒词的开关。默认开（内置识别是本地推理，音频
+		// 只走 127.0.0.1，不上传云端），关掉后休眠真正释放麦克风。
+		// 用独立组件挂载而不是直接调函数：与 AsrSection 同理，避免面板开合
+		// 时 hook 数量变化打崩浮层。
+		h(KeepWakeSection, { controller, snapshot }),
 		// V1.3 委托汇报：派单期间显示"处理中"，完成后这里留最近一条要点。
 		// 只看"专家路由"会以为派完单就没下文了 —— 用户需要一条可见的回执。
 		row(

@@ -261,6 +261,16 @@ function css(accent) {
 \tfont-family: inherit;
 }
 .xfv-select:hover { border-color: var(--xfv-accent); }
+/* V2.4.2 休眠常听开关：checkbox 与一行说明文字共存，说明文字要能吃掉剩余宽度 */
+.xfv-check {
+	pointer-events: auto;
+	width: 15px;
+	height: 15px;
+	flex: 0 0 auto;
+	accent-color: var(--xfv-accent);
+	cursor: pointer;
+}
+.xfv-asr-hint { color: var(--xfv-sub); font-size: 11px; flex: 1; min-width: 0; text-align: right; }
 
 .xfv-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .xfv-btn {
