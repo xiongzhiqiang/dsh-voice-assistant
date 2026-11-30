@@ -582,15 +582,60 @@ function shortPath(cwd) {
 }
 
 /**
- * 识别方式选择区（用户自主选引擎 / 语言）。
+ * 「唤醒自检」行（V2.4.4）。
  *
- * ## 为什么是独立组件
+ * 为什么要有：待机时识别结果**完全不显示**，所以"唤不醒"在界面上永远只有
+ * 一个表现：没反应。但它至少对应三种原因 —— 音频没录到、被 VAD 字节下限
+ * 丢掉、识别成别的字。点一下按钮录 3 秒，把**模型实际听到的原文**显示出来，
+ * 三种原因立刻分得清，用户也不必再来回描述"喊了没用"。
  *
- * 与 `SessionsSection` 同理：这里有 `useState`，必须提成真正的组件，
- * 由 `renderPanel` 用 `h(AsrSection, …)` 挂载。若在 renderPanel 里直接调
- * 函数，面板开合会让 hook 数量变化 → React error #310 → 浮层崩、球消失。
- *
- * ## 即时切换
+ * 用 `useState` 管忙碌态是安全的：这是独立组件，hook 顺序固定
+ * （不能在 `renderPanel` 里直接调用带 hook 的组件，见 KeepWakeSection 注释）。
+ */
+function SelfCheckRow(props) {
+	const { controller, snapshot } = props;
+	void snapshot.selfCheckAt; // 读它，确保自检结束后本行会重渲染
+	const [busy, setBusy] = React.useState(false);
+	const result = controller.selfCheck ?? null;
+
+	const onClick = React.useCallback(async () => {
+		setBusy(true);
+		try {
+			await controller.selfCheckWake(3000);
+		} finally {
+			setBusy(false);
+		}
+	}, [controller]);
+
+	let hint = "点一下，说「小凤」";
+	if (busy) hint = "正在录 3 秒…";
+	else if (result) {
+		if (result.ok === false) hint = `失败：${result.error}`;
+		else if (result.hit) hint = `✓ 听到「${result.text}」`;
+		else hint = `听到「${result.text === "" ? "（空）" : result.text}」，未命中`;
+	}
+
+	return h(
+		"div",
+		{ className: "xfv-asr-row", title: "录 3 秒做一次识别，显示模型实际听到的原文" },
+		h("span", { className: "xfv-asr-label" }, "唤醒自检"),
+		h(
+			"button",
+			{
+				type: "button",
+				className: "xfv-mini-btn",
+				"data-xfv": "self-check",
+				disabled: busy,
+				onClick,
+			},
+			busy ? "录制中…" : "开始自检",
+		),
+		h("span", { className: "xfv-asr-hint" }, hint),
+	);
+}
+
+/**
+ * 识别方式 / 语言 / 自检（设置面板的 ASR 段）。
  *
  * `onChange` 直接调 `controller.selectAsr()` —— 它一次性完成"改偏好 +
  * 落 localStorage + 换引擎 + 广播"，界面上的「识别」行会立刻跟着变。
@@ -656,6 +701,7 @@ function AsrSection(props) {
 					),
 				)
 			: null,
+		h(SelfCheckRow, { controller, snapshot }),
 	);
 }
 

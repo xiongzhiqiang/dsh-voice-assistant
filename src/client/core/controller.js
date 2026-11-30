@@ -68,6 +68,7 @@ import { makeEarsRecognizer, probeEars } from "./engines/ears.js";
 import { makeSpeechRecognizer, probeSpeech, SPEECH_LANGUAGES } from "./engines/speech.js";
 import { readPreference, writePreference, normalizePreference } from "./asr-preference.js";
 import { readWakePreference, writeWakePreference } from "./wake-preference.js";
+import { listeningPolicy, applyListeningPolicy } from "./listen-policy.js";
 
 /** 通知在界面上停留的时长（毫秒）。 */
 const NOTICE_TTL_MS = 4200;
@@ -409,6 +410,18 @@ export class VoiceController {
 		this.awaitingFirstUtterance = false;
 		/** 最近几次错误的调用来源（排障"念出来了却又报错"这种矛盾态）。 */
 		this.failLog = [];
+		/**
+		 * 每段音频的识别流水（V2.4.4，只读诊断线，最多 20 条）。
+		 *
+		 * 待机时的识别结果**完全不显示**：没命中唤醒词就等于"什么都没发生"，
+		 * 用户只能反馈"唤不醒"，而排查要区分三种完全不同的原因 ——
+		 * ① 这段根本没录到（没有条目）；② 录到了但被字节下限丢掉（dropped）；
+		 * ③ 送出去识别了，但听到的是「晓峰」「小」之类（text 有值但没命中）。
+		 * 三者修法完全不同，所以必须在同一条线上可分辨。
+		 */
+		this.asrLog = [];
+		/** 最近一次「唤醒自检」的结果（面板可见，也是排障入口）。 */
+		this.selfCheck = null;
 		/**
 		 * 最近一次"把识别文本当回答"的判定（排障"为什么没答上"）。
 		 *
@@ -774,12 +787,38 @@ export class VoiceController {
 	 */
 	swapEngine(name) {
 		if (this.snapshot.engine === name) return;
-		const wasListening = this.engine.wanted === true;
 		this.engine.stop();
 		this.patch({ engine: name });
 		this.engine = this.createEngine();
-		if (wasListening) this.engine.start();
+		// V2.4.4：**必须重新下发监听策略**，不能只恢复"之前是否在听"。
+		//
+		// 新引擎的 VAD 是构造时的常规档（700ms 收尾 / 2000 字节下限），
+		// 而唤醒短档只在**状态迁移**时下发过一次。换引擎却几乎总发生在待机中：
+		// 异步探测完成（`speech.available` 首帧是 false，几秒后才 true），
+		// 或者用户就在面板里选了「本地 SenseVoice」。
+		// 结果：新引擎拿常规档听「小凤」→ 短片段被 2000 字节下限丢掉 →
+		// 一声不响。Web Speech 不走这套 VAD，所以表现为
+		// 「浏览器能唤醒、本地 SenseVoice 不行」——看着像识别不准，其实是
+		// 音频根本没送到识别后端。详见 `listen-policy.js` 顶部。
+		this.syncEngineListening();
 		log(`识别引擎切换为 ${name}`);
+	}
+
+	/**
+	 * 把「当前状态要求的监听策略」重新下发到现有引擎（幂等）。
+	 *
+	 * 状态迁移与换引擎共用同一份判据，避免两边各写一遍 —— 上一版就是
+	 * 迁移路径写了、换引擎路径漏了。
+	 * @returns `{ listen, wake }` 实际下发的策略（真机探针据此断言）。
+	 */
+	syncEngineListening() {
+		const policy = listeningPolicy({
+			status: this.machine.get(),
+			keepWakeWord: this.keepWakeWord,
+			steer: this.config.turn?.steerWhileThinking === true && this.config.agent?.steer !== false,
+		});
+		applyListeningPolicy(this.engine, policy, { echoGuardPending: this.echoTimer !== null });
+		return policy;
 	}
 
 	/** 按 `engine` 字段构造识别引擎。 */
@@ -790,6 +829,9 @@ export class VoiceController {
 			maxSegmentMs: this.config.asr.maxSegmentMs ?? 15000,
 			onPartial: (text) => this.handlePartial(text),
 			onFinal: (text) => this.handleFinal(text),
+			// V2.4.4：每段音频的识别流水（字节数/耗时/原文/是否唤醒段）都留一条，
+			// 排障时能一眼区分「没录到」「被下限丢掉」「识别成别的字」。
+			onSegment: (info) => this.recordSegment(info),
 			onError: (error) => this.fail(error),
 			onClose: () => {},
 		});
@@ -805,9 +847,14 @@ export class VoiceController {
 		if (name === "sensevoice") {
 			// DSH 官方语音输入：remote `speech` → SenseVoice 本地识别。
 			// 宿主侧 validateWave 只收 WAV，识别器内部会做归一化。
+			// `wakeWord` 供识别器判断"短唤醒片段该钉哪个语言"（见 speech.js）。
 			return new HttpAsrEngine({
 				...handlers(),
-				recognize: makeSpeechRecognizer(this.ctx, { language: () => this.asrPreference.language, via: () => this.speechVia }),
+				recognize: makeSpeechRecognizer(this.ctx, {
+					language: () => this.asrPreference.language,
+					via: () => this.speechVia,
+					wakeWord: () => this.config.wake.word,
+				}),
 			});
 		}
 		if (name === "http" || name === "http-fallback") return new HttpAsrEngine(handlers());
@@ -905,7 +952,11 @@ export class VoiceController {
 		// 600 字节下限），让两个字的「小凤」尽快成段、不被当噪声丢掉；
 		// active / thinking / speaking 恢复常规档，避免把整句指令切碎。
 		// Web Speech 引擎没有这个方法，用可选调用兼容。
-		const wakeListening = to === STATES.STANDBY || (to === STATES.SLEEPING && this.keepWakeWord);
+		//
+		// V2.4.4：判据与 `syncEngineListening()` 对齐（休眠一律标短档，
+		// 关麦与否由下面那道 `keepWakeWord` 分支决定），这样换引擎时
+		// 重新下发的结果与迁移时完全一致。
+		const wakeListening = to === STATES.STANDBY || to === STATES.SLEEPING;
 		this.engine.setWakeMode?.(wakeListening);
 
 		if (to === STATES.SLEEPING) {
@@ -1090,6 +1141,99 @@ export class VoiceController {
 	}
 
 	/** ── 识别事件 ─────────────────────────────────────────────────── */
+
+	/**
+	 * 记一条识别流水（只读诊断线，有界 20 条）。
+	 * @param info - 引擎上报的 `{ bytes, ms, text, wake, dropped?, error? }`。
+	 */
+	recordSegment(info) {
+		const entry = { at: Date.now(), status: this.machine.get(), ...(info ?? {}) };
+		// 顺手把"是否命中唤醒词"算进去：待机/休眠外不算（那边不判唤醒）。
+		if (entry.dropped !== true && typeof entry.text === "string" && entry.text !== "") {
+			const hit = findWake(entry.text, { ...this.wakeOptions(), fuzzy: true });
+			entry.hit = hit.hit;
+			if (hit.hit) entry.via = hit.via;
+		}
+		this.asrLog.push(entry);
+		if (this.asrLog.length > 20) this.asrLog.shift();
+		return entry;
+	}
+
+	/**
+	 * 唤醒自检：录一小段、走**当前引擎**的识别、报告"到底听到了什么"。
+	 *
+	 * ## 为什么需要它
+	 *
+	 * 待机态不显示识别结果，所以"唤不醒"在界面上永远只有一个表现：没反应。
+	 * 但真实原因至少三种 —— 音频没录到、被字节下限丢掉、识别成别的字。
+	 * 这个自检绕过 VAD（直接录 3 秒整段送去识别），把①③两类一次问清：
+	 * 录到的音频能不能被识别成「小凤」，以及模型实际吐出的原文。
+	 *
+	 * 它不替代真机链路（VAD 部分不在内），但能把"模型听成什么"这个
+	 * 一直是黑洞的环节摊开。
+	 *
+	 * @param ms - 录音时长，默认 3000ms。
+	 * @returns `{ ok, text, hit, matched, via, bytes, ms }` 或 `{ ok:false, error }`。
+	 */
+	async selfCheckWake(ms = 3000) {
+		const duration = Math.min(Math.max(Number(ms) || 3000, 800), 10000);
+		const fail = (error) => {
+			const result = { ok: false, error: String(error?.message ?? error) };
+			this.selfCheck = result;
+			this.patch({ selfCheckAt: Date.now() });
+			return result;
+		};
+		if (typeof this.engine.recognize !== "function") return fail("当前引擎不支持自检（浏览器识别请直接用嘴测）");
+		const devices = globalThis.navigator?.mediaDevices;
+		if (typeof devices?.getUserMedia !== "function" || typeof globalThis.MediaRecorder !== "function") {
+			return fail("这个浏览器没有录音能力");
+		}
+
+		let stream = null;
+		try {
+			stream = await devices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+			const chunks = [];
+			const recorder = new globalThis.MediaRecorder(stream);
+			recorder.ondataavailable = (event) => {
+				if (event.data && event.data.size > 0) chunks.push(event.data);
+			};
+			const blob = await new Promise((resolve, reject) => {
+				recorder.onerror = (event) => reject(event?.error ?? new Error("recorder-failed"));
+				recorder.onstop = () => resolve(new Blob(chunks, { type: chunks[0]?.type || "audio/webm" }));
+				recorder.start();
+				setTimeout(() => {
+					try {
+						recorder.stop();
+					} catch {
+						// 已经停了。
+					}
+				}, duration);
+			});
+
+			const started = Date.now();
+			const text = await this.engine.recognize(blob, this.config.language, { wake: true });
+			const heard = String(text ?? "").trim();
+			const hit = findWake(heard, { ...this.wakeOptions(), fuzzy: true });
+			const result = {
+				ok: true,
+				text: heard,
+				hit: hit.hit,
+				matched: hit.hit ? hit.matched : "",
+				via: hit.hit ? hit.via : "",
+				bytes: blob.size,
+				ms: Date.now() - started,
+				audioMs: duration,
+			};
+			this.selfCheck = result;
+			this.recordSegment({ bytes: blob.size, ms: result.ms, text: heard, wake: true, selfCheck: true });
+			this.patch({ selfCheckAt: Date.now() });
+			return result;
+		} catch (error) {
+			return fail(error);
+		} finally {
+			for (const track of stream?.getTracks?.() ?? []) track.stop();
+		}
+	}
 
 	/**
 	 * 中间结果：用于快速唤醒与实时字幕。

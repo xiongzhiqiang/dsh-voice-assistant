@@ -249,6 +249,13 @@ persona / skills / label / description）需重启 DSH** —— 已建 agent 的
   现在短于 `asr.local.shortUtteranceSeconds`（默认 3 秒）的音频会整段直推
   识别，且 VAD 一个段都没切出来时还有兜底。升级后**需要重启 DSH**（这是
   宿主侧改动，光刷新浏览器不够）。想让休眠真关麦就把开关关掉。
+- **「浏览器识别能唤醒、本地 SenseVoice 唤不醒」？** V2.4.4 修的就是这个。
+  根因是**换引擎时没有重新下发唤醒短档**：新引擎用常规档（2000 字节下限）
+  听「小凤」，0.4–0.6 秒的片段被静默丢掉。现在换引擎后会重新下发；同时
+  唤醒片段钉成中文（0.5 秒不足以做语言自动检测）、起音降到 1 帧（少丢半个字）。
+  若仍唤不醒，**用设置面板的「唤醒自检」**：点一下录 3 秒，它会显示模型
+  实际听到的原文 —— 是「晓峰」这类同音（已容错）还是「（空）」/别的字，
+  一眼就能分清是麦克风、VAD 还是识别的问题。
 - **怎么确认短音频识别真的通了？** 跑 `npm run probe:wake-asr`（需要 DSH 在运行）：
   它喂一段 0.9 秒的类语音音频，断言后端返回 `mode=direct` 且文本非空。
   只想看 VAD 参数的影响可跑 `npm run diag:sensevoice-vad`。
@@ -277,6 +284,10 @@ npm run probe:ledger        # 播报水位 / 去重
 npm run probe:expert-http   # 专家管理 HTTP（GET/POST/DELETE）
 npm run probe:sessions      # 会话管理 HTTP
 npm run probe:visuals       # 真浏览器：素材/桌宠/拖拽/音球
+npm run probe:wake          # 真浏览器：唤醒词写法 / 休眠唤醒 / 常听开关
+npm run probe:wake-chain    # 真浏览器：webm → onFinal → 唤醒 全链路
+npm run probe:engine-swap   # 真浏览器：待机中换引擎后仍是唤醒短档（V2.4.4）
+npm run probe:wake-asr      # 真机：短音频后端真的出文本（mode=direct）
 npm run probe:expert-cmd    # 语音专家命令
 npm run probe:session-cmd -- "<带 token 的 URL>"   # 语音会话命令
 ```
@@ -287,7 +298,7 @@ npm run probe:session-cmd -- "<带 token 的 URL>"   # 语音会话命令
 # 1) 取 token（按 mtime 取最新日志里的 token）
 # 2) GET /?token=xxx → 303 + Set-Cookie
 # 3) 带 cookie 访问：/plugins/dsh-voice-assistant/api/health
-#    期望：HTTP 200、version=2.4.3、ok=true、problems=[]、asrLocal.native 两项为 true
+#    期望：HTTP 200、version=2.4.4、ok=true、problems=[]、asrLocal.native 两项为 true
 ```
 
 ---
@@ -386,16 +397,23 @@ asr:
 
 ## 9. 版本
 
-`2.4.3` · MIT License · 详细变更与历史踩坑见 [README.md](./README.md)。
+`2.4.4` · MIT License · 详细变更与历史踩坑见 [README.md](./README.md)。
 
-V2.4.3（本版）只修一件事，但是最关键的一件：**喊「小凤」唤不醒的第四层**。
-V2.4.2 修了客户端三层（VAD 短档、同音匹配、休眠常听），但所有验证都用
-`__xfvDebug.feed(text)` 注入文本，绕过了真实识别链路。真机诊断发现宿主
-SenseVoice worker 会对客户端**已经切好**的短片段再做一次 Silero VAD 切句，
-0.5–0.9 秒的「小凤」被判成非语音段 → 一次 `decode()` 都没跑 → 返回空文本 →
-客户端 `onFinal` 从不触发 → 唤醒判定根本没机会执行。现在短于
-`asr.local.shortUtteranceSeconds`（默认 3 秒）的音频整段直推识别，VAD 零段
-还有兜底，绝不会静默返回空文本。**升级后需要重启 DSH**（宿主侧改动）。
+V2.4.4（本版）修「**浏览器识别能唤醒、本地 SenseVoice 唤不醒**」。差别不在
+识别精度，而在 VAD 档位：唤醒短档（300ms 收尾 / 600 字节下限）只在**状态
+迁移**时下发过一次，`swapEngine()` 换引擎时没重新下发，新引擎于是用默认的
+常规档（700ms 收尾 / **2000 字节**下限）听「小凤」—— 0.4–0.6 秒的片段被
+直接丢掉，而且不报错。换引擎又几乎总发生在待机中（异步探测完成、在面板里
+选引擎），所以症状稳定复现；Web Speech 不走这套 VAD，才呈现为"浏览器行、
+本地不行"。现在判据抽成 `core/listen-policy.js`，迁移与换引擎共用且幂等；
+唤醒片段钉 `zh`；起音 2 帧→1 帧；丢失片段上报 `dropped` 而非静默 return。
+面板新增**「唤醒自检」**（录 3 秒显示实际听到的原文）。**本次客户端与宿主
+都有改动：重启 DSH 后请硬刷新一次页面。**
+
+V2.4.3 修的是第四层：宿主 SenseVoice worker 曾对客户端**已经切好**的短片段
+再做一次 Silero VAD 切句，0.5–0.9 秒的「小凤」被判成非语音段 → 一次
+`decode()` 都没跑 → 返回空文本 → `onFinal` 从不触发。现在短于
+`asr.local.shortUtteranceSeconds`（默认 3 秒）的音频整段直推识别。
 
 V2.4 回到 V2.2 基线做了四件事：面板顶部防溢出、专家桌宠放大一倍、会话按任务名
 命名、**会话状态机**（每专家唯一活跃会话 + 活跃/挂起/完结三态 + 只有活跃会话

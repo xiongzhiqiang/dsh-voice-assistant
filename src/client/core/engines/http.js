@@ -51,7 +51,13 @@ const RMS_FLOOR = 0.008;
  */
 const VAD_PROFILE = {
 	normal: { onset: 3, hangover: 14, minBlobBytes: 2000 },
-	wake: { onset: 2, hangover: 6, minBlobBytes: 600 },
+	// V2.4.4：起音从 2 帧降到 1 帧。`beginSegment()` 是"确认起音之后"才
+	// `recorder.start()`，所以确认用的那几帧**录不到** —— 2 帧（100ms）足以
+	// 把「小」的声母 x 切掉，剩下一段从韵母开始的音频，识别结果容易变成
+	// 「小」以外的字（或干脆只有一个音节）。唤醒词只有两个字，丢 100ms
+	// 就是丢掉半个字；整句指令丢 100ms 无所谓，所以只调短档。
+	// 噪声误触发的代价只是多一次本地推理（不到 1KB 的片段还会被下限挡掉）。
+	wake: { onset: 1, hangover: 6, minBlobBytes: 600 },
 };
 
 /** VAD 采样间隔（毫秒）。 */
@@ -261,15 +267,31 @@ export class HttpAsrEngine {
 		this.chunks = [];
 		if (chunks.length === 0) return;
 		const blob = new Blob(chunks, { type: chunks[0].type || "audio/webm" });
-		if (blob.size < this.profile.minBlobBytes) return;
+		const wake = this.profile === VAD_PROFILE.wake;
+		if (blob.size < this.profile.minBlobBytes) {
+			// V2.4.4：丢片段**必须留痕**。以前这里是纯 `return`，短唤醒词被
+			// 下限丢掉时整条链路一声不响 —— 这正是「喊破喉咙没反应」最难的
+			// 那一类：既不报错、也没有任何可观测信号。
+			this.options.onSegment?.({ bytes: blob.size, ms: 0, text: "", wake, dropped: true });
+			return;
+		}
 
 		this.busy = true;
+		const started = Date.now();
 		this.options.onPartial?.("（识别中…）");
 		try {
-			const text = await this.recognize(blob, this.options.language ?? "zh-CN");
+			const text = await this.recognize(blob, this.options.language ?? "zh-CN", { wake });
 			const trimmed = typeof text === "string" ? text.trim() : "";
+			this.options.onSegment?.({ bytes: blob.size, ms: Date.now() - started, text: trimmed, wake });
 			if (trimmed !== "") this.options.onFinal?.(trimmed);
 		} catch (error) {
+			this.options.onSegment?.({
+				bytes: blob.size,
+				ms: Date.now() - started,
+				text: "",
+				wake,
+				error: String(error?.message ?? error),
+			});
 			warn("转写失败", error);
 			this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
 		} finally {

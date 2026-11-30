@@ -243,6 +243,14 @@ export function setController(controller) {
 				engine: controller.getSnapshot().engine,
 			}),
 			/**
+			 * 切识别引擎（真机验证"换引擎后唤醒短档还在不在"）。
+			 *
+			 * V2.4.4 的报障就是这个：`swapEngine()` 建了新引擎，却只在
+			 * **状态迁移**时下发过唤醒短档，于是新引擎拿常规档（2000 字节
+			 * 下限）听「小凤」，短片段被静默丢掉。探针必须能主动触发这条路径。
+			 */
+			selectAsr: (engine, language) => controller.selectAsr(engine, language),
+			/**
 			 * V2.4.2 唤醒链路诊断面（真机断言"接线对了没有"）。
 			 *
 			 * ⚠️ 名字必须是 `wakeInfo` 而不是 `wake`：`wake()` 是**手动唤醒
@@ -272,6 +280,24 @@ export function setController(controller) {
 			}),
 			/** 设置面板开关的透传（真机验证"关掉后休眠真关麦"）。 */
 			setKeepWakeWord: (value) => controller.setKeepWakeWord(value),
+			/**
+			 * 识别流水（V2.4.4）：每段音频的字节数/耗时/原文/是否丢弃/是否命中。
+			 *
+			 * 为什么必须有：待机态不显示识别结果，"唤不醒"在界面上永远只有
+			 * 一个表现。有了这条线才能区分「没录到」「被字节下限丢掉」
+			 * 「识别成别的字」—— 三者修法完全不同。
+			 */
+			asrLog: () => controller.asrLog.slice(),
+			/**
+			 * 重新下发监听策略并回报结果（验证换引擎后唤醒短档还在不在）。
+			 * @returns `{ listen, wake, profile }`。
+			 */
+			enginePolicy: () => {
+				const policy = controller.syncEngineListening();
+				return { ...policy, profile: controller.engine?.profile ?? null, engine: controller.snapshot?.engine ?? null };
+			},
+			/** 唤醒自检：录一段、走当前引擎识别、回报听到了什么。 */
+			selfCheck: (ms) => controller.selfCheckWake(ms),
 			/**
 			 * 再探一次 dsh-ears（排障"时序竞争"用）。
 			 *

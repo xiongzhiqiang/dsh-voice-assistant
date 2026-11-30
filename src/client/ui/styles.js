@@ -262,14 +262,28 @@ function css(accent) {
 }
 .xfv-select:hover { border-color: var(--xfv-accent); }
 /* V2.4.2 休眠常听开关：checkbox 与一行说明文字共存，说明文字要能吃掉剩余宽度 */
-.xfv-check {
-	pointer-events: auto;
-	width: 15px;
-	height: 15px;
-	flex: 0 0 auto;
-	accent-color: var(--xfv-accent);
-	cursor: pointer;
-}
+	.xfv-check {
+		pointer-events: auto;
+		width: 15px;
+		height: 15px;
+		flex: 0 0 auto;
+		accent-color: var(--xfv-accent);
+		cursor: pointer;
+	}
+	.xfv-mini-btn {
+		pointer-events: auto;
+		flex: 0 0 auto;
+		padding: 3px 10px;
+		font-size: 11px;
+		line-height: 1.4;
+		color: var(--xfv-ink);
+		background: var(--xfv-surface);
+		border: 1px solid var(--xfv-border);
+		border-radius: 999px;
+		cursor: pointer;
+	}
+	.xfv-mini-btn:hover:not(:disabled) { border-color: var(--xfv-accent); color: var(--xfv-accent); }
+	.xfv-mini-btn:disabled { opacity: 0.6; cursor: default; }
 .xfv-asr-hint { color: var(--xfv-sub); font-size: 11px; flex: 1; min-width: 0; text-align: right; }
 
 .xfv-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }

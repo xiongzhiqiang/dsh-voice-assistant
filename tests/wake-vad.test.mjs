@@ -75,7 +75,7 @@ check("常规档最小片段 2000 字节", engine.profile.minBlobBytes, 2000);
 engine.setWakeMode(true);
 check("唤醒档收尾缩短到 6 帧（300ms）", engine.profile.hangover, 6);
 check("唤醒档最小片段降到 600 字节", engine.profile.minBlobBytes, 600);
-check("唤醒档起音 2 帧", engine.profile.onset, 2);
+check("唤醒档起音 1 帧（少丢半个字，V2.4.4）", engine.profile.onset, 1);
 engine.setWakeMode(false);
 check("切回常规档能复原", engine.profile.hangover, 14);
 check("起音阈值不随档位变化（不放宽误唤醒口子）", engine.noiseFloor > 0, true);
@@ -114,6 +114,40 @@ async function recognizeShortBlob(wakeMode, bytes) {
 check("唤醒档：1200 字节短片段送出识别", await recognizeShortBlob(true, 1200), 1);
 check("常规档：1200 字节短片段被丢弃（改动前的行为）", await recognizeShortBlob(false, 1200), 0);
 check("常规档：3000 字节正常片段仍送出", await recognizeShortBlob(false, 3000), 1);
+
+// ── V2.4.4：唤醒片段要带标记给识别器 ────────────────────────────────
+//
+// 短片段做语言自动检测必错（同 Whisper 那条坑），识别器得知道"这段是
+// 唤醒词"才能把 auto 钉成中文。这里钉住标记确实传下去了。
+{
+	const seen = [];
+	const { engine: e, fakeRecorder } = makeEngine({
+		recognize: async (blob, language, meta) => {
+			void blob;
+			void language;
+			seen.push(meta?.wake === true);
+			return "小凤";
+		},
+	});
+	globalThis.MediaRecorder = fakeRecorder;
+	e.setWakeMode(true);
+	e.chunks = [new Blob([new Uint8Array(1200)])];
+	await e.onSegmentReady();
+	e.setWakeMode(false);
+	e.chunks = [new Blob([new Uint8Array(3000)])];
+	await e.onSegmentReady();
+	check("唤醒档片段带 wake=true、常规档为 false", seen, [true, false]);
+}
+
+// ── V2.4.4：被字节下限丢掉必须留痕（以前是静默 return）──────────────
+{
+	const events = [];
+	const { engine: e } = makeEngine({ onSegment: (info) => events.push(info.dropped === true) });
+	e.setWakeMode(false);
+	e.chunks = [new Blob([new Uint8Array(300)])];
+	await e.onSegmentReady();
+	check("短片段被丢时上报 dropped", events, [true]);
+}
 
 if (failures.length > 0) {
 	console.error(`\n${failures.length} 项失败：`);

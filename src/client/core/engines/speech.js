@@ -172,14 +172,41 @@ export async function probeSpeech(ctx) {
 }
 
 /**
+ * 决定这一小段音频该用哪个语言交给识别（V2.4.4）。
+ *
+ * ## 为什么唤醒片段不能交给 `auto`
+ *
+ * 语言自动检测要靠足够长的音频统计。唤醒词只有 0.4–0.6 秒、两个字，
+ * 模型经常把它判成日语/韩语/英语，输出罗马字、假名，或者干脆吐空串 ——
+ * 无论哪种，`findWake` 都命中不了，用户看到的就是"没反应"。
+ * 同一个坑在 Whisper 上早就踩过（项目笔记：短片段自动语言检测必错，
+ * 必须钉死中文），SenseVoice 只是换了个模型。
+ *
+ * 所以：**只对唤醒片段、且唤醒词本身是汉字**时把 `auto` 钉成 `zh`。
+ * 用户显式选过语言（不是 auto）就完全不动 —— 那是他自己的判断。
+ *
+ * @param preferred - 用户偏好/配置里的语言。
+ * @param wakeWord - 唤醒词（判断是不是汉字）。
+ * @param wake - 这一段是不是"只等唤醒词"的短档片段。
+ * @returns 实际使用的语言。
+ */
+export function resolveClipLanguage(preferred, wakeWord, wake) {
+	const base = typeof preferred === "string" && preferred !== "" ? preferred : "auto";
+	if (base !== "auto") return base;
+	if (wake !== true) return base;
+	// 唤醒词是汉字才钉中文；英文唤醒词（如 "hey"）保持 auto。
+	return /\p{Script=Han}/u.test(String(wakeWord ?? "")) ? "zh" : base;
+}
+
+/**
  * 构造一个走 DSH 官方 speech 识别的 `recognize` 函数。
  *
  * @param ctx - 客户端 Cordis 上下文。
- * @param options - `{ language?, via? }`：`via:'local'` 走本项目内置实现，否则走官方 remote。
- *   `language` / `via` 可以是值，也可以是**返回值的函数** —— 必须用函数的形式：
+ * @param options - `{ language?, via?, wakeWord? }`：`via:'local'` 走本项目内置实现，否则走官方 remote。
+ *   `language` / `via` / `wakeWord` 可以是值，也可以是**返回值的函数** —— 必须用函数的形式：
  *   探测是异步的，构造引擎时 `speechVia` 还没初始化（见 controller 构造顺序），
  *   快照成 `undefined`→remote 会让识别永久卡在 remote 分支抛 speech-unavailable。
- * @returns `(blob) => Promise<string>`。
+ * @returns `(blob, language, meta) => Promise<string>`。
  */
 export function makeSpeechRecognizer(ctx, options = {}) {
 	const resolveLanguage = () =>
@@ -190,8 +217,12 @@ export function makeSpeechRecognizer(ctx, options = {}) {
 				: "auto";
 	const resolveVia = () =>
 		typeof options.via === "function" ? options.via() : options.via === "local" ? "local" : "remote";
-	return async (blob) => {
-		const language = resolveLanguage();
+	const resolveWakeWord = () =>
+		typeof options.wakeWord === "function" ? options.wakeWord() : options.wakeWord;
+	return async (blob, _language, meta) => {
+		// 第二参数（引擎传的 `zh-CN`）故意不用：那是界面语言，不是识别语言；
+		// 识别语言由用户偏好决定（`asrPreference.language`）。
+		const language = resolveClipLanguage(resolveLanguage(), resolveWakeWord(), meta?.wake === true);
 		const via = resolveVia();
 		// V2.1：内置链 —— 归一化 WAV 后 POST 给本插件 API，全程不依赖 remote.speech。
 		if (via === "local") {

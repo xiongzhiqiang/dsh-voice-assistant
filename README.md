@@ -7,7 +7,7 @@
 一个 DSH bundle 插件：宿主半（配置 / 润色 / 路由 / worker 专家 / **专家技能** /
 **委托中枢** / **互动中枢** / 语音代理）+ 客户端半（浮层 / 状态机 / 唤醒 / 播报）。
 
-版本：`2.4.3`（V2.4.3 = 修「喊小凤仍唤不醒」的**第四层**：宿主 SenseVoice worker 不再对客户端已切好的短片段二次 VAD 切句，改为短音频整段直推 decode，VAD 零段还有兜底 —— 此前后端对任何短音频都静默返回空文本，`onFinal` 从不触发；V2.4.2 = 修客户端三层：短唤醒词不再被 VAD 丢弃、繁体/同音写法能命中、休眠真能喊醒；V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
+版本：`2.4.4`（V2.4.4 = 修「浏览器识别能唤醒、本地 SenseVoice 唤不醒」：**换引擎时没有重新下发唤醒短档**，新引擎退回常规档（2000 字节下限）把「小凤」短片段静默丢掉；同时把唤醒片段钉成 `zh`（避免短片段语言自动检测判错）、起音降到 1 帧（少丢半个字）、丢掉片段不再静默、新增「唤醒自检」按钮与识别流水；V2.4.3 = 修「喊小凤仍唤不醒」的**第四层**：宿主 SenseVoice worker 不再对客户端已切好的短片段二次 VAD 切句，改为短音频整段直推 decode，VAD 零段还有兜底；V2.4.2 = 修客户端三层：短唤醒词不再被 VAD 丢弃、繁体/同音写法能命中、休眠真能喊醒；V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
 
 > **新用户请先看 [INSTALL.md](./INSTALL.md)** —— 独立的安装与使用说明（前置要求、
 > 安装、配置、语音/专家/会话命令、验证、卸载、识别后端）。本 README 偏设计原理与历史踩坑。
@@ -571,6 +571,7 @@ frontmatter 需要 `name`（小写+连字符）与 `description`；正文就是�
 | **12. 提问旁听 + 语音作答**（**只做「模型提问」，不碰「工具审批」**） | 主路径读**原始会话事件流**的 `tool/call`（不受投影的 `timed` 闸门限制），发现 `ask_user_question` 就响提示音 + 念问题 + 念选项；用户说的下一轮发言先按选项/序号匹配，命中即走 `remote.userQuestions.answer` 提交。匹配不上**绝不猜**，交回指令路径。工具审批**明确不做**（放行的是有副作用的操作，语音误听会造成真实损害）。详见下方「提问应答」一节 | `core/questions.js`、`core/session.js` 的 `onQuestionCall`、`core/controller.js` 的 `handleQuestion`/`tryAnswerQuestion` |
 | **13. V2.4.2：喊「小凤」真的能唤醒** | 三层各修一处：① `HttpAsrEngine` 加**唤醒监听档**（待机/休眠用 300ms 收尾 + 600 字节下限，短促两个字不再被 VAD 当噪声丢），切到 `active` 恢复常规档防切碎整句；② `wakeword.js` 加**读音等价表**（小鳳/晓峰/小锋/… 与「小凤」同 key），仅在待机/休眠且整段长度 ≤ 唤醒词+1 时启用防误唤醒；③ `keepWakeWord` 从死配置变成真生效（休眠不关麦、`handleFinal` 加 SLEEPING 分支），默认 true，设置面板可关且落 localStorage | `core/engines/http.js`、`core/wakeword.js`、`core/wake-preference.js`、`core/controller.js`、`ui/Orb.js` |
 | **14. V2.4.3：短音频真的能被识别出来**（补上四层里最后一处断点） | **V2.4.2 的探针全绿但用户仍唤不醒** —— 它们用 `__xfvDebug.feed(text)` 把文本直接注入 `handleFinal`，绕过了 `MediaRecorder → onSegmentReady → recognize → /asr/local → onFinal` 整段。真机诊断发现宿主 `lib/asr/worker.js` 对客户端**已经切好**的短片段又用 Silero VAD 二次切句（`minSpeech 0.25` / `minSilence 0.5`），0.5–0.9s 的「小凤」一个 segment 都不吐 → `decode()` 零次 → 返回 `text:""` → `onSegmentReady` 见空串不调 `onFinal` → 唤醒判定根本没机会跑。修法：短音频（≤`shortUtteranceSeconds`，默认 3s）**整段直推 decode**；长音频才走 VAD 切句；两条路都带「零段兜底直推」，绝不静默返回空文本。响应带回 `mode`/`segments` 供真机断言 | `lib/asr/segment.js`、`lib/asr/worker.js`、`lib/asr/runtime.js`、`lib/config.js`；回归 `tests/asr-short-utterance.test.mjs`、`tests/asr-worker-short.test.mjs`、`tools/smoke-wake-asr-http.mjs`、`tools/cdp-wake-chain-probe.mjs` |
+| **15. V2.4.4：本地 SenseVoice 也真的能唤醒**（第五处断点：换引擎） | 用户报「浏览器识别能唤醒、本地 SenseVoice 唤不醒」。差别不在识别精度，而在 **VAD 档位**：唤醒短档只在**状态迁移**时下发，`swapEngine()` 换引擎只恢复了"之前是否在听"，新引擎于是用构造默认的常规档（700ms 收尾 / **2000 字节下限**）听「小凤」—— 0.4–0.6 秒的片段被下限直接丢掉，而且**不报错**。换引擎又几乎总发生在待机中（异步探测完成 / 用户在面板里选引擎）。修法：把「是否开麦 + 用哪一档」抽成 `listen-policy.js` 的单一判据，状态迁移与换引擎共用，换引擎后**重新下发**；唤醒片段标记 `wake=true` 让识别器把 `auto` 钉成 `zh`（短片段语言自动检测必错，同 Whisper 老坑）；唤醒档起音 2 帧→1 帧（确认起音的那 100ms 录不到，「小」的声母会被切掉）；被下限丢掉的片段改为上报 `dropped` 而不是静默 return；设置面板加**「唤醒自检」**（录 3 秒显示模型实际听到的原文）+ `__xfvDebug.asrLog()` 识别流水，把"唤不醒只有一个表现"这个黑洞堵掉 | `core/listen-policy.js`、`core/controller.js`、`core/engines/http.js`、`core/engines/speech.js`、`core/instance.js`、`ui/Orb.js`、`ui/styles.js`；回归 `tests/listen-policy.test.mjs`、`tests/wake-vad.test.mjs`、`tools/cdp-engine-swap-probe.mjs` |
 
 ### 需求 12：提问应答的两条来源与一条边界
 
@@ -913,6 +914,22 @@ dsh plugin --profile web add "$PWD"
 > 默认 3s，可调），VAD 零段另有兜底。
 > **教训：能抓产物级/链路级故障的脚本必须进闸门；注入文本的断言再全，
 > 也证明不了「真开口时链路是通的」。**
+>
+> **V2.4.4 补的是第五处，也是"换引擎"这一处**：用户反馈
+> 「浏览器识别能唤醒、本地 SenseVoice 唤不醒」。差别不在识别精度，而在
+> **VAD 档位**——唤醒短档只在**状态迁移**时下发过一次，而 `swapEngine()`
+> 换引擎时只恢复了"之前是否在听"，新引擎于是退回构造默认的**常规档**
+> （700ms 收尾 / 2000 字节下限）。0.4–0.6 秒的「小凤」被下限直接丢掉，
+> 而且不报错；换引擎又几乎总发生在待机中（异步探测完成、用户在面板里
+> 选引擎），所以症状稳定复现。Web Speech 不走这套 VAD，于是呈现为
+> 「浏览器行、本地不行」这种极具误导性的对比。
+> 修法：把「是否开麦 + 用哪一档」抽成 `core/listen-policy.js` 的单一判据，
+> 迁移与换引擎共用、换引擎后重新下发；唤醒片段带 `wake` 标记，让识别器把
+> `auto` 钉成 `zh`（0.5 秒不足以判语种）；唤醒档起音 2 帧→1 帧（确认起音
+> 的那 100ms 是录不到的）；丢失片段改为上报 `dropped` 而不是静默 return。
+> 面板新增**「唤醒自检」**：录 3 秒、显示模型实际听到的原文与是否命中。
+> **教训：状态类参数（VAD 档、监听开关）必须能被重复下发且幂等，
+> 只在一个入口生效的东西，一定会在另一个入口丢。**
 
 ---
 
@@ -924,12 +941,14 @@ node tests/client-core.test.mjs     # 状态机、唤醒词匹配、播报文本
 node tests/experts.test.mjs         # 专家技能扫描/注册、多来源合并、统一互动流（需求①④）
 node tests/asr-short-utterance.test.mjs # V2.4.3 短音频直推/VAD 零段兜底策略（纯函数）
 node tests/asr-worker-short.test.mjs    # V2.4.3 worker 真的跑了 decode（假 native 驱动）
+node tests/listen-policy.test.mjs       # V2.4.4 监听策略/换引擎重下发/唤醒片段语言（纯函数）
 node tools/smoke-bundle.mjs         # 客户端 bundle 语法/模块表/apply/卸载清理
 node tools/smoke-host.mjs           # 宿主半在 fake ctx 上跑通 API 端点
 node tools/smoke-delegation-http.mjs # V1.4 真机派单 → 回报 → 互动流按时间播报
 node tools/smoke-agent-route.mjs    # 常驻 agent 模型路由（钉死最隐蔽的坑）
 node tools/smoke-wake-asr-http.mjs  # V2.4.3 真机：短音频后端真的出文本（mode=direct）
 node tools/cdp-wake-chain-probe.mjs # V2.4.3 真浏览器：webm → onSegmentReady → onFinal → 唤醒
+node tools/cdp-engine-swap-probe.mjs # V2.4.4 真浏览器：待机中换引擎后仍是唤醒短档
 node tools/diag-sensevoice-vad.mjs  # 排障：Silero VAD 参数对短片段出段的影响
 node build.mjs --check              # 只校验不写盘
 node tools/verify-live.mjs          # 对运行中的 dsh 做装机验收（需要 dsh 已启动）
