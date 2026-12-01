@@ -88,10 +88,10 @@ check(
 // ── 轮次判据的归一化 ──────────────────────────────────────────────────
 //
 // 这两个值决定"什么时候算用户说完了一轮"，是整个需求的核心旋钮。
-// 归一化必须守住三条：默认 5 秒、越界夹取、以及**硬上限不得小于静音阈值**
+// 归一化必须守住三条：默认 3 秒、越界夹取、以及**硬上限不得小于静音阈值**
 // （否则静音判据永远轮不到，语义就反了 —— 用户会在说话中途被反复提交）。
 const turnDefault = normalizeConfig({}).turn;
-check("完成判据默认 5 秒", turnDefault.silenceMs, 5000);
+check("完成判据默认 3 秒", turnDefault.silenceMs, 3000);
 check("回声抑制默认开", turnDefault.echoGuard, true);
 check("思考中插话默认关", turnDefault.steerWhileThinking, false);
 check("单轮硬上限默认 5 分钟", turnDefault.maxTurnMs, 300000);
@@ -415,8 +415,12 @@ check("null 输出返回 null", parseRouteOutput(null, known, "原文"), null);
 	check("persona 不让小凤去派单（它没有这个工具）", /把任务派给/.test(DEFAULT_PERSONA), false);
 	check("persona 改为可兑现的动作（请用户说明具体需求）", /请他说明具体要做什么/.test(DEFAULT_PERSONA), true);
 	check("persona 仍保留输出形态约束", /输出形态约束/.test(DEFAULT_PERSONA), true);
-	// V1.7：职能专家撤销后，通用执行能力写进 general 的兜底 persona。
-	check("persona 带通用执行能力（编程/调研/操作）", /通用执行能力/.test(DEFAULT_PERSONA) && /写代码/.test(DEFAULT_PERSONA) && /查资料/.test(DEFAULT_PERSONA) && /操作本机文件/.test(DEFAULT_PERSONA), true);
+	// V2.4.5：职责收窄。助手只理解/识别/分发/跟进/汇总，动手活归专家。
+	check("persona 写明工作范围四件事", /工作范围/.test(DEFAULT_PERSONA) && /识别语义/.test(DEFAULT_PERSONA) && /汇总结果/.test(DEFAULT_PERSONA), true);
+	check("persona 明令不操作文件/不生成报告/不调工具", /不操作文件或文件夹/.test(DEFAULT_PERSONA) && /不生成报告/.test(DEFAULT_PERSONA) && /不调用工具/.test(DEFAULT_PERSONA), true);
+	check("persona 不再宣称通用执行能力", /通用执行能力/.test(DEFAULT_PERSONA), false);
+	check("persona 不再让助手直接调用工具", /需要执行操作时直接调用工具/.test(DEFAULT_PERSONA), false);
+	check("general 描述不再把通用执行当卖点", /通用执行/.test(general.description), false);
 
 	// ② 路由清单里的 general 描述也必须体现这层边界。
 	check("general 描述写明临床/生医/科研不属聊天范围", /临床、生物医学、科研类/.test(general.description), true);
@@ -432,7 +436,14 @@ check("null 输出返回 null", parseRouteOutput(null, known, "原文"), null);
 }
 
 // ── preset 挂载（坑十三：不带 preset 的 agent 没有文件/命令工具）──────
-check("默认 preset 是 standard", empty.agent.preset, "standard");
+check("专家 preset 默认 standard", empty.agent.preset, "standard");
+check("根 agent 的 rootPreset 默认 none（不挂工具）", empty.agent.rootPreset, "none");
+check("rootPreset 可显式打开", normalizeConfig({ agent: { rootPreset: "standard" } }).agent.rootPreset, "standard");
+check("rootPreset 与专家 preset 相互独立", normalizeConfig({ agent: { preset: "none", rootPreset: "standard" } }).agent, {
+	...empty.agent,
+	preset: "none",
+	rootPreset: "standard",
+});
 check("preset 写 none 显式关闭", normalizeConfig({ agent: { preset: "none" } }).agent.preset, "none");
 check("preset 非字符串回落默认", normalizeConfig({ agent: { preset: 42 } }).agent.preset, "standard");
 {

@@ -436,7 +436,11 @@ export function apply(ctx, config = {}) {
 					});
 			}
 
-			ensurePersistentAgent(scope, normalized)
+			// V2.4.5：根 agent 用**独立的 rootPreset**（默认 none），专家仍用
+			// normalized.agent.preset（standard）。助手只理解/分发/跟进/汇总，
+			// 不给自己挂文件/命令工具；否则提示词的边界会被工具能力架空。
+			const rootConfig = { ...normalized, agent: { ...normalized.agent, preset: normalized.agent.rootPreset } };
+			ensurePersistentAgent(scope, rootConfig)
 				.then((result) => {
 					settled = true;
 					if (result === null) {
@@ -448,11 +452,14 @@ export function apply(ctx, config = {}) {
 				presetStatus = result.preset;
 				if (result.preset?.mounted === true) {
 					scope.logger?.info?.(`voice-assistant: 常驻 agent 已挂 preset「${result.preset.id}」（文件/命令工具可用）`);
-				} else if (normalized.agent.preset !== "none") {
+				} else if (normalized.agent.rootPreset !== "none") {
 					// 可见降级（与模型路由同一纪律）：能力缺失必须能从 health 看出来。
+					// 默认 none 是**刻意的职责边界**，不是故障，别刷警告。
 					scope.logger?.warn?.(
-						`voice-assistant: preset「${normalized.agent.preset}」未挂上（${result.preset?.reason ?? "unknown"}）—— agent 将没有文件/命令工具`,
+						`voice-assistant: rootPreset「${normalized.agent.rootPreset}」未挂上（${result.preset?.reason ?? "unknown"}）—— 助手将没有文件/命令工具`,
 					);
+				} else {
+					scope.logger?.info?.("voice-assistant: 常驻 agent 未挂工具 preset（按需理解/分发，动手的活交给专家）");
 				}
 				scope.effect(() => () => result.dispose(), "voice-assistant: 常驻 agent 生命周期");
 					// 给常驻会话打上可辨识的标题。DSH 没有安全的"隐藏会话"机制

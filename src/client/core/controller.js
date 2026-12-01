@@ -68,6 +68,7 @@ import { makeEarsRecognizer, probeEars } from "./engines/ears.js";
 import { makeSpeechRecognizer, probeSpeech, SPEECH_LANGUAGES } from "./engines/speech.js";
 import { readPreference, writePreference, normalizePreference } from "./asr-preference.js";
 import { readWakePreference, writeWakePreference } from "./wake-preference.js";
+import { readSilencePreference, writeSilencePreference } from "./silence-preference.js";
 import { listeningPolicy, applyListeningPolicy } from "./listen-policy.js";
 
 /** 通知在界面上停留的时长（毫秒）。 */
@@ -121,6 +122,16 @@ export class VoiceController {
 			this.config = { ...this.config, sleep: { ...this.config.sleep, keepWakeWord: savedKeepWake } };
 		}
 
+		// 「停止时长」（静音提交阈值）：宿主值先留底，「跟随配置」要能原样退回去。
+		// 用户偏好在 TurnGate 构造前覆盖，避免首轮就用错阈值。
+		this.baseSilenceMs = Number.isFinite(this.config.turn?.silenceMs)
+			? this.config.turn.silenceMs
+			: SILENCE_SUBMIT_MS;
+		this.stopSilencePreference = readSilencePreference();
+		if (this.stopSilencePreference !== null) {
+			this.config = { ...this.config, turn: { ...this.config.turn, silenceMs: this.stopSilencePreference } };
+		}
+
 		this.machine = new VoiceMachine(STATES.OFF);
 		this.listeners = new Set();
 		this.generation = 0;
@@ -154,6 +165,8 @@ export class VoiceController {
 			pending: "",
 			/** 本次静音计时的截止时刻（毫秒时间戳），`null` = 没有在计。 */
 			pendingDueAt: null,
+			/** 「停止时长」变更时间戳：面板靠它重渲染（纯 config 变更不会推快照）。 */
+			stopDurationAt: 0,
 			/**
 			 * 语音指令当前会进哪个会话（跨会话功能的唯一关键信息）。
 			 *
@@ -1278,7 +1291,7 @@ export class VoiceController {
 	 * 用户说到一半（想词、换气）就被提交上半句；一个意图被拆成好几轮对话。
 	 *
 	 * 所以片段一律先经 `TurnGate` 攒着，只有
-	 *   - 静音满 `turn.silenceMs`（默认 5 秒），或
+	 *   - 静音满 `turn.silenceMs`（默认 3 秒，面板可调），或
 	 *   - 用户单击语音球（手动「我说完了」），或
 	 *   - 触到单轮硬上限（连续不断说话的安全阀）
 	 * 才真正走 `runCommand` 提交一次。
@@ -1461,6 +1474,35 @@ export class VoiceController {
 		// 广播一次让面板的勾选状态跟着变（纯 config 变更不会触发重渲染）。
 		this.patch({ keepWakeWordAt: Date.now() });
 		return next;
+	}
+
+	/** 当前生效的静音提交阈值（毫秒）。 */
+	get stopSilenceMs() {
+		return this.turnGate?.silenceMs ?? this.baseSilenceMs ?? SILENCE_SUBMIT_MS;
+	}
+
+	/**
+	 * 设置面板：改「停止时长」并立刻生效、刷新后保留。
+	 *
+	 * `null` / `"config"` 是「跟随配置」：回到宿主下发的 `turn.silenceMs`，
+	 * 而不是回到某个写死的默认值 —— 否则用户改了 cordis.patch.yml 之后
+	 * 点「跟随配置」反而会被客户端默认值顶掉。
+	 *
+	 * 若此刻已有待提交片段，`TurnGate.setSilenceMs()` 会从切换时刻重新
+	 * 起算计时，避免改设置本身触发一次提交。
+	 *
+	 * @param value - 毫秒档位或「跟随配置」哨兵。
+	 * @returns 实际生效的阈值（毫秒）。
+	 */
+	setStopSilence(value) {
+		const next = writeSilencePreference(value);
+		const effective = next ?? this.baseSilenceMs;
+		this.stopSilencePreference = next;
+		this.config = { ...this.config, turn: { ...this.config.turn, silenceMs: effective } };
+		this.turnGate?.setSilenceMs(effective);
+		// 广播一次让面板的下拉值跟着变（纯 config 变更不会触发重渲染）。
+		this.patch({ stopDurationAt: Date.now() });
+		return effective;
 	}
 
 	/**

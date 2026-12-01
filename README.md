@@ -7,7 +7,7 @@
 一个 DSH bundle 插件：宿主半（配置 / 润色 / 路由 / worker 专家 / **专家技能** /
 **委托中枢** / **互动中枢** / 语音代理）+ 客户端半（浮层 / 状态机 / 唤醒 / 播报）。
 
-版本：`2.4.4`（V2.4.4 = 修「浏览器识别能唤醒、本地 SenseVoice 唤不醒」：**换引擎时没有重新下发唤醒短档**，新引擎退回常规档（2000 字节下限）把「小凤」短片段静默丢掉；同时把唤醒片段钉成 `zh`（避免短片段语言自动检测判错）、起音降到 1 帧（少丢半个字）、丢掉片段不再静默、新增「唤醒自检」按钮与识别流水；V2.4.3 = 修「喊小凤仍唤不醒」的**第四层**：宿主 SenseVoice worker 不再对客户端已切好的短片段二次 VAD 切句，改为短音频整段直推 decode，VAD 零段还有兜底；V2.4.2 = 修客户端三层：短唤醒词不再被 VAD 丢弃、繁体/同音写法能命中、休眠真能喊醒；V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
+版本：`2.4.5`（V2.4.5 = 两项收口：① 停止时长从 5 秒减到 **3 秒**，设置面板新增「停止时长」可即时切 3/5/8/10 秒或「跟随配置」（三态持久化）；② **助手职责固定**为理解问题 / 语义识别 / 分配任务 / 了解进度 / 汇总结果，`DEFAULT_PERSONA` 写明禁令，`agent.rootPreset=none` 让根 agent 真的没有文件/命令工具，专家仍用 `standard`。V2.4.4 = 修「浏览器识别能唤醒、本地 SenseVoice 唤不醒」：**换引擎时没有重新下发唤醒短档**，新引擎退回常规档（2000 字节下限）把「小凤」短片段静默丢掉；同时把唤醒片段钉成 `zh`（避免短片段语言自动检测判错）、起音降到 1 帧（少丢半个字）、丢掉片段不再静默、新增「唤醒自检」按钮与识别流水；V2.4.3 = 修「喊小凤仍唤不醒」的**第四层**：宿主 SenseVoice worker 不再对客户端已切好的短片段二次 VAD 切句，改为短音频整段直推 decode，VAD 零段还有兜底；V2.4.2 = 修客户端三层：短唤醒词不再被 VAD 丢弃、繁体/同音写法能命中、休眠真能喊醒；V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
 
 > **新用户请先看 [INSTALL.md](./INSTALL.md)** —— 独立的安装与使用说明（前置要求、
 > 安装、配置、语音/专家/会话命令、验证、卸载、识别后端）。本 README 偏设计原理与历史踩坑。
@@ -386,7 +386,7 @@ V1.4 加上**专家技能**与**统一互动流**：
 
 | Worker | 会话 | 领域职责 | 技能 |
 |---|---|---|---|
-| `general`（小凤·通用） | 根 agent 会话（兜底，不委托） | 杂项与无归属指令（含通用执行能力） | — |
+| `general`（小凤·通用） | 根 agent 会话（兜底，不委托） | 语义理解、任务分发、进度跟进、结果汇总；不操作文件/目录、不生成报告、不调工具 | — |
 | `bioinfo`（小因·基因分析） | `session-voice-worker-bioinfo-v2` | 体细胞突变检测/注释、变异临床分级、可靶向性、出报告 | `somatic-mutation-report` |
 | `pathologist`（小理·病理分析） | `session-voice-worker-pathologist` | 病理读片、肿瘤细胞检测、分级、诊断意见 | — |
 | `protein-designer`（小蛋·蛋白设计） | `session-voice-worker-protein-designer` | 结合物设计、结构预测评估、序列优化 | — |
@@ -562,7 +562,7 @@ frontmatter 需要 `name`（小写+连字符）与 `description`；正文就是�
 | 3. 语音进行 session 轮对话 | 首次使用时自建「小凤语音会话」并 `retain` 住，指令直接 `prompt` 进去；订阅该会话事件流，`turn/end` 取最后一条 assistant 文本作为回答。多轮天然成立（同一会话上下文） | `core/session.js` |
 | 4. 语音回答与播报 | 回答先按 Markdown 清洗（去代码块/链接/表格线，跳过推理块），再按句切分逐句播；引擎可选系统语音或上游 TTS | `core/text.js`、`core/tts.js` |
 | 5. 静默 1 分钟休眠；提示音/agent 消息唤醒后播报 | 进入 `active` 即武装 60s 计时，到点进 `sleeping`；休眠中收到 `turn/end` → 响提示音 → 直接进 `speaking` 播报 → **播完回 `active`（正在听）**，接着说话即可。手动唤醒走 点击/`Alt+Shift+V`。**V2.4.2 起休眠默认常听唤醒词**（麦克风不关、只做本地识别），喊「小凤」可直接唤醒；关掉开关才释放麦克风 | `core/controller.js`、`core/machine.js` |
-| **6. 声音停止满 5 秒才算一轮说完** | 识别片段先经 `TurnGate` 攒成整轮，静音满 `turn.silenceMs`（默认 5s）才提交一次；单击语音球＝立即提交；连续说话由 `turn.maxTurnMs`（5min）兜底 | `core/turn.js`、`core/controller.js` |
+| **6. 声音停止满 3 秒才算一轮说完** | 识别片段先经 `TurnGate` 攒成整轮，静音满 `turn.silenceMs`（默认 3s）才提交一次；设置面板「停止时长」可即时切 3/5/8/10 秒或「跟随配置」；单击语音球＝立即提交；连续说话由 `turn.maxTurnMs`（5min）兜底 | `core/turn.js`、`core/controller.js`、`core/silence-preference.js` |
 | **7. 不把模型输出/环境音回灌模型** | 播报后延迟 `ECHO_GUARD_MS` 再开麦切断声学回环；再把助手说过的话归一化后做**双向包含**比对，识别到的回声直接丢弃；思考中默认关麦 | `core/echo.js`、`core/controller.js` |
 | **8. 说话时是「播报中」而非「思考中」；说完回「正在听」继续接收语音** | 回答落地即 `thinking → speaking`；播完 `speaking → active`（**正在听**，接着说话即可，不必再喊唤醒词），静默满 60s 才休眠。用户单击打断＝同样进听写 | `core/machine.js`、`core/controller.js` |
 | **9. 常驻会话「可见但一眼可辨」** | 需求原文是"隐藏常驻会话"。DSH 里能"让会话不出现在侧边栏"的三条路**全部会把助手弄坏**（见下节证伪表），所以改成：`sessionTitle.rename()` 给它钉一个标注名（默认「小凤 · 常驻助手」）。`user` 来源会**钉住标题**，自动起名不再覆盖它 | `lib/identity.js`、`lib/config.js` 的 `session.label` |
@@ -572,6 +572,7 @@ frontmatter 需要 `name`（小写+连字符）与 `description`；正文就是�
 | **13. V2.4.2：喊「小凤」真的能唤醒** | 三层各修一处：① `HttpAsrEngine` 加**唤醒监听档**（待机/休眠用 300ms 收尾 + 600 字节下限，短促两个字不再被 VAD 当噪声丢），切到 `active` 恢复常规档防切碎整句；② `wakeword.js` 加**读音等价表**（小鳳/晓峰/小锋/… 与「小凤」同 key），仅在待机/休眠且整段长度 ≤ 唤醒词+1 时启用防误唤醒；③ `keepWakeWord` 从死配置变成真生效（休眠不关麦、`handleFinal` 加 SLEEPING 分支），默认 true，设置面板可关且落 localStorage | `core/engines/http.js`、`core/wakeword.js`、`core/wake-preference.js`、`core/controller.js`、`ui/Orb.js` |
 | **14. V2.4.3：短音频真的能被识别出来**（补上四层里最后一处断点） | **V2.4.2 的探针全绿但用户仍唤不醒** —— 它们用 `__xfvDebug.feed(text)` 把文本直接注入 `handleFinal`，绕过了 `MediaRecorder → onSegmentReady → recognize → /asr/local → onFinal` 整段。真机诊断发现宿主 `lib/asr/worker.js` 对客户端**已经切好**的短片段又用 Silero VAD 二次切句（`minSpeech 0.25` / `minSilence 0.5`），0.5–0.9s 的「小凤」一个 segment 都不吐 → `decode()` 零次 → 返回 `text:""` → `onSegmentReady` 见空串不调 `onFinal` → 唤醒判定根本没机会跑。修法：短音频（≤`shortUtteranceSeconds`，默认 3s）**整段直推 decode**；长音频才走 VAD 切句；两条路都带「零段兜底直推」，绝不静默返回空文本。响应带回 `mode`/`segments` 供真机断言 | `lib/asr/segment.js`、`lib/asr/worker.js`、`lib/asr/runtime.js`、`lib/config.js`；回归 `tests/asr-short-utterance.test.mjs`、`tests/asr-worker-short.test.mjs`、`tools/smoke-wake-asr-http.mjs`、`tools/cdp-wake-chain-probe.mjs` |
 | **15. V2.4.4：本地 SenseVoice 也真的能唤醒**（第五处断点：换引擎） | 用户报「浏览器识别能唤醒、本地 SenseVoice 唤不醒」。差别不在识别精度，而在 **VAD 档位**：唤醒短档只在**状态迁移**时下发，`swapEngine()` 换引擎只恢复了"之前是否在听"，新引擎于是用构造默认的常规档（700ms 收尾 / **2000 字节下限**）听「小凤」—— 0.4–0.6 秒的片段被下限直接丢掉，而且**不报错**。换引擎又几乎总发生在待机中（异步探测完成 / 用户在面板里选引擎）。修法：把「是否开麦 + 用哪一档」抽成 `listen-policy.js` 的单一判据，状态迁移与换引擎共用，换引擎后**重新下发**；唤醒片段标记 `wake=true` 让识别器把 `auto` 钉成 `zh`（短片段语言自动检测必错，同 Whisper 老坑）；唤醒档起音 2 帧→1 帧（确认起音的那 100ms 录不到，「小」的声母会被切掉）；被下限丢掉的片段改为上报 `dropped` 而不是静默 return；设置面板加**「唤醒自检」**（录 3 秒显示模型实际听到的原文）+ `__xfvDebug.asrLog()` 识别流水，把"唤不醒只有一个表现"这个黑洞堵掉 | `core/listen-policy.js`、`core/controller.js`、`core/engines/http.js`、`core/engines/speech.js`、`core/instance.js`、`ui/Orb.js`、`ui/styles.js`；回归 `tests/listen-policy.test.mjs`、`tests/wake-vad.test.mjs`、`tools/cdp-engine-swap-probe.mjs` |
+| **16. V2.4.5：停止时长可调 + 助手职责固定** | ① `turn.silenceMs` 默认 5s→**3s**（`cordis.patch.yml` / `constants.js` / `config.js` / `runtime.js` 四处一致），面板新增「停止时长」下拉（3/5/8/10 秒 / 跟随配置，`silence-preference.js` 三态持久化），`TurnGate.setSilenceMs()` 幂等且改设置**绝不触发提交**；② 助手只理解/识别/分发/跟进/汇总：`DEFAULT_PERSONA` 写四条禁令、路由 prompt 把动手活一律派给专家、`agent.rootPreset=none` 让根 agent 真的没有文件/命令工具（专家仍 `preset: standard`，两个旋钮独立）。 | `core/silence-preference.js`、`core/turn.js`、`core/controller.js`、`ui/Orb.js`、`lib/agent.js`、`lib/router.js`、`lib/workers.js`、`lib/config.js`、`index.js`；回归 `tests/silence-preference.test.mjs`、`tests/host.test.mjs`、`tests/debug-surface.test.mjs`、`tools/cdp-stop-duration-probe.mjs` |
 
 ### 需求 12：提问应答的两条来源与一条边界
 
@@ -674,7 +675,7 @@ off ──start──▶ standby ──「小凤」──▶ active ──指令
 | 防线 | 位置 | 钉死什么 |
 |---|---|---|
 | ① 回声过滤 | `handlePartial` / `handleFinal` 最前 | 助手自己刚念的话（含同音错字）不得当成用户指令 |
-| ② 轮次门槛 | `TurnGate`，唯一提交入口 | 片段 ≠ 发言；静音满 5s 或手动才提交 |
+| ② 轮次门槛 | `TurnGate`，唯一提交入口 | 片段 ≠ 发言；静音满 3s（面板可调）或手动才提交 |
 | ③ 播报后静默期 | `armEchoGuard()`（从 `SPEAKING` 进 `ACTIVE`/`STANDBY` 都走） | 报完不立刻开麦，等外放余响散掉 |
 | ④ 时间地板 | `session.js` | 异步水合涌入的**历史**事件不触发回调 |
 | ⑤ 换代计数 | `generation` | 在途异步回调跨代自废 |
@@ -827,7 +828,8 @@ dsh plugin --profile web add "$PWD"
       enabled: true
       sessionId: 'session-voice-assistant-root-v2'   # V1.8 换新，干净启动（旧会话已备份移出）
       steer: true                # 允许思考中插话纠偏（还要 turn.steerWhileThinking 也为真）
-      # persona 留空用内置默认（含职责边界段：不闲聊临床/生医/科研，被问起直说职责）
+      # persona 留空用内置默认（职责边界 + V2.4.5 四条禁令）
+      rootPreset: none           # 助手不挂文件/命令工具；专家仍用 agent.preset: standard
     routing:                     # 两层架构第一层：小凤做 router，把指令派给专家
       enabled: true
       timeoutMs: 10000           # 路由 LLM 超时。**冷启动首调约 6s**，别调到 6s 附近
@@ -843,7 +845,7 @@ dsh plugin --profile web add "$PWD"
       limit: 200
       catchupWindowMs: 600000    # 追补窗口：比这更老的只记账不播（防止攒一天回来一次念完）
     turn:
-      silenceMs: 5000            # 声音停止多久 = 这一轮说完了（下界 3s / 上界 10min）
+      silenceMs: 3000            # 声音停止多久 = 这一轮说完了（下界 3s / 上界 10min）
       maxTurnMs: 300000          # 单轮硬上限：连续说话时的安全阀（自动抬到 ≥ silenceMs+5s）
       echoGuard: true            # 识别到助手自己刚念的话就丢弃
       steerWhileThinking: false  # 思考中是否开麦插话（默认关，开麦易把环境人声当插话）
@@ -854,10 +856,14 @@ dsh plugin --profile web add "$PWD"
 ```
 
 **`turn.silenceMs` 是需求「不要还没说完就提交」的主旋钮。** 调小的代价是
-用户说长句时容易被从中截断；调大的代价是每轮要多等这么久。**默认 5 秒**
-（2026-11-19 从 10 秒调小）：人说话的句中停顿（想词、换气）一般 2–5 秒，
-5 秒能跨过多数停顿且等待感更短；若发现话说到一半被提交，调大这个值即可。
-等不及可以**单击语音球**立即提交，不必改配置。
+用户说长句时容易被从中截断；调大的代价是每轮要多等这么久。**默认 3 秒**
+（2026-11-19 从 10 秒调到 5 秒，2026-12-01 按用户要求再调到 3 秒）：
+已到宿主夹取的下界，再短就容易把句中停顿当成说完。若发现话说到一半被提交，
+调大这个值即可。等不及可以**单击语音球**立即提交，不必改配置。
+
+设置面板的「停止时长」是同一旋钮的用户层入口：选 3/5/8/10 秒立即生效并落
+`localStorage`（刷新保留），选「跟随配置」回到这里的值。切换时若已有待提交内容，
+计时从切换那一刻**重新起算**——改设置本身永远不该触发一次提交。
 
 **密钥只留在宿主**：`asr.http.apiKey` / `tts.http.apiKey` 不会下发到浏览器
 （下发走白名单拷贝，不是黑名单删除）。
@@ -886,7 +892,7 @@ dsh plugin --profile web add "$PWD"
 > 麦克风仍然开着、随时能收到您的声音，但要再喊一次「小凤」才进入听写。
 > 若想立刻接着说，**单击一次语音球**（打断播报）即可直接进听写，不必喊唤醒词。
 
-> **为什么说到一半不提交了**：默认「声音停止满 5 秒」才算一轮结束。
+> **为什么说到一半不提交了**：默认「声音停止满 3 秒」才算一轮结束。
 > 中途转录照常显示在气泡里（标记「待提交」），只是不发给模型 ——
 > 所以界面上看到文字在涨、助手却不回，是**正常行为**，不是卡住。
 > 单击语音球可以立刻提交。
@@ -942,6 +948,7 @@ node tests/experts.test.mjs         # 专家技能扫描/注册、多来源合�
 node tests/asr-short-utterance.test.mjs # V2.4.3 短音频直推/VAD 零段兜底策略（纯函数）
 node tests/asr-worker-short.test.mjs    # V2.4.3 worker 真的跑了 decode（假 native 驱动）
 node tests/listen-policy.test.mjs       # V2.4.4 监听策略/换引擎重下发/唤醒片段语言（纯函数）
+node tests/silence-preference.test.mjs  # V2.4.5 停止时长三态偏好（纯函数）
 node tools/smoke-bundle.mjs         # 客户端 bundle 语法/模块表/apply/卸载清理
 node tools/smoke-host.mjs           # 宿主半在 fake ctx 上跑通 API 端点
 node tools/smoke-delegation-http.mjs # V1.4 真机派单 → 回报 → 互动流按时间播报
@@ -949,6 +956,7 @@ node tools/smoke-agent-route.mjs    # 常驻 agent 模型路由（钉死最隐�
 node tools/smoke-wake-asr-http.mjs  # V2.4.3 真机：短音频后端真的出文本（mode=direct）
 node tools/cdp-wake-chain-probe.mjs # V2.4.3 真浏览器：webm → onSegmentReady → onFinal → 唤醒
 node tools/cdp-engine-swap-probe.mjs # V2.4.4 真浏览器：待机中换引擎后仍是唤醒短档
+node tools/cdp-stop-duration-probe.mjs # V2.4.5 真浏览器：面板切档/刷新保留/跟随配置
 node tools/diag-sensevoice-vad.mjs  # 排障：Silero VAD 参数对短片段出段的影响
 node build.mjs --check              # 只校验不写盘
 node tools/verify-live.mjs          # 对运行中的 dsh 做装机验收（需要 dsh 已启动）
@@ -1410,7 +1418,7 @@ hydration: { bindEntryCount:0, cursorAtBind:-1, boundAt:...267, entryCountNow:11
 两个容易写错的细节，都已在代码里注明：
 
 1. **休眠计时必须排在静音提交之后**。两者都长在"静音"上：默认休眠 60s、
-   静音提交 5s，若两个截止点撞在同一次到点，休眠先执行 → 状态离开 `active`
+   静音提交 3s，若两个截止点撞在同一次到点，休眠先执行 → 状态离开 `active`
    → 整轮发言被丢掉，用户说了半天什么也没发生。所以有内容待提交时休眠下限
    抬到 `silenceMs + 5s`（默认 60s 休眠本来就更长，但用户把 `silenceMs` 调到
    接近或超过休眠阈值时，这条下界就是唯一的保护）。
@@ -1687,7 +1695,7 @@ Chrome 的 `--use-fake-device-for-media-stream` **不是静音**，它循环播�
 曾出现不一致（一边 `5000`、一边 `10000`），那段注释自己还前后矛盾。
 `smoke-turn-gate` 里那条 `完成判据是 X 秒` 就是专门钉这个一致性的哨兵 ——
 **它红了不是"测试太死"，而是真的出现了"代码默认 10s、实机跑 5s"的幽灵差异**。
-2026-11-19 按用户要求统一收到 **5 秒**：四层（`cordis.patch.yml` /
+2026-11-19 先统一到 **5 秒**，2026-12-01 按用户要求再收到 **3 秒**：四层（`cordis.patch.yml` /
 `constants.js` / `config.js` 默认 / 三套测试 + 本哨兵）已一并改齐。
 教训：改这类旋钮时，注释与值必须一起改；跨文件的一致性靠断言钉，不靠记性。
 
@@ -1957,7 +1965,7 @@ worker 的归档自愈 `inject` 拿不到 `workspaceRegistry`，于是报
 | 离线、抗噪唤醒 | 内置 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 的中文 KWS wasm（`sherpa-onnx-kws-zipformer-wenetspeech-3.3M`，约 32 MB，GitHub Release 本机可直连），关键词用拼音写成 `x iǎo f èng`，实现真·常驻低功耗唤醒 |
 | 离线高质量识别 | 装 `dsh-ears` 并把它的后端设为 `local-whisper`，本插件 `asr.engine: ears` 即自动继承 |
 | 思考中插话 | 把 `turn.steerWhileThinking` 打开，识别到的文本以 `mode: 'steer'` 提交，实现"说错就纠"（代码已就位，默认关是怕环境人声被当插话） |
-| 更聪明的"说完了"判据 | 现在靠**纯静音时长**判一轮结束（简单、可预测、无额外依赖），默认 5s 是"够长不截半句 / 够短不干等"的折中（曾经设 60s、10s，实测体验太长）。更好的做法是判**语义完整**：句尾语气词（"…了"、"…吧"）加权、或让模型判"这句话说完了没有"。代价是引入不确定性，需要先积累真实语料再决定阈值 |
+| 更聪明的"说完了"判据 | 现在靠**纯静音时长**判一轮结束（简单、可预测、无额外依赖），默认 3s 是"够长不截半句 / 够短不干等"的折中（曾经设 60s、10s、5s，实测体验太长）。更好的做法是判**语义完整**：句尾语气词（"…了"、"…吧"）加权、或让模型判"这句话说完了没有"。代价是引入不确定性，需要先积累真实语料再决定阈值 |
 | 流式播报 | 上游 TTS 改 SSE 流式播放，首字延迟可降到 200ms 内 |
 | 多模态播报 | 播报时同步高亮会话里对应的那段文本（需要 `uiConversation` 的定位能力） |
 | 历史的确定性切分 | 现在靠"事件时间戳 + 2s 容差"判历史回放（见第七节坑三），同机部署够用但**依赖两端时钟一致**。更稳的做法是让事件窗口自己给出"水合完成"信号（或暴露 `hasMore`/水合轮次），从此不依赖时钟 |

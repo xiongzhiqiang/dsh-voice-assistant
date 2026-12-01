@@ -32,7 +32,7 @@ const FALLBACK = {
 	memory: { global: false, active: false },
 	// 轮次门槛：宿主缺失时也必须有一份可用默认值，否则客户端会以
 	// `undefined` 建 `TurnGate`（退化成内置默认，但界面显示会缺字段）。
-	turn: { silenceMs: 5000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false },
+	turn: { silenceMs: 3000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false },
 	ui: { position: "bottom-right", accent: "#2f6bff", showTranscript: true },
 	capabilities: { polishAvailable: false, asrHttpReady: false, ttsHttpReady: false, agentAvailable: false },
 };

@@ -46,6 +46,10 @@ function stub() {
 		runCommand: () => Promise.resolve(),
 		setKeepWakeWord(value) { return value === true; },
 		get keepWakeWord() { return true; },
+		setStopSilence(value) { return value === "config" ? 3000 : Number(value); },
+		get stopSilenceMs() { return 3000; },
+		get stopSilencePreference() { return null; },
+		get baseSilenceMs() { return 3000; },
 		get asrPreference() { return { engine: "auto", language: "auto", manual: false }; },
 		get failLog() { return []; },
 		get speechAvailable() { return true; },
@@ -79,8 +83,16 @@ try {
 	check("诊断面报出麦克风状态", info.engineWanted, true);
 	check("诊断面报出唤醒词", info.word, "小凤");
 
+	// 「停止时长」新增钩子：动作是函数、诊断是对象，且不能互相同名覆盖。
+	const stop = debug.stopDuration();
+	check("setStopDuration 是动作钩子（函数）", typeof debug.setStopDuration, "function");
+	check("stopDuration 是诊断钩子（对象）", typeof stop, "object");
+	check("两者不是同一个名字", debug.setStopDuration === debug.stopDuration, false);
+	check("诊断面报出停止时长三值", [stop.effectiveMs, stop.preferenceMs, stop.baseMs], [3000, null, 3000]);
+	check("setStopDuration 走真实 setter", debug.setStopDuration("5000"), 5000);
+
 	// 既有脚本还会用到这些动作钩子，一并钉住别被后续新增字段覆盖。
-	for (const key of ["feed", "ask", "snapshot", "trace", "forceState", "submit", "turnEnd"]) {
+	for (const key of ["feed", "ask", "snapshot", "trace", "forceState", "submit", "turnEnd", "setStopDuration"]) {
 		check(`动作钩子 ${key} 仍是函数`, typeof debug[key], "function");
 	}
 } finally {

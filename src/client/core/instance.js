@@ -185,6 +185,17 @@ export function setController(controller) {
 			 * 通常是那几句被回声抑制吃掉了 —— 对照 `echo()` 看。
 			 */
 			turn: () => controller.turnGate?.inspect() ?? null,
+			/**
+			 * 设置面板「停止时长」的动作钩子（真机探针走真实 setter，不绕过接线）。
+			 * @returns 实际生效的阈值（毫秒）。
+			 */
+			setStopDuration: (ms) => controller.setStopSilence(ms),
+			/** 停止时长诊断面：有效值 / 用户偏好 / 宿主基准值，三者分开才看得出覆盖关系。 */
+			stopDuration: () => ({
+				effectiveMs: controller.stopSilenceMs ?? null,
+				preferenceMs: controller.stopSilencePreference ?? null,
+				baseMs: controller.baseSilenceMs ?? null,
+			}),
 			/** 回声抑制状态：`suppressed` 大于 0 说明确实拦下了自说自话。 */
 			echo: () => controller.echoGuard?.inspect() ?? null,
 			/**

@@ -116,13 +116,14 @@ V1.8 常用项：
     tts:
       engine: 'browser'                 # browser=系统语音零延迟 | http
     turn:
-      silenceMs: 5000                   # 声音停多久算"这轮说完"（3s–10min）
+      silenceMs: 3000                   # 声音停多久算"这轮说完"（3s–10min）
       maxTurnMs: 300000
       echoGuard: true
     agent:
       enabled: true
       sessionId: 'session-voice-assistant-root-v2'   # 常驻助手会话 id（V1.8 换新）
       persist: true
+      rootPreset: none             # V2.4.5：助手不挂文件/命令工具（专家仍用 preset: standard）
     memory:
       global: false                     # 全局记忆（对所有会话生效），默认关闭
       text: ''
@@ -134,6 +135,9 @@ V1.8 常用项：
 ⚠️ **`turn.silenceMs` 是「四层一致」旋钮**：实机值在 `cordis.patch.yml`，代码默认在
 `lib/config.js`，客户端兜底在 `src/client/core/constants.js` + `runtime.js`，还有测试哨兵。
 只改一处会造成「代码默认 10s、实机跑 5s」的幽灵差异。改宿主半配置**必须重启 DSH**。
+
+日常调整不必改文件：设置面板的「停止时长」可即时切 3 / 5 / 8 / 10 秒，选择存在浏览器
+偏好里（刷新保留），选「跟随配置」则回到 `cordis.patch.yml` 的值。面板选项只作用于当前浏览器。
 
 ---
 
@@ -239,7 +243,7 @@ persona / skills / label / description）需重启 DSH** —— 已建 agent 的
 
 ### 4.3 常见问题
 
-- **说完不提交？** 默认要静音满 5 秒才算一轮结束，中途文字在涨但不发给模型是正常的；
+- **说完不提交？** 默认要静音满 3 秒才算一轮结束（面板「停止时长」可改），中途文字在涨但不发给模型是正常的；
   单击语音球可立即提交。
 - **喊「小凤」叫不醒？** V2.4.2 起休眠默认常听唤醒词（内置识别是本地推理，
   音频只走 127.0.0.1）。先确认：① 首次要点一次语音球（浏览器要求用户手势才
@@ -287,6 +291,7 @@ npm run probe:visuals       # 真浏览器：素材/桌宠/拖拽/音球
 npm run probe:wake          # 真浏览器：唤醒词写法 / 休眠唤醒 / 常听开关
 npm run probe:wake-chain    # 真浏览器：webm → onFinal → 唤醒 全链路
 npm run probe:engine-swap   # 真浏览器：待机中换引擎后仍是唤醒短档（V2.4.4）
+npm run probe:stop-duration # 真浏览器：停止时长切档/刷新保留/跟随配置（V2.4.5）
 npm run probe:wake-asr      # 真机：短音频后端真的出文本（mode=direct）
 npm run probe:expert-cmd    # 语音专家命令
 npm run probe:session-cmd -- "<带 token 的 URL>"   # 语音会话命令
@@ -298,7 +303,7 @@ npm run probe:session-cmd -- "<带 token 的 URL>"   # 语音会话命令
 # 1) 取 token（按 mtime 取最新日志里的 token）
 # 2) GET /?token=xxx → 303 + Set-Cookie
 # 3) 带 cookie 访问：/plugins/dsh-voice-assistant/api/health
-#    期望：HTTP 200、version=2.4.4、ok=true、problems=[]、asrLocal.native 两项为 true
+#    期望：HTTP 200、version=2.4.5、ok=true、problems=[]、asrLocal.native 两项为 true
 ```
 
 ---
@@ -397,18 +402,27 @@ asr:
 
 ## 9. 版本
 
-`2.4.4` · MIT License · 详细变更与历史踩坑见 [README.md](./README.md)。
+`2.4.5` · MIT License · 详细变更与历史踩坑见 [README.md](./README.md)。
 
-V2.4.4（本版）修「**浏览器识别能唤醒、本地 SenseVoice 唤不醒**」。差别不在
-识别精度，而在 VAD 档位：唤醒短档（300ms 收尾 / 600 字节下限）只在**状态
-迁移**时下发过一次，`swapEngine()` 换引擎时没重新下发，新引擎于是用默认的
-常规档（700ms 收尾 / **2000 字节**下限）听「小凤」—— 0.4–0.6 秒的片段被
-直接丢掉，而且不报错。换引擎又几乎总发生在待机中（异步探测完成、在面板里
-选引擎），所以症状稳定复现；Web Speech 不走这套 VAD，才呈现为"浏览器行、
-本地不行"。现在判据抽成 `core/listen-policy.js`，迁移与换引擎共用且幂等；
-唤醒片段钉 `zh`；起音 2 帧→1 帧；丢失片段上报 `dropped` 而非静默 return。
-面板新增**「唤醒自检」**（录 3 秒显示实际听到的原文）。**本次客户端与宿主
-都有改动：重启 DSH 后请硬刷新一次页面。**
+V2.4.5（本版）在 V2.4.4 基线上只做两件事：
+
+1. **停止时长 5 秒 → 3 秒**：`turn.silenceMs` 默认值的四处
+   （`cordis.patch.yml` / `constants.js` / `config.js` / `runtime.js`）一并收到
+   3 秒，测试哨兵同步。设置面板新增「停止时长」下拉，可即时切 3 / 5 / 8 / 10
+   秒或「跟随配置」，选择落浏览器偏好（刷新保留）；切档时若已有待提交内容，
+   计时从切换那一刻重新起算，改设置本身不会触发提交。
+2. **助手职责固定**：小凤只理解问题、语义识别、分配任务、了解进度、汇总结果。
+   `DEFAULT_PERSONA` 明写「不操作文件/文件夹、不写代码、不生成报告、不调用
+   工具、不执行命令」，路由 prompt 把动手活一律派给专家；更关键的是
+   `agent.rootPreset=none` 让根 agent **真的没有**文件/命令工具，专家仍用
+   `agent.preset: standard`（两个旋钮独立，派单架构不空转）。
+
+**升级后需要重启 DSH + 硬刷新浏览器**（宿主与客户端都改了）。
+
+V2.4.4 修「**浏览器识别能唤醒、本地 SenseVoice 唤不醒**」：唤醒短档只在状态
+迁移时下发，`swapEngine()` 换引擎后没重下发，新引擎退回常规档把「小凤」短片段
+静默丢掉；现在判据抽成 `core/listen-policy.js`，迁移与换引擎共用且幂等，并有
+「唤醒自检」按钮与识别流水。
 
 V2.4.3 修的是第四层：宿主 SenseVoice worker 曾对客户端**已经切好**的短片段
 再做一次 Silero VAD 切句，0.5–0.9 秒的「小凤」被判成非语音段 → 一次

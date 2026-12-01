@@ -27,6 +27,7 @@ import { h, useStore } from "./dom.js";
 import { positionStyle } from "./drag.js";
 import { useDrag } from "./useDrag.js";
 import { engineOptions } from "../core/asr-preference.js";
+import { FOLLOW_CONFIG, stopDurationOptions } from "../core/silence-preference.js";
 
 /** 长按判定时长（毫秒）。 */
 const LONG_PRESS_MS = 600;
@@ -734,6 +735,43 @@ function KeepWakeSection(props) {
 }
 
 /**
+ * 「停止时长」选择器（静音多久算这一轮说完）。
+ *
+ * 与 AsrSection / KeepWakeSection 一样是独立组件：里面有 `useCallback`，
+ * 必须在 renderPanel 里以 `h(StopDurationSection, …)` 挂载，不能在条件分支里直接调用。
+ * 不持有 React state —— 真相在 controller 的偏好里，只读快照的 `stopDurationAt`
+ * 触发重渲染，多存一份 state 只会漂移。
+ *
+ * @param props - `{ controller, snapshot }`。
+ */
+function StopDurationSection(props) {
+	const { controller, snapshot } = props;
+	void snapshot.stopDurationAt;
+	const selected = controller.stopSilencePreference === null
+		? String(FOLLOW_CONFIG)
+		: String(controller.stopSilencePreference);
+	const onChange = React.useCallback(
+		(event) => controller.setStopSilence(event.target.value),
+		[controller],
+	);
+	return h(
+		"label",
+		{
+			className: "xfv-asr-row",
+			title: "静音多久算这轮说完；改设置不会立刻提交已攒内容，等不及请单击语音球",
+		},
+		h("span", { className: "xfv-asr-label" }, "停止时长"),
+		h(
+			"select",
+			{ className: "xfv-select", value: selected, onChange, "data-xfv": "stop-duration" },
+			...stopDurationOptions(controller.baseSilenceMs).map((option) =>
+				h("option", { key: option.value, value: option.value }, option.label),
+			),
+		),
+	);
+}
+
+/**
  * 渲染设置/状态面板。
  * @param controller - 语音控制器。
  * @param snapshot - 当前快照。
@@ -813,7 +851,9 @@ function renderPanel(controller, snapshot, onClose) {
 				? "已关闭（不播报审批 / 提问 / 汇报）"
 				: `已开启（审批 ${controller.config.interactions?.announceApprovals === false ? "关" : "开"}，提问 ${controller.config.interactions?.announceQuestions === false ? "关" : "开"}；只播报，不代答）`,
 		),
-		row("完成判据", `静音 ${Math.round((controller.config.turn?.silenceMs ?? 5000) / 1000)} 秒提交（单击语音球可立即提交）`),
+		row("完成判据", `静音 ${Math.round((controller.stopSilenceMs ?? 3000) / 1000)} 秒提交（单击语音球可立即提交）`),
+		// 同一旋钮的用户层入口：切档即时生效、刷新保留，「跟随配置」退回宿主值。
+		h(StopDurationSection, { controller, snapshot }),
 		row("回声抑制", controller.config.turn?.echoGuard === false ? "已关闭" : "已开启"),
 		// 常驻会话在侧边栏的标注名。为什么不是"隐藏"：DSH 没有安全的隐藏
 		// 机制（归档会让助手哑掉、subagent 标记会让会话连不上），所以需求 ①
