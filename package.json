@@ -1,6 +1,6 @@
 {
 	"name": "dsh-voice-assistant",
-	"version": "1.3.1",
+	"version": "2.4.5",
 	"description": "「小凤」always-on voice assistant for DeepSeek Harness: wake-word standby, speech transcription with LLM polish, voice-driven multi-turn session dialogue, spoken replies, and a 60s idle-sleep cycle that wakes on a chime or an incoming agent message.",
 	"type": "module",
 	"main": "index.js",
@@ -46,14 +46,36 @@
 	"files": [
 		"index.js",
 		"lib/",
+		"skills/",
+		"assets/",
+		"vendor/",
+		"tools/setup-asr.mjs",
 		"cordis.patch.yml",
-		"README.md"
+		"README.md",
+		"INSTALL.md"
 	],
 	"scripts": {
 		"build": "node build.mjs",
 		"check": "node build.mjs --check",
-		"test": "node --test tests/host.test.mjs tests/client-core.test.mjs tests/questions.test.mjs",
+		"test": "node --test tests/host.test.mjs tests/experts.test.mjs tests/client-core.test.mjs tests/questions.test.mjs tests/visuals.test.mjs tests/expert-management.test.mjs tests/expert-sessions.test.mjs tests/session-status.test.mjs tests/expert-sync.test.mjs tests/asr-preference.test.mjs tests/local-asr.test.mjs tests/wake-vad.test.mjs tests/debug-surface.test.mjs tests/asr-short-utterance.test.mjs tests/asr-worker-short.test.mjs tests/listen-policy.test.mjs tests/silence-preference.test.mjs",
 		"check:sessions": "node tools/check-session-integrity.mjs",
-		"verify": "node tools/check-session-integrity.mjs && node tools/smoke-host.mjs && node tools/smoke-agent-route.mjs"
+		"setup:asr": "node tools/setup-asr.mjs",
+		"check:bundle": "node build.mjs && node tools/smoke-bundle.mjs",
+		"verify": "node build.mjs && node tools/smoke-bundle.mjs && node tools/check-session-integrity.mjs && node tools/smoke-host.mjs && node tools/smoke-agent-route.mjs",
+		"probe:ledger": "node tools/cdp-ledger-probe.mjs",
+		"probe:delegation": "node tools/smoke-delegation-http.mjs",
+		"probe:visuals": "node tools/cdp-visuals-probe.mjs",
+		"probe:expert-http": "node tools/smoke-expert-http.mjs",
+		"probe:expert-cmd": "node tools/cdp-expert-cmd-probe.mjs",
+		"probe:sessions": "node tools/smoke-sessions-http.mjs",
+		"probe:session-cmd": "node tools/cdp-session-cmd-probe.mjs <url>",
+		"probe:session-status": "node tools/cdp-session-status-probe.mjs",
+		"probe:asr-selector": "node tools/cdp-asr-selector-probe.mjs <url>",
+		"probe:wake": "node tools/cdp-wake-probe.mjs",
+		"probe:wake-asr": "node tools/smoke-wake-asr-http.mjs",
+		"probe:wake-chain": "node tools/cdp-wake-chain-probe.mjs",
+		"diag:sensevoice-vad": "node tools/diag-sensevoice-vad.mjs",
+		"probe:engine-swap": "node tools/cdp-engine-swap-probe.mjs",
+		"probe:stop-duration": "node tools/cdp-stop-duration-probe.mjs"
 	}
 }

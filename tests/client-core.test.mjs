@@ -1,8 +1,10 @@
 /** 客户端纯逻辑自检：状态机、唤醒词、播报文本。不需要浏览器。 */
 import { STATES, EVENTS } from "../src/client/core/constants.js";
 import { nextState, VoiceMachine } from "../src/client/core/machine.js";
-import { findWake, normalizeWithMap } from "../src/client/core/wakeword.js";
+import { findWake, normalizeWithMap, phoneticKey } from "../src/client/core/wakeword.js";
+import { readWakePreference, writeWakePreference, WAKE_PREFERENCE_KEY } from "../src/client/core/wake-preference.js";
 import { assistantTextOf, splitForSpeech, stripForSpeech, textFromContent } from "../src/client/core/text.js";
+import { QuestionBridge } from "../src/client/core/questions.js";
 
 const failures = [];
 const check = (name, actual, expected) => {
@@ -111,6 +113,43 @@ const norm = normalizeWithMap("小 凤，A1");
 check("归一化", norm.normalized, "小凤a1");
 check("下标映射长度一致", norm.map.length, norm.normalized.length);
 check("映射指回原文", "小 凤，A1"[norm.map[0]], "小");
+
+// ── V2.4.2 读音等价容错（真机诊断：SenseVoice 把「小凤」写成繁体/同音字）──
+//
+// 这批复现的是真浏览器探针里**全部唤不醒**的写法，逐条钉住 hit / via /
+// rest 三个产出字段 —— 只断言 hit 的话，rest 把原文吃掉的回归照样能过。
+const fuzzyWake = { ...wake, fuzzy: true };
+check("音节归一：小凤与晓峰同 key", phoneticKey("小凤"), phoneticKey("晓峰"));
+check("繁体「小鳳」命中（fuzzy）", findWake("小鳳", fuzzyWake).via, "homophone");
+check("繁体「小鳳」rest 为空", findWake("小鳳", fuzzyWake).rest, "");
+for (const variant of ["晓峰", "小锋", "小奉", "小缝", "小蜂", "小封", "曉鳳", "小峯", "小鋒", "小鳯"]) {
+	check(`同音变体「${variant}」命中`, findWake(variant, fuzzyWake).hit, true);
+}
+check("带语气词「小凤啊」走精确路径", findWake("小凤啊", fuzzyWake).via, "literal");
+check("fuzzy 关闭时繁体不命中（active 态不剥正文）", findWake("小鳳", wake).hit, false);
+// 两道防误唤醒闸：整段长度 > 唤醒词长度+1 一律不走 fuzzy。
+check("「小缝纫机」不被误唤醒", findWake("小缝纫机", fuzzyWake).hit, false);
+check("「校风建设」不走 fuzzy（别名精确匹配另算）", findWake("校风建设", { ...fuzzyWake, aliases: [] }).hit, false);
+check("「今天天气怎么样」不被误唤醒", findWake("今天天气怎么样", fuzzyWake).hit, false);
+check("拼音混写「晓feng」不被误唤醒", findWake("晓feng", fuzzyWake).hit, false);
+check("未命中时 via 为空串", findWake("今天天气怎么样", fuzzyWake).via, "");
+check("精确匹配优先于 fuzzy（小凤走 literal）", findWake("小凤", fuzzyWake).via, "literal");
+
+// ── V2.4.2 休眠常听开关的三态持久化（null = 没选过，用配置默认）────────
+const memStore = (() => {
+	const map = new Map();
+	return {
+		getItem: (key) => (map.has(key) ? map.get(key) : null),
+		setItem: (key, value) => map.set(key, String(value)),
+	};
+})();
+check("没存过时返回 null（不擅自替用户决定）", readWakePreference(memStore), null);
+check("写入 true 可读回", writeWakePreference(true, memStore), true);
+check("刷新后仍是 true", readWakePreference(memStore), true);
+check("关掉后刷新仍是 false（默认值顶不回来）", (writeWakePreference(false, memStore), readWakePreference(memStore)), false);
+check("存储的 key 与 xfv:v1 同族", WAKE_PREFERENCE_KEY.startsWith("xfv:v1:"), true);
+check("坏数据当作没选过", readWakePreference({ getItem: () => "maybe" }), null);
+check("存储抛错时降级为没选过", readWakePreference({ getItem: () => { throw new Error("denied"); } }), null);
 
 // ── 播报文本 ──────────────────────────────────────────────────────────
 check("去加粗标记", stripForSpeech("**重要**：先备份"), "重要：先备份");
@@ -1065,7 +1104,7 @@ await (async () => {
 		check("文案：不再原样抛 speech-network", text.includes("speech-network"), false);
 		check("文案：说明了是「连不上识别服务」", text.includes("连不上识别服务"), true);
 		check("文案：点明它依赖境外云端（用户才知道为什么）", text.includes("境外云端"), true);
-		check("文案：给出了下一步（dsh-ears 或上游端点）", text.includes("dsh-ears") && text.includes("上游 ASR"), true);
+		check("文案：给出了下一步（内置本地识别或上游端点）", text.includes("内置本地识别") && text.includes("上游 ASR"), true);
 		check("文案：按 error 级别（用户必须看得见）", notices.at(-1)?.[1], "error");
 		check("死引擎：已记进名单（回退时跳过它）", controller.deadEngines.has("webspeech"), true);
 		controller.dispose();
@@ -1511,6 +1550,149 @@ await (async () => {
 		check("排障：未命中路径可判（不会把 undefined 当命中）", probe.paths.find((p) => p.from === "ctx.get(dshEars)")?.hit, false);
 	}
 })();
+
+// ── 需求②：播报账本（让助手记住已播到哪，刷新不重播）──────────────────
+//
+// 真机症状：助手前面汇报过的内容，再次打开页面时又播报一遍。
+// 根因是所有水位只在内存里，刷新即归零，而服务端队列活在宿主进程里
+// **不受刷新影响** —— 两条合起来就是"每刷新一次就再听一遍旧的"。
+{
+	const { createPlaybackLedger, createSeqWatermark, createSafeStorage, entryIdentity, withinCatchup, memoryStorage, resolveStorage, hashText } = await import("../src/client/core/ledger.js");
+
+	/** 造一个可观察的假存储。 */
+	const makeStore = () => {
+		const map = new Map();
+		return {
+			map,
+			getItem: (key) => (map.has(key) ? map.get(key) : null),
+			setItem: (key, value) => {
+				map.set(key, String(value));
+			},
+			removeItem: (key) => map.delete(key),
+		};
+	};
+
+	// ① 身份：优先用服务端 id，没有就用文本哈希。
+	check("身份用 kind:key", entryIdentity({ kind: "report", key: "job-1" }), "report:job-1");
+	check("身份退化到 jobId", entryIdentity({ kind: "report", jobId: "job-2" }), "report:job-2");
+	check("身份退化到 callId", entryIdentity({ kind: "question", callId: "call-9" }), "question:call-9");
+	check("没有 id 时用文本哈希（同文本同身份）", entryIdentity({ kind: "report", speech: "完成了" }), entryIdentity({ kind: "report", speech: "完成了" }));
+	check("不同文本身份不同", entryIdentity({ kind: "report", speech: "甲" }) === entryIdentity({ kind: "report", speech: "乙" }), false);
+	check("既无 key 又无文本时没有身份", entryIdentity({ kind: "report" }), "");
+	check("哈希稳定且 8 位", hashText("x").length, 8);
+
+	// ② 存储兜底：拿不到 localStorage 也不能崩（退化成内存实现）。
+	check("无 localStorage 时降级为内存存储", resolveStorage(undefined).persistent, false);
+	check("有 localStorage 时算持久化", resolveStorage(makeStore()).persistent, true);
+	const broken = { getItem() { throw new Error("x"); }, setItem() { throw new Error("x"); } };
+	check("读抛异常时返回兜底值而不是崩", createSafeStorage(broken).read("k", { a: 1 }), { a: 1 });
+	check("写抛异常（配额满）时如实返回 false", createSafeStorage(broken).write("k", { a: 1 }), false);
+
+	// ③ 核心：同一份存储上"重建一次账本"= 用户刷新页面。
+	const storage = makeStore();
+	const first = createPlaybackLedger({ scope: "s1", storage });
+	check("首次没有水位", first.cursor, 0);
+	check("首次 claim 通过", first.claim({ kind: "report", key: "job-1", at: 1000 }), true);
+	check("同一条再 claim 被拦（同一次会话内不重播）", first.claim({ kind: "report", key: "job-1", at: 1000 }), false);
+	first.advance(5000);
+	check("水位已推进", first.cursor, 5000);
+
+	// —— 关键断言：刷新（换新实例、同一份存储）后仍然记得 ——
+	const second = createPlaybackLedger({ scope: "s1", storage });
+	check("刷新后水位续上（不再退回 latest）", second.cursor, 5000);
+	check("刷新后同一条仍被拦（这就是需求②要的效果）", second.claim({ kind: "report", key: "job-1", at: 1000 }), false);
+	check("刷新后新的一条照常播", second.claim({ kind: "report", key: "job-2", at: 6000 }), true);
+
+	// ④ 作用域隔离：不同助手实例（不同 DSH_HOME）的账本不能互相污染。
+	const other = createPlaybackLedger({ scope: "s2", storage });
+	check("另一个作用域不受影响", other.cursor, 0);
+	check("另一个作用域里同 key 能播", other.claim({ kind: "report", key: "job-1", at: 1000 }), true);
+
+	// ⑤ 游标只前进：服务端重启后游标归零，倒退会把旧条目重新纳入窗口。
+	// 注意 `claim` 只记账、不动时间水位（职责分离：判定去重 ≠ 推进游标）。
+	check("记账不推进时间水位", second.cursor, 5000);
+	check("游标不接受倒退", second.advance(100), false);
+	check("游标仍停在原值", second.cursor, 5000);
+	check("游标接受前进", second.advance(6000), true);
+	check("游标停在最大值", second.cursor, 6000);
+
+	// ⑥ 坏数据与未来游标：宁可重置，也不要让助手彻底哑掉。
+	const dirty = makeStore();
+	dirty.setItem("xfv:v1:played:s1", "{ 不是 JSON");
+	check("坏 JSON 当作没有记录（不崩）", createPlaybackLedger({ scope: "s1", storage: dirty }).cursor, 0);
+	const future = makeStore();
+	future.setItem("xfv:v1:played:s1", JSON.stringify({ cursor: Date.now() + 86400000, keys: [] }));
+	check("未来游标被重置（否则永远没有新条目可播）", createPlaybackLedger({ scope: "s1", storage: future }).cursor, 0);
+
+	// ⑦ 记账有界：超限从最老的丢，内存与集合都要跟着缩。
+	const tiny = createPlaybackLedger({ scope: "s3", storage: makeStore(), limit: 3 });
+	for (let index = 1; index <= 5; index += 1) tiny.claim({ kind: "report", key: `k${index}` });
+	check("账本按上限截断", tiny.size, 3);
+	check("被挤掉的旧 key 可再播（集合同步缩了）", tiny.claim({ kind: "report", key: "k1" }), true);
+
+	// ⑧ 追补窗口：关页面一天回来，不该把整个队列念完。
+	const now = Date.now();
+	check("窗口内的条目照常播", withinCatchup({ at: now - 60000 }, { now }), true);
+	check("太老的条目不播（只记账）", withinCatchup({ at: now - 3600000 }, { now }), false);
+	check("窗口设为 0 = 关掉限制（全部补播）", withinCatchup({ at: now - 86400000 }, { now, windowMs: 0 }), true);
+	check("没有时间戳的条目不敢拦（宁可多播）", withinCatchup({}, { now }), true);
+
+	// ⑨ 会话 seq 水位：顺序刷新后不应重放旧 seq。
+	const seqStore = makeStore();
+	const seq1 = createSeqWatermark({ storage: seqStore });
+	check("首次没有 seq 记录", seq1.read("sess-a"), null);
+	check("写入 seq", seq1.write("sess-a", 120), true);
+	check("只前进不后退", seq1.write("sess-a", 100), false);
+	check("读回最新", seq1.read("sess-a"), 120);
+	const seq2 = createSeqWatermark({ storage: seqStore });
+	check("刷新后 seq 水位仍在（历史不会再被当新事件）", seq2.read("sess-a"), 120);
+	check("会话之间互不干扰", seq2.read("sess-b"), null);
+	check("可以清掉某个会话的记录", seq2.drop("sess-a"), true);
+	check("清掉后读回 null", seq2.read("sess-a"), null);
+
+	// ⑩ 脱壳冒烟：内存存储与真存储行为一致（上层不需要写两条分支）。
+	const m = memoryStorage();
+	m.setItem("a", 1);
+	check("内存存储读回字符串", m.getItem("a"), "1");
+	m.removeItem("a");
+	check("内存存储删掉后为空", m.getItem("a"), null);
+
+	// ⑪ 提问播报也必须落账本 —— 需求②的第三处漏口。
+	//
+	// `QuestionBridge.announced` 是内存态，而 `attach()` 里的 `reconcile()`
+	// **有意**要在订阅前先跑一遍。两句合起来：用户刷新页面时，只要那个问题
+	// 还挂在投影 `active` 上（120s 计时窗口未到 / 用户没答），就会再念一遍。
+	const qStore = makeStore();
+	const qLedger1 = createPlaybackLedger({ scope: "q", storage: qStore });
+	const announcements1 = [];
+	const bridge1 = new QuestionBridge({
+		ledger: qLedger1,
+		onQuestion: (payload) => announcements1.push(payload.callId),
+	});
+	check("第一次念问题", bridge1.markAnnounced("call_1"), true);
+	check("同一次会话内不重念", bridge1.markAnnounced("call_1"), false);
+	check("确实播报了一次", announcements1.length, 0); // markAnnounced 只判定，不自己播
+
+	// 模拟"刷新页面"：新桥 + 同一份存储。
+	const qLedger2 = createPlaybackLedger({ scope: "q", storage: qStore });
+	const bridge2 = new QuestionBridge({
+		ledger: qLedger2,
+		onQuestion: () => {},
+	});
+	check("刷新后同一个问题不再念（这就是需求②要的）", bridge2.markAnnounced("call_1"), false);
+	check("刷新后新问题照常念", bridge2.markAnnounced("call_2"), true);
+
+	// 提问与汇报共用一份账本时，身份空间不能互相顶掉。
+	const shared = createPlaybackLedger({ scope: "shared", storage: makeStore() });
+	const sharedBridge = new QuestionBridge({ ledger: shared, onQuestion: () => {} });
+	check("汇报记过账不妨碍提问", shared.claim({ kind: "report", key: "call_1" }), true);
+	check("同 key 不同 kind 各自独立", sharedBridge.markAnnounced("call_1"), true);
+
+	// 没有账本（老宿主 / 降级）时退回纯内存行为，功能只是"不跨刷新"。
+	const bare = new QuestionBridge({ onQuestion: () => {} });
+	check("无账本时同一实例内仍去重", [bare.markAnnounced("c"), bare.markAnnounced("c")], [true, false]);
+	check("无 callId 时一律放行（宁可多念不可漏念）", bare.markAnnounced(""), true);
+}
 
 if (failures.length > 0) {
 	console.error(`\n${failures.length} 项失败`);

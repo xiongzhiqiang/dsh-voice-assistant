@@ -4,40 +4,534 @@
 > 常驻待机 → 喊「小凤」唤醒 → 说话 → 自动润色 → **意图路由** → 派给后台专家 →
 > 只听专家回报的**一句要点** → 静默 1 分钟自动休眠。
 
-一个 DSH bundle 插件：宿主半（配置 / 润色 / 路由 / worker 专家 / **委托中枢** / 语音代理）+
-客户端半（浮层 / 状态机 / 唤醒 / 播报）。
+一个 DSH bundle 插件：宿主半（配置 / 润色 / 路由 / worker 专家 / **专家技能** /
+**委托中枢** / **互动中枢** / 语音代理）+ 客户端半（浮层 / 状态机 / 唤醒 / 播报）。
 
-## 两层 agent 架构（V1.3 现行行为）
+版本：`2.4.5`（V2.4.5 = 两项收口：① 停止时长从 5 秒减到 **3 秒**，设置面板新增「停止时长」可即时切 3/5/8/10 秒或「跟随配置」（三态持久化）；② **助手职责固定**为理解问题 / 语义识别 / 分配任务 / 了解进度 / 汇总结果，`DEFAULT_PERSONA` 写明禁令，`agent.rootPreset=none` 让根 agent 真的没有文件/命令工具，专家仍用 `standard`。V2.4.4 = 修「浏览器识别能唤醒、本地 SenseVoice 唤不醒」：**换引擎时没有重新下发唤醒短档**，新引擎退回常规档（2000 字节下限）把「小凤」短片段静默丢掉；同时把唤醒片段钉成 `zh`（避免短片段语言自动检测判错）、起音降到 1 帧（少丢半个字）、丢掉片段不再静默、新增「唤醒自检」按钮与识别流水；V2.4.3 = 修「喊小凤仍唤不醒」的**第四层**：宿主 SenseVoice worker 不再对客户端已切好的短片段二次 VAD 切句，改为短音频整段直推 decode，VAD 零段还有兜底；V2.4.2 = 修客户端三层：短唤醒词不再被 VAD 丢弃、繁体/同音写法能命中、休眠真能喊醒；V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
 
-「小凤」本体是 **router（第一层）**，三位**常驻专家 agent 是 worker（第二层）**。
-V1.1/1.2 会切到 worker 会话旁听每一步，V1.3 已按用户要求改成**只派单、只播报要点**：
+> **新用户请先看 [INSTALL.md](./INSTALL.md)** —— 独立的安装与使用说明（前置要求、
+> 安装、配置、语音/专家/会话命令、验证、卸载、识别后端）。本 README 偏设计原理与历史踩坑。
+
+## V2.4：会话状态机、任务命名与两处 UI 修正
+
+这一版回到 V2.2 基线上做了四件事（其中三条在 V2.3 里出现过，V2.3 因引入任务台账
+与归属判定过重而被整体回滚，只把这三条摘出来重做）。
+
+### 需求① 面板顶部被内容顶出视口
+
+设置面板随着内容变长（新增识别选择器、会话区、状态行）会超过窗口高度，**关闭按钮
+跟着滚出可视区**，点不到了。本版两处修：
+
+- `.xfv-panel` 加 `max-height: calc(100dvh - 120px)` + `overflow-y: auto` +
+  `overscroll-behavior: contain`（滚到底不再把背后的页面一起带着滚）；
+- `.xfv-panel-head` 改 `position: sticky`，标题行与关闭按钮**始终贴在面板顶部**。
+
+### 需求② 专家桌宠放大一倍
+
+尺寸由 64×82 提到 **128×152**（`EXPERT_SIZE`），默认排布间距同步由 90 提到 164
+（必须 ≥ 高度，否则两张桌宠会叠在一起）。改这三处必须同步：`.xfv-expert` 宽度、
+`.xfv-expert-figure` 宽高、`.xfv-expert-initial` 字号 —— 不然拖拽的视口收敛会
+用错尺寸。`tests/visuals.test.mjs` 钉着这些常量。
+
+### 需求③ 会话不再叫「默认会话」，用任务名命名
+
+`IDLE_SESSION_LABEL = "待命"`（不再是「默认会话」—— 那个名字把"还没派过活"误导成
+"这是默认那一个"）。任务转交时 `titleFromTask()` 从任务原文抽名字：
+
+| 步骤 | 规则 |
+|---|---|
+| 1 | 剥礼貌前缀（帮我 / 请 / 麻烦你…），最多 4 轮 |
+| 2 | 取第一个分句（`，。；！？` 或换行切） |
+| 3 | 首分句短于 4 个字 → 退回整句（否则会得到"分析"这种没信息量的名字） |
+| 4 | 去首尾语气词，截断 24 字（超出加「…」） |
+
+**只覆盖占位名**：`renameSession(..., {onlyIfIdle: true})` 是自动路径的默认值，
+用户自己起的名（哪怕是手工写的「待命」）不会被任务名盖掉。手动改名走
+`POST /sessions/<id>/rename`，那里 `onlyIfIdle: false`。
+
+读盘时旧占位名（「默认会话」/「会话 N」）自动迁成「待命」，否则新的改名逻辑
+认不出 V1.8 写下的名字，用户会觉得"命名根本没生效"。
+
+### 需求④ 会话状态机（活跃 / 挂起 / 完结）
+
+每个会话有 `status`，**每位专家同时只有一个活跃会话**：
+
+| 状态 | 含义 | 会不会被派单 |
+|---|---|---|
+| `active` | 当前接任务的会话 | 会 |
+| `suspended` | 挂起：保留上下文与会话，暂不接任务 | 不会 |
+| `finished` | 完结：任务已交差，保留在列表里备查 | 不会 |
+
+三条设计约束，都是**刻意的**：
+
+1. **状态变更只能来自用户**。写入口只有一个 `setStatus()`，只被 HTTP `/status`、
+   语音命令、面板点击调用。派单路径**绝不**改旧会话状态 —— 它只会新建。
+2. **允许 0 个活跃会话**（全挂起/全完结是合法状态）。此时来了任务，
+   `sessionManager.ensureReceiving()` **新开一个**会话承接，并按任务名命名（需求③）。
+3. **「完结」与「关闭」并存**。完结是状态标记（会话留着），关闭是把它从列表里
+   真的拿掉。完结的会话**可以复活**（改回活跃）。
+
+切换活跃时原活跃会话**自动降为挂起**（点按钮即确认，不额外弹窗）；把活跃会话标为
+挂起/完结时，该专家的活跃指针被清空，进入"没有活跃会话"，下次派单新开一个。
+
+**为什么派单前要先问一次**（`ensureReceiving` 的三条路径）：
+
+| 情况 | 处理 |
+|---|---|
+| 有活跃会话 + agent 就绪 | 用它；若还是占位名，顺手按任务名命名 |
+| 有活跃会话但 agent 没建起来 | 先补建；补不上就**明确回报失败** |
+| 没有活跃会话 | **新开一个**，用任务名命名 |
+
+第二条明确失败而不是"改投别的会话"，是因为改投会把任务塞进一个用户明确挂起的
+会话里 —— 那正是需求④要禁止的。宁可回一个可诊断的错误。
+
+配套接口与入口：
+
+| 入口 | 说明 |
+|---|---|
+| `POST /sessions/<id>/status` | body `{sessionId, status}`，唯一状态写入口 |
+| `POST /sessions/<id>/rename` | body `{sessionId, label}`，手动改名 |
+| 面板「管理专家会话…」 | 每个会话三颗按钮「活跃 / 挂起 / 完结」，点击即确认 |
+| 语音 | 「挂起小因的会话」「把小因的会话2设为挂起」「完结基因会话」「激活 X 的会话」 |
+
+`/delegate` 省略 `sessionId` 时走 `ensureReceiving`；**显式指定 sessionId 时行为不变**
+（探针与冒烟脚本走这条，避免污染用户的真实会话列表）。回报里多一个 `openedSession`
+字段，客户端据此说"当时没有活跃会话，已新开一个"。
+
+## V2.2：专家系统单一数据源（目录 JSON 说了算）
+
+V2.1 之前专家列表有**四个来源**互相覆盖：代码里的 `DEFAULT_WORKERS`（4 位内置
+专家）、`routing.workers`、`routing.experts`、`routing.expertDirs` 目录 JSON。
+同一位专家在不同来源里可能不一致 —— 删了目录文件、YAML 里却还活着，界面上的
+专家清单和路由 / 桌宠 / 会话各看各的。
+
+V2.2 收成**一个真相源**：`~/.dsh/voice-assistant/experts/*.json`。
+
+| 变化 | 说明 |
+|---|---|
+| 删除内置专家 | `lib/workers.js` 的 `DEFAULT_WORKERS` 四位领域专家整体删除，代码里只剩 `general` 系统兜底锚点（路由失败落点、不可删、不来自目录） |
+| 内联来源降级 | `routing.workers` / `routing.experts` 只在**目录全部不可读**时作兼容兜底；目录可用时一律只认目录 |
+| 增删必落盘 | 语音命令 / HTTP `POST·DELETE /experts` / 手工丢 JSON 三个入口，最终都写或删该目录下的 `<id>.json` |
+| 实时同步 | `expert-manager.js` 的 `applyChanges()` 原地 splice 花名册（routes / clientConfig / 路由 prompt 持同一引用），并同步委托中枢、会话注册表、health；`fs.watch` 监听目录，手工改 JSON 也在约 250ms 内生效 |
+| 默认目录注入 | 用户没配 `expertDirs` 时，装配层自动把默认目录补进配置，保证「管理接口写入的 JSON」一定能被扫描到 |
+
+`general` 不是一位专家，是路由架构的兜底锚点：`sessionId` 恒指向根 agent、
+`RESERVED_IDS` 禁止删除，目录里写 `general.json` 也会被忽略。
+
+删专家时：目录 JSON 被删除、该专家从花名册 / 委托中枢 / health 移除，会话注册表
+里它的会话条目与跨会话摘要一并清掉（DSH 侧历史会话目录保留，避免误删数据）。
+
+## V2.1：语音识别完全自主（不再依赖任何外部语音插件）
+
+V2.0 的两条本地识别链都借住了别人的服务：`sensevoice` 走官方 `voice-input-bundle`
+的 `remote.speech`，`ears` 走 `dsh-ears` 的 `remote.dshEars`。V2.1 把它们**搬进本项目**：
+
+```
+浏览器 MediaRecorder → blobToPcm16Wav(16k/mono/PCM16)
+  → 本插件 HTTP API  /plugins/dsh-voice-assistant/api/asr/local
+  → 本项目子进程 lib/asr/worker.js
+      ├─ vendored sherpa-onnx-node + SenseVoice Small INT8 + Silero VAD
+      └─ vendored whisper.node + ggml-small.bin（语言钉死 zh）
+  → { text } → 润色 → 会话 → 播报
+```
+
+**代码/模型放在哪**
+
+| 内容 | 位置 | 是否入库 |
+|---|---|---|
+| 推理子进程、模型清单、校验、服务 | `lib/asr/`（`manifest.js` / `runtime.js` / `worker.js`） | 是 |
+| 原生运行时（`sherpa-onnx-node` 1.13.8 + win-x64 DLL、`@fugood/whisper.node` 1.1.3 + win32-x64 二进制） | `vendor/node_modules/` | 是（约 23 MB） |
+| 模型（Whisper small 465 MB、SenseVoice int8 228 MB、tokens、Silero VAD 1.8 MB） | `.data/asr/` | 否（几百 MB） |
+| 模型安装器 | `tools/setup-asr.mjs` / `npm run setup:asr` | 是 |
+
+模型清单的 URL / 字节数 / SHA256 逐字抄自两个原插件；安装器优先从本机已有目录
+**校验后复制**，也可联网从 HuggingFace（hf-mirror 回退）下载。缺字节或哈希不符
+一律判不可用，绝不"放个同名文件就算装好"。跨平台需换 `vendor/node_modules` 下的
+平台包（见 `vendor/README.md`）。
+
+**识别链路怎么走**
+
+- 客户端 `probeSpeech()` / `probeEars()` **先问** `/asr/status`；内置可用就把
+  `via` 标成 `local`，之后整条识别链只打本插件 API，**完全不读** `remote.speech`
+  / `remote.dshEars`。官方 remote 只在内置不可用时作旧装配兼容兜底。
+- 每个引擎一个独立子进程（native 同步推理不能放宿主进程），同引擎请求串行、
+  不同引擎并行；进程崩溃后下一条请求自动重启。
+- `health` 的 `asrLocal` 字段报档位与原生包路径；`/asr/status` 才做模型哈希校验，
+  避免每次 health 都哈希几百 MB。
+- 配置在插件自己的 `asr.local`：`enabled`、`whisperModel`（默认 `small`）、
+  `sensevoicePrecision`（默认 `int8`）、`whisperLanguage`（默认 `zh`，短片段自动
+  语言检测必错）。设置面板的选项文案已改为「内置」，引擎值沿用旧名以兼容已存偏好。
+
+**验证**
+
+```bash
+npm run setup:asr                 # 安装/校验模型（不联网加 --no-download）
+node tools/probe-local-asr.mjs   # 不启 DSH，直接验两条 native 推理链
+node tools/smoke-local-asr-http.mjs  # 启 DSH 后验 HTTP API + health
+node tools/cdp-local-asr-probe.mjs   # 真浏览器验 UI 与 via=local
+```
+
+以下 V2.0/V1.x 章节保留为设计历史；其中"接官方 bundle / dsh-ears"的描述
+只适用于旧版本，现行实现以本节为准。
+
+## V2.0 的识别升级：接入官方 SenseVoice + UI 自主选择（历史）
+
+V2.0 做了两件事：把 DSH 官方 `voice-input-bundle` 的识别能力接进来，并在设置面板
+里让用户自己选识别方式和语言（此前只能在 `cordis.patch.yml` 里改 `asr.engine`）。
+
+**① 官方 SenseVoice 是什么**（调研结论，证据在 DSH 安装缓存的 bundle 包里）：
+- 一个装配包（本身 194KB），拉起 4 个子插件：`speech-to-text`（注册表）+
+  `speech-to-text-sensevoice`（本地推理）+ `api-speech-to-text`（remote 入口）+
+  `client-ui-voice-input`（官方录音 UI）。
+- 引擎：**本地 SenseVoice Small**，走 `sherpa-onnx-node 1.13.8` 做 ONNX CPU 推理，
+  配 Silero VAD 切句。不是 Whisper、也不调云端。
+- 模型：SenseVoice 多语种（zh/en/粤/ja/ko）2024-07-17 版，默认 **INT8 228MB**，
+  已随 bundle 下载在本机 `~/.dsh/speech-to-text/sensevoice/`；另有 FP32 894MB 可选。
+- 接口：remote namespace `speech`，`speech/transcribe({audioBase64, language})`
+  → `{text, audioSeconds, inferenceSeconds}`，另有 catalog/configure/prepare 等。
+- 宿主侧 `validateWave()` 只收 16k 单声道 PCM16 WAV —— 本插件已在识别器里做归一化。
+
+**② 接入方式**：与 dsh-ears 同一套模式 —— `src/client/core/engines/speech.js` 用
+服务全名 `ctx.get("remote.speech")` 取命名空间（多候选容错，不写进 inject），
+`HttpAsrEngine` + `makeSpeechRecognizer()` 转发，`controller` 的 `sensevoice` 引擎
+纳入死名单降级链。可选依赖：探测失败静默跳过，不影响其它引擎。
+
+**③ UI 自主选择**：设置面板（长按球 / 右键球）新增「识别方式」下拉：
+自动 / 浏览器识别 / 本地 Whisper（dsh-ears）/ 本地 SenseVoice（官方）/ 上游转写，
+未探测到的引擎标「（未检测到）」且不可选。选中 SenseVoice 时多出「识别语言」下拉
+（auto/zh/en/yue/ja/ko）。**即时切换 + localStorage 持久化**（`xfv:v1:asr-preference`），
+用户选择覆盖 `cordis.patch.yml` 的 `asr.engine`，刷新后仍保留。自动降级链仍在：
+手动选的引擎运行时失败照样回退。
+
+> 未探测到智能体时下拉为何禁用：`speechAvailable` / `earsAvailable` 是异步探测出的，
+> 面板上如实标记，避免用户选了才发现用不了。
+
+## V1.9 的桌宠改版：透明底 + 空闲隐藏 + 单个控制
+
+V1.6–V1.8 的专家桌宠是「全员常驻竖排 + 整组一个收起按钮」，V1.9 按用户要求改成：
+
+1. **透明底**：素材 PNG 本来就是 RGBA 透明（colorType=6），但旧版 CSS 给每张桌宠
+   套了一层白色卡片背景 + 边框 + 阴影。V1.9 去掉卡片，改用 `drop-shadow` 勾边，
+   形象直接"贴"在界面上，深浅背景都能看清。
+2. **空闲隐藏，工作才冒出**：`busy=false` 的专家**完全不渲染桌宠**；一旦派单给某位
+   专家，它才从左侧滑入 + 轻微弹跳（一次性入场动画）冒出来，任务结束自动消失。
+   没有在岗专家时页面上一张桌宠都没有，不再常驻四五个小人挡界面。
+3. **单个控制**：删掉整组收起按钮。每张桌宠自带一个「−」最小化按钮，可单独收起
+   这位专家（逐 id 独立，互不影响）；位置也各自独立拖拽（仍按 `worker-<id>` 持久化），
+   没拖过的按当前在岗序号从左侧依次错开（`DEFAULT_LAYOUT`）。
+   最小化的生命周期是**本任务内**：收起后本次不再显示，任务结束自动复位，下次照常冒出来
+   —— 这样桌宠空闲时完全隐藏也不会出现"最小化后找不到恢复按钮"的死结。
+
+实现落点：`src/client/ui/expert-visual.js`（显隐/排布纯函数，单测钉死）、
+`src/client/ui/Experts.js`（用 `visibleExperts` 只渲染在岗桌宠）、
+`src/client/ui/styles.js`（透明底 + 入场动画 + 最小化按钮样式）。
+
+## V1.8 的专家-会话解耦与分层记忆
+
+### 一、专家 ≠ 会话（解耦）
+
+V1.3–V1.7 里，专家与会话是**硬编码一对一**：`sessionId` 写在专家定义里，
+贯穿 `DEFAULT_WORKERS → normalizeWorkers → ensureWorkerAgents → delegation → followup`
+六个环节，一个专家只有一条会话、一份记忆。V1.8 把三者拆开：
+
+- **专家定义**（id/label/persona/description/skills）相对固定，是"能力身份"；
+- **会话**是运行时资源：每位专家有 N 个会话（至少一个默认会话），可显式
+  新建、切换、关闭；派单可指定投到哪个会话（省略则投活跃会话）；
+- **记忆分两层**：
+  - router（小凤 / 根 agent）持**全局记忆**（`memory.global` 的全局 prompt 段）；
+  - 每位专家持**属于它的多个会话** + 一份**跨会话记忆摘要**（`digest`）。
+    派单时把该专家摘要注入任务，任务完成后把要点回写摘要 —— 因此新会话
+    也能接上这位专家此前在别的会话里做过的事。
+
+注册表落在 `<expertDir>/_state/sessions.json`（子目录，避免被专家 JSON 扫描
+误读），原子写；会话 id 形如 `session-voice-worker-<id>-s<时间戳>-<随机>`。
+
+### 二、会话管理接口与语音命令
+
+HTTP（`/plugins/dsh-voice-assistant/api` 前缀）：
+
+| 方法 | 路径 | 动作 |
+|---|---|---|
+| GET | `/sessions` / `/sessions/<id>` | 列出会话 |
+| POST | `/sessions/<id>` | 开新会话（body `{label?}`） |
+| POST | `/sessions/<id>/switch` | 切换活跃会话（body `{sessionId}`） |
+| DELETE | `/sessions/<id>/<sid>` | 关闭会话 |
+| POST | `/delegate` | 新增可选 `sessionId`，指定投到哪个会话 |
+
+语音命令（润色前规则解析，与 `/sessions` 共用同一 manager）：
+「列出会话」「给小因开个会话」「切换到小因会话」「关闭小因会话 2」。
+
+### 三、专家系统 ≠ DSH 原生智能体团队
+
+常驻助手旧 root 会话里残留过 DSH 原生的 `team/task`、`team/member`、
+`subagent/catalog` 事件与 3 个 spawn 子智能体（pathologist /
+transcriptome-expert / protein-designer）—— 那是 DSH 自带团队功能留下的，
+与插件的 worker 专家系统是**两套独立机制**。V1.8 把它们彻底分开：
+
+- root session id 换成 `session-voice-assistant-root-v2`，常驻助手在**全新干净
+  会话**里启动，不带任何 team 事件；
+- 旧 root 会话 + 3 个 subagent 会话由 `tools/backup-team-sessions.mjs` **整体
+  移出** `sessions/` 到备份目录（不删除、不改名、可 `--restore` 回滚）——
+  绝不原地改名，那会触发 `assertStoredIdentity` 炸掉整个工作区；
+- 插件派单始终走自己的 worker 专家，不碰 DSH team 任务板。
+
+## V1.7 的专家团队重整与管理
+
+### 一、团队清理（做减法 + 能力合并）
+
+原先的专家团队有两套并行的东西，V1.7 把它们理顺成一套：
+
+- **根会话里的 3 个 subagent**（`pathologist` / `transcriptome-expert` /
+  `protein-designer`）是早期一次性任务留下的桌宠式子智能体（做 PPT、读片、
+  蛋白设计）。其中病理、蛋白设计是长期需要的领域 → **转成正式 worker 专家**，
+  转录组按用户要求一并删除（不转专家）。这一步只动插件的专家清单，
+  DSH 会话里的旧 subagent 记录当时**不删除**（避免 workspace 会话损坏）。
+  V1.8 起这些残留已由备份脚本整体移出 sessions/（见上面的 V1.8 章节）。
+- **3 个职能专家**（`coder` 编程 / `researcher` 调研 / `operator` 操作）是按
+  "工具类别"分工的，但每位 worker 本来就挂 preset、有完整 bash/fs 工具，
+  谁都能干这些活 → 把它们的三类能力合并进**每一位**领域专家（写进
+  `GENERAL_CAPABILITIES` 段与 general 的兜底 persona），然后**删掉这三位**。
+
+清理后的默认清单（4 位）：
+
+| Worker | 会话 | 领域职责 | 通用能力 | 技能 |
+|---|---|---|---|---|
+| `general`（小凤·通用） | 根 agent 会话（兜底，不委托） | 杂项与无归属指令 | ✔ | — |
+| `bioinfo`（小因·基因分析） | `session-voice-worker-bioinfo-v2` | 体细胞突变/变异分级/出报告 | ✔ | `somatic-mutation-report` |
+| `pathologist`（小理·病理分析） | `session-voice-worker-pathologist` | 病理读片/肿瘤检测/诊断意见 | ✔ | — |
+| `protein-designer`（小蛋·蛋白设计） | `session-voice-worker-protein-designer` | 结合物设计/结构预测/序列优化 | ✔ | — |
+
+两位新专家复用语义最接近的现有素材（病理→放大镜学者图、蛋白设计→实验室图），
+直到为它们生成专属形象。
+
+### 二、增加/删除专家：命令 + 接口（持久化 + 热生效）
+
+新增/删除专家是**写文件 + 当场生效**，不必重启：
+
+- **HTTP 接口**（`/plugins/dsh-voice-assistant/api/experts`）：
+  - `GET /experts` —— 列出当前专家、自定义专家、墓碑与目录问题；
+  - `POST /experts` —— 新增（`{"id","label","description","persona?","skills?"}`）；
+  - `DELETE /experts/<id>` —— 删除。自定义专家删文件；**内置专家写
+    `{"disabled":true}` 墓碑**压过默认清单（否则一重启就复活）。
+- **语音命令**（润色前用规则识别，不进 LLM 路由）：
+  - "列出专家 / 有哪些专家" —— 播报当前阵容；
+  - "新增专家 化学，负责化学分析" —— 自动派生 id（英文用 slug、中文用稳定
+    哈希），播报里告知编号；也可说 "id 叫 chem" 显式指定；
+  - "删除专家 化学" —— 按 id 或名字删除。
+
+写入落到 `routing.expertDirs[0]`（没配则用 `~/.dsh/voice-assistant/experts`），
+与既有"丢 JSON 即生效"的扩展入口**完全同源**——管理接口只是替用户做校验与
+原子写入，没有第二套真相来源。写完后用原始配置重扫 + 原地更新
+`config.routing.workers`：新增的当场建 agent 并注册委托中枢，删除的从派单表
+注销。因此**增删当场可用**，重启后仍持久（真机冒烟已验证 health 清单热更新）。
+
+> **改定义（同 id 换 persona / skills / label / description）不会重建已建的
+> agent** —— agent 的人格与技能在它的 `setup()` 里固定，已建的走
+> `ensurePersistentAgent` 的 `get` 分支被直接复用。花名册与 health 会立即更新
+> （路由 prompt 的 roster、`skills.missing` 都跟着变），但**已在跑的 agent
+> 仍是旧人格/旧技能**。V2.4 起 applyChanges 会检出这类变更并明确告警，
+> 不再静默；要让新定义真正生效需**重启 DSH**。
+
+安全约束：id 只允许 `[a-z0-9][a-z0-9_-]*`（杜绝路径穿越），general 不可删，
+写入走"临时文件 + rename"原子替换。
+
+## V1.6 的视觉层：卡通专家桌宠 + 拟人化音球
+
+两位一体的浮层，都注册在官方 `shell.overlay` 槽（各自独立 id、独立 z-index）：
+
+- **专家桌宠**：五位专家各有一张 Q 版卡通形象（AI 生成、透明底 PNG），
+  从左边的竖排浮层里探出，随各自 worker 的忙闲切换姿态 —— 空闲时静止、
+  干活时轻微起伏并亮起橙色状态点、hover 显示当前任务。位置可拖拽并持久化。
+- **拟人化音球**：语音球从纯 SVG 声波图标换成一张有表情的球形精灵，
+  说话/思考时轻轻上下浮动；**按住拖动即可移动**，位置存 localStorage，
+  刷新后还在；单击唤醒/提交、长按设置、右键设置的语义全部保留。
+
+与已安装的 `whale-girl` 桌宠**完全独立**：不读它的 bundle、不改它的
+manifest、不占它的槽，只是借了"桌宠浮在整个界面之上"这个交互形态。
+两个可以同时显示，互不干扰。
+
+实现要点：
+
+- 六张素材在 `assets/characters/{general,bioinfo,coder,researcher,operator,orb}.png`，
+  经宿主半 `/api/avatars/<name>.png` 白名单路由提供（**路径白名单**，非通用静态
+  服务，`..`/非白名单文件一律 404）。`package.json.files` 必须含 `assets/`，
+  否则打包安装后图全丢（V1.4 的 `skills/` 同款坑，已有单测钉住）。
+- 桌宠轮询轻量端点 `/api/activities`（几十字节），数据来自委托中枢的
+  `activeJobs`，由 `lib/activities.js` 投影出各专家的 `busy/task/elapsedMs`。
+  刻意不轮询 `/health`（几 KB 大对象，1.5s 一次太重）。端点不可用时整层静默隐藏。
+- 拖拽几何（`clampPosition` / `positionFromPointer` / `isDragGesture`）是纯函数，
+  由 `tests/visuals.test.mjs` 数值钉死四角与窗口缩放回收；
+  指针用 `setPointerCapture`，触屏与鼠标一致；移动超过 5px 才判定为拖拽，
+  一旦拖拽就抑制这次的单击/长按，不误触发唤醒或设置面板。
+
+## 两层 agent 架构（V1.4 现行行为）
+
+「小凤」本体是 **router（第一层）**，四位**常驻专家 agent 是 worker（第二层）**（V1.7 起；V1.4–V1.6 为五位）。
+V1.1/1.2 会切到 worker 会话旁听每一步，V1.3 已按用户要求改成**只派单、只播报要点**；
+V1.4 加上**专家技能**与**统一互动流**：
 
 ```
 用户语音 → 润色(/api/polish) → 路由(/api/route, LLM 意图分类+任务改写)
                                      ↓ {worker, task}
               POST /delegate → worker.followup(identified message)（后台执行）
                                      ↓ agent/assistant-stream（只抓最终答复）
-              LLM 汇总一句要点 → /reports?after=<cursor>
+              LLM 汇总一句要点 → 进「互动流」队列
                                      ↓
-                      小凤在原会话按完成时间先后依次播报
+   /interactions?after=<cursor> ────┬── 结果汇报（只听结论）
+                                    ├── 权限审核（去界面允许/拒绝）
+                                    └── 模型提问（去界面作答）
+                                     ↓
+                      小凤按 at 严格升序依次播报（听到的顺序 = 发生的顺序）
 ```
 
-| Worker | 会话 | 职责 |
-|---|---|---|
-| `general`（小凤·通用） | 根 agent 会话（兜底，不委托） | 闲聊、问答、杂项 |
-| `coder`（阿码·编程） | `session-voice-worker-coder-v2` | 写代码、调试、重构、跑测试 |
-| `researcher`（阿研·调研） | `session-voice-worker-researcher-v2` | 查资料、总结、写报告 |
-| `operator`（阿卓·操作） | `session-voice-worker-operator` | 文件/目录、打开程序、执行命令 |
+| Worker | 会话 | 领域职责 | 技能 |
+|---|---|---|---|
+| `general`（小凤·通用） | 根 agent 会话（兜底，不委托） | 语义理解、任务分发、进度跟进、结果汇总；不操作文件/目录、不生成报告、不调工具 | — |
+| `bioinfo`（小因·基因分析） | `session-voice-worker-bioinfo-v2` | 体细胞突变检测/注释、变异临床分级、可靶向性、出报告 | `somatic-mutation-report` |
+| `pathologist`（小理·病理分析） | `session-voice-worker-pathologist` | 病理读片、肿瘤细胞检测、分级、诊断意见 | — |
+| `protein-designer`（小蛋·蛋白设计） | `session-voice-worker-protein-designer` | 结合物设计、结构预测评估、序列优化 | — |
+
+> V1.7 已撤销 coder / researcher / operator 三位职能专家：编程、调研、本机
+> 操作三类能力**合并进上面每一位**专家（见本章开头）。
 
 设计要点（详见「架构注记」）：
 
 - 专家各自持有**独立 session 与 persona**，对话历史互不污染；
 - **不同 worker 并行、同一 worker 串行**；汇报按**完成时间**排队，与派单顺序无关；
-- worker 只在后台执行；中间过程、工具调用、提问都不播报，只回报结论；
+- worker 只在后台执行；中间过程、工具调用不播报，只回报结论；
+- **专家能力 = 挂哪些技能**（不是 persona 里塞多少字）：技能走 DSH 的两段式
+  加载（catalog 常驻、正文按需），且**注册在该 agent 的作用域**，其它会话看不见；
+- 需要用户介入的三类事走**同一条按时间排序的流**（审批 / 提问 / 汇报），
+  顺序由 `at` 决定而不是由哪条通道先跑完决定；
+- **权限审核只播报、不语音代答**：误听一句"允许"去放行有副作用的操作，
+  代价是真实的，所以语音只负责提醒你去界面；
 - 卡住的任务（如等待人工审批）在 `routing.jobTimeoutMs`（默认 5 分钟）后按失败汇报；
 - 路由失败/超时/关闭 → 一律落 `general` + 原文，用户无感、指令不丢；
 - 配置：`cordis.patch.yml` 的 `routing:` 段（`enabled` / `timeoutMs` / `jobTimeoutMs` /
-  `reportPollMs` / `workers` 清单，未配置时用上表默认四位）。
+  `reportPollMs` / `workers` / `experts` / `expertDirs`）与 `interactions:` 段
+  （`enabled` / `announceApprovals` / `announceQuestions` / `pollMs` / `limit` /
+  `catchupWindowMs`）。
+
+### V1.5 的三处口径修正
+
+V1.4 之后按真机反馈收紧了三件事，都不是新功能，而是**把既有行为调到用户真正想要的形状**：
+
+**① 汇报不念路径。** 原来 worker 的原话里带盘符就照念（"已保存到
+`D:\work\out\hello.py`"），用户要求改成概括口径：**「产生了几个文件，都放在
+工作目录下」**。落点在 `lib/report.js` 的 `condenseArtifacts(text)`：按后缀数出
+文件数 → 剥掉含路径的**整条子句** → 补一句概括。四道闸都过这道口径（LLM 汇总
+提示词、`deterministicSummary` 规则兜底、LLM 输出后处理、`formatReportSpeech`
+最后一道），所以模型不听话也不会念盘符。
+
+两个非显然的取舍：
+
+- **整条子句丢、而不是把路径抠掉**：抠掉会留断尾（"程序写好并保存到"），
+  念出来像话没说完；而路径所在子句的内容通常就是"东西放哪了"，已被概括句
+  完整覆盖。代价是挂在同一子句里的动词一起丢 —— 这是刻意接受的。
+- **失败原因只洗路径、不剥子句**：「写 `D:\out\a.py` 被拒」里的原因才是用户
+  要的，剥掉就只剩一句"产生了 1 个文件"，故障信息全丢。
+
+**② 记住播报到哪个位置（修「重开又念一遍」）。** 根因是**所有水位都只在内存**，
+刷新即归零；而服务端队列活在宿主进程里、不受刷新影响 —— 两条合起来就是"用户
+每刷新一次，就再听一遍旧的"。三处漏口都堵上了，共用一份 `localStorage` 账本
+（`src/client/core/ledger.js`）：
+
+| 漏口 | 原状 | 现在 |
+|---|---|---|
+| 互动流游标 | 内存 → 首帧 `latest` | 持久化游标 + 已播 key 集合（`kind:key`，一辈子只播一次） |
+| 会话 `seq` 水位 | 内存 → 历史整批灌入，只剩 `floorTime` 兜 | `seq` 落盘，且**无时间戳事件不再默认放行** |
+| 提问 `announced` | 内存 → 投影重放就重念 | 走同一份账本 |
+
+配套两点：
+
+- **追补窗口**（`catchupWindowMs`，默认 10 分钟）：光有游标会带来反问题 ——
+  用户关页面一天回来，200 条队列会被一次念完，比重复播报更糟。窗口外的
+  **只记账不播**（游标照常推进）。
+- **存储必须容错**：`localStorage` 在隐私模式/配额满/非浏览器环境都可能抛，
+  任何一次读写异常都退化成内存实现 —— 功能降级到"本次会话内有效"，绝不影响出声。
+
+真机验证走 `tools/cdp-ledger-probe.mjs`（真 Chrome，灌水位 → `Page.reload` →
+读回）。**必须真浏览器**：单测用的是假存储，而"写进 `localStorage` 又读得回来"
+正是本需求的全部价值。探针刻意避开与轮询的竞态 —— 已播 key 只增不减；水位灌
+一个略微超前的值（`advance` 只前进不后退，轮询覆盖不掉）。
+
+**③ 不闲聊临床/生医/科研，被问起直说职责。** 两层落点，缺一层就破：
+
+- **persona**（`lib/agent.js` 的 `DEFAULT_PERSONA`）管"已经落到 general 的话
+  该怎么说"；
+- **路由清单里 `general` 的描述**管"压根别把这类话落到 general" —— 它同时喂给
+  路由模型（`router.js` 的 `roster`），原来只写"日常对话、问答、闲聊"，于是
+  "帮我看看这个突变有没有临床意义"被判成"问答"送给小凤，它就只能自己硬聊。
+
+措辞的边界是关键：落在「**聊天对象** vs **执行**」这条线上，**不是**「相关 /
+不相关」。这类请求恰恰是这个助手最该接的活，写成"拒绝回答"会把核心功能砍掉。
+所以 persona 明确写了"不要因为话题敏感就拒绝或敷衍"。
+
+⚠️ 还有一个反直觉的坑：**不能**让小凤"把任务派给对应专家"。它**没有派单这个
+能力** —— 派单发生在客户端，在它收到消息**之前**（它收到这类消息，本来就说明
+路由超时或失败了）。让它"去派"，它既无工具可调又必须给个交代，结果不是编个
+"已转给专家"的假承诺，就是自己上手聊。改成它能兑现的动作：说明职责 + 请用户
+把需求讲具体。
+
+同一件事还有一处加固：路由超时默认从 6s 提到 **10s**。真机实测冷启动首调约
+6.0s，正好压在 6s 边界上 —— 首次说话偶发降级，而降级的后果在需求③ 之后被
+放大了（指令落到不聊临床的小凤身上）。
+
+### 自己加一位专家（V2.2：唯一入口 = 目录 JSON）
+
+只有**一个**真相源：`~/.dsh/voice-assistant/experts/`（可用 `routing.expertDirs`
+改路径）。目录里每个顶层 `*.json` 是一位专家；`_state/` 子目录放会话注册表，
+不参与扫描。
+
+```yaml
+# cordis.patch.yml（可选：不写就用默认目录）
+# voice-assistant:
+#   config:
+#     routing:
+#       expertDirs:
+#         - C:/Users/me/.dsh/voice-assistant/experts
+```
+
+```json
+// <expertDirs>/chem.json —— 丢进目录就是一位新专家
+{
+  "id": "chem",
+  "label": "小化 · 化学",
+  "description": "分子建模与性质预测。",
+  "persona": "你是「小化」，专注化学分析……",
+  "skills": []
+}
+```
+
+**四个入口都汇到同一份文件**：语音「新增/删除专家」、`POST/DELETE /experts`、
+手工丢/删 JSON、以及直接编辑 JSON —— 前两者由 `expert-registry.js` 原子写盘，
+后两者由 `expert-manager.js` 的 `fs.watch` 捕获，最终都调 `applyChanges()` 重扫
+并原地更新运行时花名册（约 250ms 内生效，无需重启）。
+
+目录 JSON 是**完整定义**：字段不会与任何内置模板合并，写什么就是什么；`id` 必须
+匹配 `[a-z0-9][a-z0-9_-]{0,63}`，`label` 与 `description` 必填。旧的
+`{"id":"xxx","disabled":true}` 墓碑仍兼容，但删除已改为直接删文件。
+`general` 是系统锚点，目录里写它会被忽略。内联的 `routing.workers` /
+`routing.experts` 只在目录全部不可读时作兼容兜底，不再是配置入口。
+
+技能名写错、JSON 写坏都不会让整层塌掉：坏文件被跳过并记进 `problems`，
+启动日志里逐条可见，`/health.routing.problems` 也能查到。目录不存在属正常
+初始态，不报假红。
+
+### 给专家加技能
+
+技能目录（`<name>/SKILL.md`，**只扫一层**）：
+
+| 来源 | 位置 | 说明 |
+|---|---|---|
+| 插件内置 | `<插件>/skills/<name>/SKILL.md` | 随 git 走，装插件即生效 |
+| 用户技能 | `$DSH_HOME/voice-assistant/skills/<name>/SKILL.md` | 自己丢文件 |
+| 用户单文件 | `$DSH_HOME/voice-assistant/skills/<name>.md` | 同上 |
+
+frontmatter 需要 `name`（小写+连字符）与 `description`；正文就是流程纪律。
+注册发生在**该 agent 的 `setup` 里**，所以只在专家自己的会话可见 ——
+`/health.routing.workers[].skills` 会如实报出 `declared` / `available` /
+`registered` / `missing`，别只看 `available`（"扫到了"不等于"挂上了"）。
 
 ---
 
@@ -63,18 +557,22 @@ V1.1/1.2 会切到 worker 会话旁听每一步，V1.3 已按用户要求改成*
 
 | 需求 | 实现 | 关键代码 |
 |---|---|---|
-| 1. 一直在线待机，语音提示「小凤」唤醒 | `standby` 状态常开麦克风；中间结果（partial）里做**同音归一词匹配**，命中即响上行提示音并进 `active`。别名表覆盖 小风/晓凤/小枫/小丰/小峰/校风 | `core/wakeword.js`、`core/machine.js` |
+| 1. 一直在线待机，语音提示「小凤」唤醒 | `standby` 常开麦克风，识别结果做**同音归一匹配**（别名表 + V2.4.2 的读音等价表），命中即响提示音并进 `active`。⚠️ V2.1 起内置 ASR 没有实时中间结果，`onPartial` 只发占位符，唤醒实际落在 `handleFinal`；Web Speech 那条快速路径才吃 partial | `core/wakeword.js`、`core/machine.js`、`core/controller.js` |
 | 2. 语音转录润色 | 转录先到宿主 `/api/polish`，复用 DSH 当前默认模型（本机是 `deepseek/deepseek-flash`）做"只改表达不改意图"的校对；模型不可用时**降级为规则清理**（去口癖、合并复读、补句号），绝不空转 | `lib/polish.js` |
 | 3. 语音进行 session 轮对话 | 首次使用时自建「小凤语音会话」并 `retain` 住，指令直接 `prompt` 进去；订阅该会话事件流，`turn/end` 取最后一条 assistant 文本作为回答。多轮天然成立（同一会话上下文） | `core/session.js` |
 | 4. 语音回答与播报 | 回答先按 Markdown 清洗（去代码块/链接/表格线，跳过推理块），再按句切分逐句播；引擎可选系统语音或上游 TTS | `core/text.js`、`core/tts.js` |
-| 5. 静默 1 分钟休眠；提示音/agent 消息唤醒后播报 | 进入 `active` 即武装 60s 计时，到点进 `sleeping` 并**释放麦克风**；休眠中收到 `turn/end` → 响提示音 → 直接进 `speaking` 播报 → **播完回 `active`（正在听）**，接着说话即可。手动唤醒走 点击/`Alt+Shift+V` | `core/controller.js`、`core/machine.js` |
-| **6. 声音停止满 10 秒才算一轮说完** | 识别片段先经 `TurnGate` 攒成整轮，静音满 `turn.silenceMs`（默认 10s）才提交一次；单击语音球＝立即提交；连续说话由 `turn.maxTurnMs`（5min）兜底 | `core/turn.js`、`core/controller.js` |
+| 5. 静默 1 分钟休眠；提示音/agent 消息唤醒后播报 | 进入 `active` 即武装 60s 计时，到点进 `sleeping`；休眠中收到 `turn/end` → 响提示音 → 直接进 `speaking` 播报 → **播完回 `active`（正在听）**，接着说话即可。手动唤醒走 点击/`Alt+Shift+V`。**V2.4.2 起休眠默认常听唤醒词**（麦克风不关、只做本地识别），喊「小凤」可直接唤醒；关掉开关才释放麦克风 | `core/controller.js`、`core/machine.js` |
+| **6. 声音停止满 3 秒才算一轮说完** | 识别片段先经 `TurnGate` 攒成整轮，静音满 `turn.silenceMs`（默认 3s）才提交一次；设置面板「停止时长」可即时切 3/5/8/10 秒或「跟随配置」；单击语音球＝立即提交；连续说话由 `turn.maxTurnMs`（5min）兜底 | `core/turn.js`、`core/controller.js`、`core/silence-preference.js` |
 | **7. 不把模型输出/环境音回灌模型** | 播报后延迟 `ECHO_GUARD_MS` 再开麦切断声学回环；再把助手说过的话归一化后做**双向包含**比对，识别到的回声直接丢弃；思考中默认关麦 | `core/echo.js`、`core/controller.js` |
 | **8. 说话时是「播报中」而非「思考中」；说完回「正在听」继续接收语音** | 回答落地即 `thinking → speaking`；播完 `speaking → active`（**正在听**，接着说话即可，不必再喊唤醒词），静默满 60s 才休眠。用户单击打断＝同样进听写 | `core/machine.js`、`core/controller.js` |
 | **9. 常驻会话「可见但一眼可辨」** | 需求原文是"隐藏常驻会话"。DSH 里能"让会话不出现在侧边栏"的三条路**全部会把助手弄坏**（见下节证伪表），所以改成：`sessionTitle.rename()` 给它钉一个标注名（默认「小凤 · 常驻助手」）。`user` 来源会**钉住标题**，自动起名不再覆盖它 | `lib/identity.js`、`lib/config.js` 的 `session.label` |
 | **10. 记忆是全局记忆** | `systemPrompt.section()` 的作用域取**调用时服务所在的 ctx**。插件 `apply(ctx)` 拿到的是根 ctx，在那里注册即**对 DSH 全部会话生效** —— 与 `agent.persona`（挂在 agent 作用域、只对常驻这一只生效）的区别就在这一层。默认关闭（往全局提示注入文字有 token 代价，必须显式开） | `lib/identity.js` 的 `registerGlobalMemory`、`lib/config.js` 的 `memory` 块 |
 | **11. 跨会话：可切换 / 可新建 / 可派任务** | 面板「语音去向」显示当前指令进哪个会话；「切换会话…」列出可投喂的目标（过滤 `subagent` 与 `blank`）；「新建会话」开一个新会话并把指令切过去；「回到常驻助手」是回家路。切换时**必须重建整条订阅链**（重置 `cursor` 与 `floorTime`），否则新会话的历史会被当成新事件念出来 | `core/session.js` 的 `listTargets`/`switchTo`/`createAndSwitch`/`switchToPersistent`、`core/controller.js`、`ui/Orb.js` |
 | **12. 提问旁听 + 语音作答**（**只做「模型提问」，不碰「工具审批」**） | 主路径读**原始会话事件流**的 `tool/call`（不受投影的 `timed` 闸门限制），发现 `ask_user_question` 就响提示音 + 念问题 + 念选项；用户说的下一轮发言先按选项/序号匹配，命中即走 `remote.userQuestions.answer` 提交。匹配不上**绝不猜**，交回指令路径。工具审批**明确不做**（放行的是有副作用的操作，语音误听会造成真实损害）。详见下方「提问应答」一节 | `core/questions.js`、`core/session.js` 的 `onQuestionCall`、`core/controller.js` 的 `handleQuestion`/`tryAnswerQuestion` |
+| **13. V2.4.2：喊「小凤」真的能唤醒** | 三层各修一处：① `HttpAsrEngine` 加**唤醒监听档**（待机/休眠用 300ms 收尾 + 600 字节下限，短促两个字不再被 VAD 当噪声丢），切到 `active` 恢复常规档防切碎整句；② `wakeword.js` 加**读音等价表**（小鳳/晓峰/小锋/… 与「小凤」同 key），仅在待机/休眠且整段长度 ≤ 唤醒词+1 时启用防误唤醒；③ `keepWakeWord` 从死配置变成真生效（休眠不关麦、`handleFinal` 加 SLEEPING 分支），默认 true，设置面板可关且落 localStorage | `core/engines/http.js`、`core/wakeword.js`、`core/wake-preference.js`、`core/controller.js`、`ui/Orb.js` |
+| **14. V2.4.3：短音频真的能被识别出来**（补上四层里最后一处断点） | **V2.4.2 的探针全绿但用户仍唤不醒** —— 它们用 `__xfvDebug.feed(text)` 把文本直接注入 `handleFinal`，绕过了 `MediaRecorder → onSegmentReady → recognize → /asr/local → onFinal` 整段。真机诊断发现宿主 `lib/asr/worker.js` 对客户端**已经切好**的短片段又用 Silero VAD 二次切句（`minSpeech 0.25` / `minSilence 0.5`），0.5–0.9s 的「小凤」一个 segment 都不吐 → `decode()` 零次 → 返回 `text:""` → `onSegmentReady` 见空串不调 `onFinal` → 唤醒判定根本没机会跑。修法：短音频（≤`shortUtteranceSeconds`，默认 3s）**整段直推 decode**；长音频才走 VAD 切句；两条路都带「零段兜底直推」，绝不静默返回空文本。响应带回 `mode`/`segments` 供真机断言 | `lib/asr/segment.js`、`lib/asr/worker.js`、`lib/asr/runtime.js`、`lib/config.js`；回归 `tests/asr-short-utterance.test.mjs`、`tests/asr-worker-short.test.mjs`、`tools/smoke-wake-asr-http.mjs`、`tools/cdp-wake-chain-probe.mjs` |
+| **15. V2.4.4：本地 SenseVoice 也真的能唤醒**（第五处断点：换引擎） | 用户报「浏览器识别能唤醒、本地 SenseVoice 唤不醒」。差别不在识别精度，而在 **VAD 档位**：唤醒短档只在**状态迁移**时下发，`swapEngine()` 换引擎只恢复了"之前是否在听"，新引擎于是用构造默认的常规档（700ms 收尾 / **2000 字节下限**）听「小凤」—— 0.4–0.6 秒的片段被下限直接丢掉，而且**不报错**。换引擎又几乎总发生在待机中（异步探测完成 / 用户在面板里选引擎）。修法：把「是否开麦 + 用哪一档」抽成 `listen-policy.js` 的单一判据，状态迁移与换引擎共用，换引擎后**重新下发**；唤醒片段标记 `wake=true` 让识别器把 `auto` 钉成 `zh`（短片段语言自动检测必错，同 Whisper 老坑）；唤醒档起音 2 帧→1 帧（确认起音的那 100ms 录不到，「小」的声母会被切掉）；被下限丢掉的片段改为上报 `dropped` 而不是静默 return；设置面板加**「唤醒自检」**（录 3 秒显示模型实际听到的原文）+ `__xfvDebug.asrLog()` 识别流水，把"唤不醒只有一个表现"这个黑洞堵掉 | `core/listen-policy.js`、`core/controller.js`、`core/engines/http.js`、`core/engines/speech.js`、`core/instance.js`、`ui/Orb.js`、`ui/styles.js`；回归 `tests/listen-policy.test.mjs`、`tests/wake-vad.test.mjs`、`tools/cdp-engine-swap-probe.mjs` |
+| **16. V2.4.5：停止时长可调 + 助手职责固定** | ① `turn.silenceMs` 默认 5s→**3s**（`cordis.patch.yml` / `constants.js` / `config.js` / `runtime.js` 四处一致），面板新增「停止时长」下拉（3/5/8/10 秒 / 跟随配置，`silence-preference.js` 三态持久化），`TurnGate.setSilenceMs()` 幂等且改设置**绝不触发提交**；② 助手只理解/识别/分发/跟进/汇总：`DEFAULT_PERSONA` 写四条禁令、路由 prompt 把动手活一律派给专家、`agent.rootPreset=none` 让根 agent 真的没有文件/命令工具（专家仍 `preset: standard`，两个旋钮独立）。 | `core/silence-preference.js`、`core/turn.js`、`core/controller.js`、`ui/Orb.js`、`lib/agent.js`、`lib/router.js`、`lib/workers.js`、`lib/config.js`、`index.js`；回归 `tests/silence-preference.test.mjs`、`tests/host.test.mjs`、`tests/debug-surface.test.mjs`、`tools/cdp-stop-duration-probe.mjs` |
 
 ### 需求 12：提问应答的两条来源与一条边界
 
@@ -177,7 +675,7 @@ off ──start──▶ standby ──「小凤」──▶ active ──指令
 | 防线 | 位置 | 钉死什么 |
 |---|---|---|
 | ① 回声过滤 | `handlePartial` / `handleFinal` 最前 | 助手自己刚念的话（含同音错字）不得当成用户指令 |
-| ② 轮次门槛 | `TurnGate`，唯一提交入口 | 片段 ≠ 发言；静音满 10s 或手动才提交 |
+| ② 轮次门槛 | `TurnGate`，唯一提交入口 | 片段 ≠ 发言；静音满 3s（面板可调）或手动才提交 |
 | ③ 播报后静默期 | `armEchoGuard()`（从 `SPEAKING` 进 `ACTIVE`/`STANDBY` 都走） | 报完不立刻开麦，等外放余响散掉 |
 | ④ 时间地板 | `session.js` | 异步水合涌入的**历史**事件不触发回调 |
 | ⑤ 换代计数 | `generation` | 在途异步回调跨代自废 |
@@ -238,6 +736,22 @@ DSH 直接起不来）：
 > `cordis.patch.yml.bak-before-webspeech-rollback`。想恢复 dsh-ears 兜底时，
 > 把这两份拷回去并重启 DSH 即可（恢复后见坑九/坑十的 WAV 格式与语言钉死说明）。
 
+**当前状态（2026-11-25 再次恢复 dsh-ears 作为离线兜底）**：应需求"没网/网络不稳
+时切本地 Whisper"，已把 `dsh-ears` 重新加回 bundle、取消 patch 注释并**钉死
+`localWhisper.language: zh`**。识别基线**仍是浏览器 Web Speech**（插件
+`asr.engine: auto` 优先选它）；只有网络不通（`asr-unreachable` → 死名单）时才
+自动降级到 dsh-ears 的本地 Whisper，且本会话内不切回，避免网络抖动来回横跳。
+改动前的配置已备份为 `*.bak-before-ears-restore-2026-11-25`。
+现状探针结论：`remote.dshEars` 已挂载、`local-whisper` 后端 `available=true`、
+`needsWav=true`，当前引擎 `webspeech`（auto 优先）——兜底链完整就位。
+模型档位（同日升级）：已从 `tiny`（74MB，6 档最弱）升到 **`small`（465MB）**，
+`ggml-tiny.bin` 保留作回退。配置在 patch 的 `recognition.localWhisper.model: small`；
+模型文件带 dsh-ears 的 SHA256 + `.dsh-ears-done` 完成标记（手动拷贝未校验的会判未下载）。
+升级路径（供其他机器复用）：从 huggingface `ggerganov/whisper.cpp` 下 `ggml-small.bin`，
+核对 size=487601967、sha256=1be3a9b2...（manifest 值），写完成标记 JSON
+`{"version":1,"model":"small","sha256":"<sha>","bytes":487601967}`，再重启 DSH。
+验证：`node tools/probe-local-whisper.mjs` 应显示 small 校验通过 + 原生加载 `type=3 (small)`。
+
 验收顺序（回滚后用这条，由内向外、每层独立可判）：
 
 ```sh
@@ -282,11 +796,14 @@ dsh plugin --profile web add "$PWD"
       inlineCommand: true        # 允许"小凤，帮我看下"一句话唤醒+下指令
     sleep:
       idleTimeoutMs: 60000       # 一轮对话后静默多久进入休眠
-      keepWakeWord: false        # true = 休眠时仍监听唤醒词（麦克风常开）
+      keepWakeWord: true         # V2.4.2 默认；休眠仍监听唤醒词（本地识别）
       chime: true                # 唤醒/休眠提示音
     asr:
-      engine: auto               # auto | ears | webspeech | http
+      engine: auto               # auto | ears | sensevoice | webspeech | http
       http: { baseURL: '', apiKey: '', model: 'whisper-1', maxSegmentMs: 15000 }
+      local:
+        enabled: true
+        shortUtteranceSeconds: 3 # V2.4.3：短于此秒数的音频整段直推 decode，不再二次 VAD 切句
     tts:
       engine: browser            # browser（系统语音，零延迟）| http（OpenAI 兼容 /audio/speech）
       voice: ''                  # 系统语音名（模糊匹配），留空自动挑中文音色
@@ -309,10 +826,26 @@ dsh plugin --profile web add "$PWD"
       text: ''                   # 记忆正文。global 为真但这里为空 → 开了也不生效
     agent:
       enabled: true
-      sessionId: 'session-voice-assistant-root'
+      sessionId: 'session-voice-assistant-root-v2'   # V1.8 换新，干净启动（旧会话已备份移出）
       steer: true                # 允许思考中插话纠偏（还要 turn.steerWhileThinking 也为真）
+      # persona 留空用内置默认（职责边界 + V2.4.5 四条禁令）
+      rootPreset: none           # 助手不挂文件/命令工具；专家仍用 agent.preset: standard
+    routing:                     # 两层架构第一层：小凤做 router，把指令派给专家
+      enabled: true
+      timeoutMs: 10000           # 路由 LLM 超时。**冷启动首调约 6s**，别调到 6s 附近
+      jobTimeoutMs: 300000       # 单个委托最长等待（等待人工审批的任务按失败汇报）
+      reportPollMs: 1500         # /reports 轮询间隔
+      workers: []                # 兼容兜底：仅当 expertDirs 全部不可读时使用
+      expertDirs: []             # 唯一真相源：每个 *.json 一位专家（不配则用默认目录）
+    interactions:                # 统一互动流（审批 / 提问 / 汇报按时间播报）
+      enabled: true
+      announceApprovals: true    # 只播报提醒，**不语音代答**（误听的代价是真实损害）
+      announceQuestions: true
+      pollMs: 1500
+      limit: 200
+      catchupWindowMs: 600000    # 追补窗口：比这更老的只记账不播（防止攒一天回来一次念完）
     turn:
-      silenceMs: 10000           # 声音停止多久 = 这一轮说完了（下界 3s / 上界 10min）
+      silenceMs: 3000            # 声音停止多久 = 这一轮说完了（下界 3s / 上界 10min）
       maxTurnMs: 300000          # 单轮硬上限：连续说话时的安全阀（自动抬到 ≥ silenceMs+5s）
       echoGuard: true            # 识别到助手自己刚念的话就丢弃
       steerWhileThinking: false  # 思考中是否开麦插话（默认关，开麦易把环境人声当插话）
@@ -323,9 +856,14 @@ dsh plugin --profile web add "$PWD"
 ```
 
 **`turn.silenceMs` 是需求「不要还没说完就提交」的主旋钮。** 调小的代价是
-用户说长句时容易被从中截断；调大的代价是每轮要多等这么久。**默认 10 秒**
-的理由：人说话的句中停顿（想词、换气、列举）一般 2–5 秒，10 秒能稳稳跨过，
-再往上加就只是纯等待了。等不及可以**单击语音球**立即提交，不必改配置。
+用户说长句时容易被从中截断；调大的代价是每轮要多等这么久。**默认 3 秒**
+（2026-11-19 从 10 秒调到 5 秒，2026-12-01 按用户要求再调到 3 秒）：
+已到宿主夹取的下界，再短就容易把句中停顿当成说完。若发现话说到一半被提交，
+调大这个值即可。等不及可以**单击语音球**立即提交，不必改配置。
+
+设置面板的「停止时长」是同一旋钮的用户层入口：选 3/5/8/10 秒立即生效并落
+`localStorage`（刷新保留），选「跟随配置」回到这里的值。切换时若已有待提交内容，
+计时从切换那一刻**重新起算**——改设置本身永远不该触发一次提交。
 
 **密钥只留在宿主**：`asr.http.apiKey` / `tts.http.apiKey` 不会下发到浏览器
 （下发走白名单拷贝，不是黑名单删除）。
@@ -354,7 +892,7 @@ dsh plugin --profile web add "$PWD"
 > 麦克风仍然开着、随时能收到您的声音，但要再喊一次「小凤」才进入听写。
 > 若想立刻接着说，**单击一次语音球**（打断播报）即可直接进听写，不必喊唤醒词。
 
-> **为什么说到一半不提交了**：默认「声音停止满 10 秒」才算一轮结束。
+> **为什么说到一半不提交了**：默认「声音停止满 3 秒」才算一轮结束。
 > 中途转录照常显示在气泡里（标记「待提交」），只是不发给模型 ——
 > 所以界面上看到文字在涨、助手却不回，是**正常行为**，不是卡住。
 > 单击语音球可以立刻提交。
@@ -362,9 +900,42 @@ dsh plugin --profile web add "$PWD"
 > **首次必须点一次**：浏览器要求用户手势之后才给麦克风和音频输出许可。
 > 插件不会在加载时自动申请（自动申请会被静默拒绝，反而看不出原因）。
 
-> **休眠 ≠ 坏掉**：默认 `keepWakeWord: false`，休眠时麦克风是**真的关掉**的，
-> 所以喊「小凤」叫不醒它 —— 这是"休眠"该有的语义。要它随时能喊醒，
-> 把 `sleep.keepWakeWord` 设成 `true`。
+> **V2.4.2 起休眠也会常听唤醒词**：默认 `keepWakeWord: true`，休眠时麦克风
+> 保持开启、只在本机做唤醒词识别（内置 SenseVoice/Whisper 是本地推理，音频
+> 只走 `127.0.0.1`，不上传云端），所以喊「小凤」随时能叫醒它。
+> 浏览器会常亮录音指示灯；想让休眠真正释放麦克风，在设置面板关掉
+> 「休眠常听唤醒词」，或把 `sleep.keepWakeWord` 设成 `false`（开关选择会
+> 落在 localStorage，优先于配置、刷新保留）。
+>
+> 在此之前的版本里这个配置是**死配置** —— 文档说设 true 就能随时喊醒，
+> 控制器里却从没引用它，休眠无条件关麦，V2.1 内置 ASR 又拿掉了实时中间
+> 结果，于是「喊小凤没反应」成了最常见的报障。V2.4.2 修了客户端三处：
+> 唤醒词短片段不再被 VAD 当噪声丢掉、繁体/同音写法能命中、休眠真能喊醒。
+>
+> **V2.4.3 补上最后一处**：V2.4.2 的验证全用 `__xfvDebug.feed(text)` 注入文本，
+> 绕过了真实识别链路，所以三层全绿但用户仍唤不醒。真机诊断发现宿主
+> SenseVoice worker 对客户端**已切好**的短片段又做了一次 Silero VAD 切句，
+> 0.5–0.9s 的「小凤」被判成非语音段，一次 `decode()` 都没跑，返回空文本 →
+> `onFinal` 从不触发。改为短音频整段直推 decode（阈值 `shortUtteranceSeconds`
+> 默认 3s，可调），VAD 零段另有兜底。
+> **教训：能抓产物级/链路级故障的脚本必须进闸门；注入文本的断言再全，
+> 也证明不了「真开口时链路是通的」。**
+>
+> **V2.4.4 补的是第五处，也是"换引擎"这一处**：用户反馈
+> 「浏览器识别能唤醒、本地 SenseVoice 唤不醒」。差别不在识别精度，而在
+> **VAD 档位**——唤醒短档只在**状态迁移**时下发过一次，而 `swapEngine()`
+> 换引擎时只恢复了"之前是否在听"，新引擎于是退回构造默认的**常规档**
+> （700ms 收尾 / 2000 字节下限）。0.4–0.6 秒的「小凤」被下限直接丢掉，
+> 而且不报错；换引擎又几乎总发生在待机中（异步探测完成、用户在面板里
+> 选引擎），所以症状稳定复现。Web Speech 不走这套 VAD，于是呈现为
+> 「浏览器行、本地不行」这种极具误导性的对比。
+> 修法：把「是否开麦 + 用哪一档」抽成 `core/listen-policy.js` 的单一判据，
+> 迁移与换引擎共用、换引擎后重新下发；唤醒片段带 `wake` 标记，让识别器把
+> `auto` 钉成 `zh`（0.5 秒不足以判语种）；唤醒档起音 2 帧→1 帧（确认起音
+> 的那 100ms 是录不到的）；丢失片段改为上报 `dropped` 而不是静默 return。
+> 面板新增**「唤醒自检」**：录 3 秒、显示模型实际听到的原文与是否命中。
+> **教训：状态类参数（VAD 档、监听开关）必须能被重复下发且幂等，
+> 只在一个入口生效的东西，一定会在另一个入口丢。**
 
 ---
 
@@ -373,23 +944,33 @@ dsh plugin --profile web add "$PWD"
 ```sh
 node tests/host.test.mjs            # 宿主纯逻辑：配置归一化、密钥不外泄、规则清理、润色跑偏检测
 node tests/client-core.test.mjs     # 状态机、唤醒词匹配、播报文本清洗、事件形状契约
+node tests/experts.test.mjs         # 专家技能扫描/注册、多来源合并、统一互动流（需求①④）
+node tests/asr-short-utterance.test.mjs # V2.4.3 短音频直推/VAD 零段兜底策略（纯函数）
+node tests/asr-worker-short.test.mjs    # V2.4.3 worker 真的跑了 decode（假 native 驱动）
+node tests/listen-policy.test.mjs       # V2.4.4 监听策略/换引擎重下发/唤醒片段语言（纯函数）
+node tests/silence-preference.test.mjs  # V2.4.5 停止时长三态偏好（纯函数）
 node tools/smoke-bundle.mjs         # 客户端 bundle 语法/模块表/apply/卸载清理
 node tools/smoke-host.mjs           # 宿主半在 fake ctx 上跑通 API 端点
-node tools/smoke-delegation-http.mjs # V1.3 真机派单 → 回报 → 按完成时间播报
+node tools/smoke-delegation-http.mjs # V1.4 真机派单 → 回报 → 互动流按时间播报
 node tools/smoke-agent-route.mjs    # 常驻 agent 模型路由（钉死最隐蔽的坑）
+node tools/smoke-wake-asr-http.mjs  # V2.4.3 真机：短音频后端真的出文本（mode=direct）
+node tools/cdp-wake-chain-probe.mjs # V2.4.3 真浏览器：webm → onSegmentReady → onFinal → 唤醒
+node tools/cdp-engine-swap-probe.mjs # V2.4.4 真浏览器：待机中换引擎后仍是唤醒短档
+node tools/cdp-stop-duration-probe.mjs # V2.4.5 真浏览器：面板切档/刷新保留/跟随配置
+node tools/diag-sensevoice-vad.mjs  # 排障：Silero VAD 参数对短片段出段的影响
 node build.mjs --check              # 只校验不写盘
 node tools/verify-live.mjs          # 对运行中的 dsh 做装机验收（需要 dsh 已启动）
 node tools/cdp-probe.mjs "http://127.0.0.1:3080/?token=…" 12   # 真浏览器抓控制台异常
 ```
 
-前五个是**纯逻辑层**，不需要 dsh 在跑，几十毫秒出结果，改代码后先跑这一组。
+前六个是**纯逻辑层**，不需要 dsh 在跑，几十毫秒出结果，改代码后先跑这一组。
 后两个需要真机，用来补纯逻辑层看不见的缺口。
 
 ### 五层各自钉死什么
 
 | 层 | 覆盖的问题 | 静态测试为什么看不见 |
 |---|---|---|
-| `tests/*.test.mjs` | 配置归一化、状态机、文本清洗、跑偏检测、轮次门槛、回声判据、**识别错误分类与引擎回退** | —— |
+| `tests/*.test.mjs` | 配置归一化、状态机、文本清洗、跑偏检测、轮次门槛、回声判据、**识别错误分类与引擎回退**、**技能扫描/注册与互动队列单调性** | —— |
 | `smoke-bundle.mjs` | 客户端 bundle 能不能装进浏览器 | 语法错要到 boot 才炸 |
 | `smoke-host.mjs` | 四条 API 端点在 fake ctx 上通不通 | 依赖注入错要到真 ctx 才炸 |
 | `smoke-agent-route.mjs` | **常驻 agent 有没有模型** | `registry.create()` 缺 `agentOptions` 时，一切"看起来正常" |
@@ -399,6 +980,13 @@ node tools/cdp-probe.mjs "http://127.0.0.1:3080/?token=…" 12   # 真浏览器�
 | `smoke-reply-sleep.mjs` | **播报后续话 + 静默 60s 才休眠**（需求 5/8） | 终态断言挡不住"错档成 12 秒"与"计时没武装" |
 | `smoke-switch-session.mjs` | **跨会话切换 / 新建 / 回常驻 + 需求 9/10 的落地** | 假 ctx 是按假设造的，真实投影换层数会全绿而功能全废 |
 | `smoke-questions.mjs` | **提问旁听 + 语音作答（需求 12）** | 事件流主路径靠接线层转发，类单测绕过它 |
+| `smoke-delegation-http.mjs` | **真机技能挂载、派单、互动流按时间排序**（需求①④） | 单测只能证明纯逻辑对；"agent 的 setup 里真调了注册"要真机才看得见 |
+
+`smoke-delegation-http.mjs` 是**唯一能证明技能真挂上了的层**：
+它读 `/health.routing.workers[].skills.registered` —— 那个字段来自
+`setup(agentCtx)` 里 `registerExpertSkills` 的**实际返回值**，
+而不是"catalog 里扫到了"（`available`）。两者会分叉的那种故障
+（文件在、注册失败 → 专家不会那个流程）只有真机这一层抓得到。
 
 `smoke-agent-route.mjs` 是**唯一能覆盖「无模型 agent」这个坑的层**：
 它用 fake ctx + fake registry 覆盖 create / resume / live 三条创建路径，
@@ -830,7 +1418,7 @@ hydration: { bindEntryCount:0, cursorAtBind:-1, boundAt:...267, entryCountNow:11
 两个容易写错的细节，都已在代码里注明：
 
 1. **休眠计时必须排在静音提交之后**。两者都长在"静音"上：默认休眠 60s、
-   静音提交 10s，若两个截止点撞在同一次到点，休眠先执行 → 状态离开 `active`
+   静音提交 3s，若两个截止点撞在同一次到点，休眠先执行 → 状态离开 `active`
    → 整轮发言被丢掉，用户说了半天什么也没发生。所以有内容待提交时休眠下限
    抬到 `silenceMs + 5s`（默认 60s 休眠本来就更长，但用户把 `silenceMs` 调到
    接近或超过休眠阈值时，这条下界就是唯一的保护）。
@@ -1103,11 +1691,12 @@ Chrome 的 `--use-fake-device-for-media-stream` **不是静音**，它循环播�
 （`tools/_silence-60s.wav`）。
 
 **另一处是配置漂移，被哨兵断言抓住**：`cordis.patch.yml` 的
-`turn.silenceMs` 一度是 `5000`，而代码默认（`SILENCE_SUBMIT_MS`）、
-`README`、三套测试全是 `10000`，那段注释自己还前后矛盾
-（上一行写"默认 5 秒"、下一段写"取 10 秒的依据"）。
-`smoke-turn-gate` 里那条 `完成判据是 10 秒` 就是专门钉这个一致性的哨兵 ——
+`turn.silenceMs` 与代码默认（`SILENCE_SUBMIT_MS`）、`README`、三套测试
+曾出现不一致（一边 `5000`、一边 `10000`），那段注释自己还前后矛盾。
+`smoke-turn-gate` 里那条 `完成判据是 X 秒` 就是专门钉这个一致性的哨兵 ——
 **它红了不是"测试太死"，而是真的出现了"代码默认 10s、实机跑 5s"的幽灵差异**。
+2026-11-19 先统一到 **5 秒**，2026-12-01 按用户要求再收到 **3 秒**：四层（`cordis.patch.yml` /
+`constants.js` / `config.js` 默认 / 三套测试 + 本哨兵）已一并改齐。
 教训：改这类旋钮时，注释与值必须一起改；跨文件的一致性靠断言钉，不靠记性。
 
 ### 润色不能被原文"带跑"
@@ -1155,6 +1744,10 @@ Chrome 的 `--use-fake-device-for-media-stream` **不是静音**，它循环播�
 | 且 `localWhisper.language` 默认**空**（自动检测） | `DEFAULT_RECOGNITION_SETTINGS` |
 
 ⇒ 浏览器识别**永远拿不到麦克风**，识别质量被钉死在最弱那一档。
+
+> **现状注记（2026-11-25）**：上表两处成因均已消除——`auto` 分支现在是浏览器
+> 识别优先（dsh-ears 只在网络失败时兜底），模型已升到 `small`、语言钉死 `zh`。
+> 上表保留为历史事故取证用，勿当作当前配置。
 
 **症状指纹（怎么认出来是它）**：Whisper 专有幻觉标记与语言误判 ——
 `[Subscribe]`、`[Spanish]`、`[BLANK_AUDIO]`、`（滋滋声）`、`（音乐）`、`（咳嗽）`、
@@ -1372,7 +1965,7 @@ worker 的归档自愈 `inject` 拿不到 `workspaceRegistry`，于是报
 | 离线、抗噪唤醒 | 内置 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 的中文 KWS wasm（`sherpa-onnx-kws-zipformer-wenetspeech-3.3M`，约 32 MB，GitHub Release 本机可直连），关键词用拼音写成 `x iǎo f èng`，实现真·常驻低功耗唤醒 |
 | 离线高质量识别 | 装 `dsh-ears` 并把它的后端设为 `local-whisper`，本插件 `asr.engine: ears` 即自动继承 |
 | 思考中插话 | 把 `turn.steerWhileThinking` 打开，识别到的文本以 `mode: 'steer'` 提交，实现"说错就纠"（代码已就位，默认关是怕环境人声被当插话） |
-| 更聪明的"说完了"判据 | 现在靠**纯静音时长**判一轮结束（简单、可预测、无额外依赖），默认 10s 是"够长不截半句 / 够短不干等"的折中（曾经设 60s，实测体验太长）。更好的做法是判**语义完整**：句尾语气词（"…了"、"…吧"）加权、或让模型判"这句话说完了没有"。代价是引入不确定性，需要先积累真实语料再决定阈值 |
+| 更聪明的"说完了"判据 | 现在靠**纯静音时长**判一轮结束（简单、可预测、无额外依赖），默认 3s 是"够长不截半句 / 够短不干等"的折中（曾经设 60s、10s、5s，实测体验太长）。更好的做法是判**语义完整**：句尾语气词（"…了"、"…吧"）加权、或让模型判"这句话说完了没有"。代价是引入不确定性，需要先积累真实语料再决定阈值 |
 | 流式播报 | 上游 TTS 改 SSE 流式播放，首字延迟可降到 200ms 内 |
 | 多模态播报 | 播报时同步高亮会话里对应的那段文本（需要 `uiConversation` 的定位能力） |
 | 历史的确定性切分 | 现在靠"事件时间戳 + 2s 容差"判历史回放（见第七节坑三），同机部署够用但**依赖两端时钟一致**。更稳的做法是让事件窗口自己给出"水合完成"信号（或暴露 `hasMore`/水合轮次），从此不依赖时钟 |
@@ -1386,15 +1979,31 @@ worker 的归档自愈 `inject` 拿不到 `workspaceRegistry`，于是报
 index.js                    宿主半入口：配置归一化、配置下发、API 路由、常驻 agent、标注、全局记忆、归档自愈接线
 lib/config.js               配置归一化 + 客户端白名单裁剪（含 turn 的夹取与语义保护）
 lib/identity.js             宿主半身份：常驻会话可见性标注 + 全局记忆注册 + **归档自愈**（含「隐藏不可行」证伪表）
-lib/agent.js                常驻 agent：模型路由解析/落盘、人格段、**preset 挂载（mountAgentPreset）**、生命周期
-lib/workers.js              worker 专家层：默认四位专家、归一化、批量建立（逐项进度 + 建立/归档自愈双超时）
-lib/router.js               意图路由（两层第一层）：LLM 意图分类 + 任务改写；严格 JSON + 白名单 + general 兜底
+lib/agent.js                常驻 agent：模型路由解析/落盘、**人格段（V1.5 含职责边界）**、**preset 挂载（mountAgentPreset）**、生命周期
+lib/workers.js              worker 专家层：general 系统锚点、目录 JSON 唯一真相源扫描（含坏文件/墓碑容错）、归一化、批量建立（逐项进度 + 建立/归档自愈双超时）、技能桥
+lib/expert-registry.js      V1.7 专家注册表：id 校验、原子写入（临时文件+rename）、自定义专家增删、删除墓碑
+lib/expert-manager.js       V1.7 专家管理中枢：改文件→重扫→原地更新清单→建/销 agent→注册委托；expertDir 解析
+src/client/core/expert-commands.js V1.7 语音命令规则解析（增删改查 + id 派生 + 播报文案，纯函数）
+src/client/core/controller.js V1.7 润色前拦截管理命令、执行 API、口头回报、热更新本地专家清单
+lib/skills.js               V1.4 专家技能：扫盘（内置/用户两层）、frontmatter 解析、**注册进 agent 作用域**、可用性自省
+lib/router.js               意图路由（两层第一层）：LLM 意图分类 + 任务改写；严格 JSON + 白名单 + general 兜底；V1.5 加「临床/生医/科研有实质内容必须派专家」规则
 lib/messages.js             identified message 工厂：优先官方 createUserMessage，兜底随机 id（坑十四）
-lib/delegation.js           V1.3 委托中枢：派单、结果捕获、LLM 汇总、同 worker 串行/不同 worker 并行、任务超时
-lib/report.js               V1.3 汇报队列：严格单调游标、规则降级摘要、可朗读文案
+lib/delegation.js           V1.3 委托中枢：派单、结果捕获、LLM 汇总、同 worker 串行/不同 worker 并行、任务超时；V1.7 加 removeWorker；V1.8 改 id::sessionId 复合 slot；V2.4 加 clearActiveSession/slotsOf/hasSlot（需求④）
+lib/expert-sessions.js      V1.8 专家会话注册表：会话 CRUD + 跨会话记忆摘要（`<expertDir>/_state/sessions.json`，原子写）；**V2.4 加三态状态机（active/suspended/finished）+ 唯一活跃约束 + 按任务名命名 + 旧数据迁移**
+lib/session-manager.js      V1.8 会话管理中枢：把「开/切/关会话」贯通到运行期（建 agent → 注册委托 → health）；**V2.4 加 setStatus（唯一状态写入口）与 ensureReceiving（需求④派单落点判定：无活跃则新开）**
+lib/interactions.js         V1.4 互动中枢：旁听 session/event（审批/提问）、与汇报合流成一条按 at 排序的队列
+lib/interaction-kinds.js    互动类型常量（宿主与客户端共用；改一处不会漏另一处）
+lib/report.js               V1.3 汇报队列：严格单调游标、规则降级摘要、可朗读文案；V1.5 加 **`condenseArtifacts`（路径→「N 个文件，都在工作目录下」）**
+lib/api-prefix.js           宿主侧 API 前缀单一来源（避免 config.js 与 routes.js 循环依赖）
+lib/avatars.js              V1.6 卡通素材：id→文件白名单、路径净化、/api/avatars 静态路由
+lib/activities.js           V1.6 工作态投影：activeJobs → 各专家 busy/task/elapsedMs（纯函数）
+lib/version.js              版本号唯一来源（health 引用；单测钉住与 package.json 一致）
+assets/characters/          V1.6 六张 AI 生成 + 抠图的透明底 PNG（5 位专家 + 音球）
 lib/polish.js               转录润色（llm.stream）+ 跑偏检测 + 规则兜底
 lib/upstream.js             OpenAI 兼容 ASR/TTS 代理
-lib/routes.js               /health /config /polish /route /delegate /reports /asr /tts
+lib/routes.js               /health /config /polish /route /delegate /reports /interactions /asr /tts；V1.7 /experts 增删列
+skills/                     插件内置技能（随包发布，见 package.json 的 files）
+skills/somatic-mutation-report/SKILL.md  体细胞突变报告流程（小因·基因分析的技能）
 src/client/index.js         客户端入口：装配、快捷键、卸载
 src/client/core/machine.js  六态状态机（纯函数，可脱离浏览器测试）
 src/client/core/wakeword.js 唤醒词同音匹配 + 指令切分
@@ -1402,13 +2011,17 @@ src/client/core/controller.js 编排：状态副作用、计时、润色、播�
 src/client/core/turn.js     轮次门槛：片段攒成整轮（静音/硬上限/手动三条提交路径）
 src/client/core/echo.js     回声抑制：归一化 + 双向包含，防"自说自话"
 src/client/core/session.js  DSH 会话桥（retain / prompt / 事件订阅 / 历史水合防线 / 跨会话切换 / 转发 tool/call）
-src/client/core/questions.js 提问旁听 + 语音作答（事件流主路径 + 投影补充；只做模型提问，不碰工具审批）
+src/client/core/questions.js 提问旁听 + 语音作答（事件流主路径 + 投影补充；只做模型提问，不碰工具审批；V1.5 起「念过没有」落持久账本）
+src/client/core/ledger.js   V1.5 播报账本：持久化游标 + 已播 key 集合 + 追补窗口 + 容错存储（修「重开又念一遍」）
 src/client/core/text.js     播报前清洗、分句、事件取文本（兼容 data 包裹）
 src/client/core/audio/wav.js 浏览器录音 → 16k 单声道 PCM16 WAV（本地 Whisper 等后端的硬要求；含宿主侧判定的忠实复刻）
 src/client/core/engines/    webspeech.js | http.js | ears.js（ears 内含命名空间多路取法 + 按后端决定是否转码）
-src/client/ui/Orb.js        语音球 + 状态面板 + 待提交倒计时 + 会话切换区
+src/client/ui/Orb.js        语音球（V1.6 拟人形象 + 拖拽）+ 状态面板 + 待提交倒计时 + 会话切换区
+src/client/ui/Experts.js    V1.6 专家桌宠层：轮询 /activities、忙闲姿态、任务气泡、可拖拽
+src/client/ui/drag.js       V1.6 拖拽纯函数：边界收敛 / 指针换算 / 手势阈值 / 位置持久化
+src/client/ui/useDrag.js    V1.6 拖拽 hook：pointer capture + 点击/拖拽区分
 src/client/ui/styles.js     浮层样式（跟随系统深浅色）
-src/client/ui/fallback-mount.js 槽未声明时的兜底挂载
+src/client/ui/fallback-mount.js 槽未声明时的兜底挂载（V1.6 支持一次挂多个组件）
 build.mjs                   零依赖 ESM → classic script 打包器
 tests/                      宿主与客户端纯逻辑单元测试（含事件水合时序、轮次门槛、回声判据、跨会话）
 tools/                      冒烟、装机验收（verify-live）、真浏览器探针（cdp-probe）、调研脚本
@@ -1419,6 +2032,7 @@ tools/smoke-agent-route.mjs 常驻 agent 模型路由回归（钉死最隐蔽的
 tools/smoke-turn-gate.mjs   轮次门槛 + 回声抑制真机验证（需求 6/7 的唯一覆盖层）
 tools/smoke-reply-sleep.mjs 播报后续话 + 静默 60s 才休眠真机验证（需求 5/8 的唯一覆盖层）
 tools/smoke-switch-session.mjs 跨会话切换/新建/回常驻 + 需求 9/10 落地真机验证
+tools/cdp-ledger-probe.mjs   V1.5 真浏览器验证需求②：灌水位 → Page.reload → 读回（单测用假存储，这一步只有真浏览器能证）
 tools/smoke-questions.mjs   提问旁听 + 语音作答真机验证（需求 12 的唯一覆盖层）
 tools/probe-local-ears.mjs  本地 Whisper 接线真机探针（dsh-ears 命名空间 / 后端清单 / 需要 WAV；含**时序验证**：晚 6s 重探区分"时序竞争"与"注册名错"）
 tools/probe-local-whisper.mjs 本地 Whisper **环境**探针（原生运行时 / 模型 sha256 / 音频格式闸门 / 真机推理），`--silence` 只验前两层

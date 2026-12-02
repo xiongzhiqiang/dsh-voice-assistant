@@ -12,6 +12,8 @@
  * 会直接不渲染，不会访问到已释放的引擎。
  */
 
+import { asrStatus } from "./runtime.js";
+
 /** 当前控制器。 */
 let current = null;
 
@@ -135,6 +137,36 @@ export function setController(controller) {
 			},
 			snapshot: () => controller.getSnapshot(),
 			/**
+			 * 用一段合成静音 WAV 走**当前引擎的实际识别链**，返回结果或异常。
+			 *
+			 * 为什么需要：`/asr/status` 与 `speech()/ears()` 只证明"模型/探测
+			 * 可用"，证明不了"说话时真的调到了内置 API"。V2.1 曾因构造时序
+			 * 把 recognizer 的 via 快照成 remote，探测字段全绿但一说话就抛
+			 * speech-unavailable —— 只有真喂一段音频才抓得住这种漂移。
+			 *
+			 * @param seconds - 静音时长（默认 1 秒）。
+			 * @returns `{ engine, via, ok, text?, error? }`，异常不外抛。
+			 */
+			feedAudio: async (seconds = 1) => {
+				const engineName = controller.getSnapshot().engine;
+				const via = engineName === "sensevoice" ? controller.speechVia : engineName === "ears" ? controller.earsVia : "-";
+				try {
+					const frames = Math.max(1, Math.round(16000 * (Number(seconds) > 0 ? Number(seconds) : 1)));
+					const wav = new Uint8Array(44 + frames * 2);
+					const view = new DataView(wav.buffer);
+					const ascii = (offset, text) => { for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i)); };
+					ascii(0, "RIFF"); view.setUint32(4, 36 + frames * 2, true); ascii(8, "WAVE");
+					ascii(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+					view.setUint16(22, 1, true); view.setUint32(24, 16000, true);
+					view.setUint32(28, 32000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+					ascii(36, "data"); view.setUint32(40, frames * 2, true);
+					const text = await controller.engine.recognize(new Blob([wav], { type: "audio/wav" }));
+					return { engine: engineName, via, ok: true, text: text ?? "" };
+				} catch (error) {
+					return { engine: engineName, via, ok: false, error: error?.message ?? String(error) };
+				}
+			},
+			/**
 			 * 状态迁移轨迹（最近的 `旧>新:事件` 列表）。
 			 *
 			 * 判"播报期到底停在哪个状态"必须看它 —— 轮询快照会漏掉短促的
@@ -153,6 +185,17 @@ export function setController(controller) {
 			 * 通常是那几句被回声抑制吃掉了 —— 对照 `echo()` 看。
 			 */
 			turn: () => controller.turnGate?.inspect() ?? null,
+			/**
+			 * 设置面板「停止时长」的动作钩子（真机探针走真实 setter，不绕过接线）。
+			 * @returns 实际生效的阈值（毫秒）。
+			 */
+			setStopDuration: (ms) => controller.setStopSilence(ms),
+			/** 停止时长诊断面：有效值 / 用户偏好 / 宿主基准值，三者分开才看得出覆盖关系。 */
+			stopDuration: () => ({
+				effectiveMs: controller.stopSilenceMs ?? null,
+				preferenceMs: controller.stopSilencePreference ?? null,
+				baseMs: controller.baseSilenceMs ?? null,
+			}),
 			/** 回声抑制状态：`suppressed` 大于 0 说明确实拦下了自说自话。 */
 			echo: () => controller.echoGuard?.inspect() ?? null,
 			/**
@@ -174,13 +217,98 @@ export function setController(controller) {
 			 */
 			ears: () => ({
 				available: controller.earsAvailable,
+				via: controller.earsVia,
 				needsWav: controller.earsNeedsWav === true,
 				backends: controller.earsBackends ?? [],
 				// 各条取法的命中情况：命名空间取不到时靠它定位方向。
 				paths: controller.earsPaths ?? [],
 				// ctx 有没有那几个口：区分"没这个方法"与"服务还没注册上来"。
-				shape: controller.earsShape ?? null,
+			shape: controller.earsShape ?? null,
+		}),
+		/**
+		 * DSH 官方 speech 识别（SenseVoice）的探测结论（只读，供真机断言）。
+		 *
+		 * 与 `ears()` 同一思路：把可用性、语言清单、命名空间各取法的命中
+		 * 情况摊开，才能区分"没装 bundle"与"装了但注册名不同 / 取太早"。
+		 */
+		speech: () => ({
+			available: controller.speechAvailable === true,
+			via: controller.speechVia,
+			languages: Array.isArray(controller.speechLanguages) ? controller.speechLanguages.slice() : [],
+			paths: Array.isArray(controller.speechPaths) ? controller.speechPaths : [],
+		}),
+		/**
+		 * V2.1：直接问本插件的内置识别 API（绕过 remote 探测），供真机断言
+		 * "两个外部插件都没装时，识别仍然可用"。
+		 */
+		localAsr: async () => {
+			try {
+				return await asrStatus();
+			} catch (error) {
+				return { available: false, error: String(error?.message ?? error) };
+			}
+		},
+			/** 当前 ASR 偏好与生效引擎（真机验证 UI 选择持久化用）。 */
+			asr: () => ({
+				preference: controller.asrPreference ?? null,
+				engine: controller.getSnapshot().engine,
 			}),
+			/**
+			 * 切识别引擎（真机验证"换引擎后唤醒短档还在不在"）。
+			 *
+			 * V2.4.4 的报障就是这个：`swapEngine()` 建了新引擎，却只在
+			 * **状态迁移**时下发过唤醒短档，于是新引擎拿常规档（2000 字节
+			 * 下限）听「小凤」，短片段被静默丢掉。探针必须能主动触发这条路径。
+			 */
+			selectAsr: (engine, language) => controller.selectAsr(engine, language),
+			/**
+			 * V2.4.2 唤醒链路诊断面（真机断言"接线对了没有"）。
+			 *
+			 * ⚠️ 名字必须是 `wakeInfo` 而不是 `wake`：`wake()` 是**手动唤醒
+			 * 动作钩子**（上面第 68 行），6 个既有冒烟/探针脚本都靠它把
+			 * off → standby → active。第一版我把诊断面也叫 `wake`，直接
+			 * 覆盖了动作钩子，结果所有脚本的"先唤醒"静默失效（拿回一个
+			 * 对象而不是执行唤醒）—— 这类覆盖不会报错，只会让断言假绿/假红。
+			 * 调试面新增字段一律先查同名。
+			 *
+			 * 纯单测只能证明 `findWake` / `HttpAsrEngine` 各自对，证不了
+			 * controller 有没有在状态迁移时真的把档位切过去 —— 而这次报障
+			 * 恰恰是「每一层单看都对，接起来唤不醒」。所以把这几个内部事实
+			 * 摊开给探针读：
+			 *   - `profile`：当前 VAD 档（wake / normal）；
+			 *   - `keepWakeWord`：休眠常听是否开着；
+			 *   - `wanted`：麦克风此刻是否开着；
+			 *   - `preference`：localStorage 里存的开关（null = 没选过）。
+			 */
+			wakeInfo: () => ({
+				status: controller.machine.get(),
+				profile: controller.engine?.profile ?? null,
+				keepWakeWord: controller.keepWakeWord,
+				engineWanted: controller.engine?.wanted ?? null,
+				preference: globalThis.localStorage?.getItem?.("xfv:v1:keep-wake-word") ?? null,
+				word: controller.config.wake.word,
+				aliases: controller.config.wake.aliases.slice(),
+			}),
+			/** 设置面板开关的透传（真机验证"关掉后休眠真关麦"）。 */
+			setKeepWakeWord: (value) => controller.setKeepWakeWord(value),
+			/**
+			 * 识别流水（V2.4.4）：每段音频的字节数/耗时/原文/是否丢弃/是否命中。
+			 *
+			 * 为什么必须有：待机态不显示识别结果，"唤不醒"在界面上永远只有
+			 * 一个表现。有了这条线才能区分「没录到」「被字节下限丢掉」
+			 * 「识别成别的字」—— 三者修法完全不同。
+			 */
+			asrLog: () => controller.asrLog.slice(),
+			/**
+			 * 重新下发监听策略并回报结果（验证换引擎后唤醒短档还在不在）。
+			 * @returns `{ listen, wake, profile }`。
+			 */
+			enginePolicy: () => {
+				const policy = controller.syncEngineListening();
+				return { ...policy, profile: controller.engine?.profile ?? null, engine: controller.snapshot?.engine ?? null };
+			},
+			/** 唤醒自检：录一段、走当前引擎识别、回报听到了什么。 */
+			selfCheck: (ms) => controller.selfCheckWake(ms),
 			/**
 			 * 再探一次 dsh-ears（排障"时序竞争"用）。
 			 *
@@ -195,6 +323,12 @@ export function setController(controller) {
 				await controller.detectEars();
 				return { engine: controller.getSnapshot().engine, ears: globalThis.__xfvDebug.ears() };
 			},
+
+			/**
+			 * V1.7：当前状态快照（只读）。供真浏览器探针验证"命令是否被识别"
+			 * —— routeVia / heard / lastReport 这些字段只在快照里，DOM 上不全有。
+			 */
+			snapshot: () => controller.getSnapshot(),
 
 			// ── 跨会话（需求 ②）─────────────────────────────────────────
 			//
@@ -344,6 +478,37 @@ export function setController(controller) {
 						type: entry.event?.type ?? null,
 						timeType: typeof entry.event?.time,
 					}));
+			},
+			/**
+			 * 播报账本（需求②）：已播到哪、记住了哪些内容、是不是真落盘了。
+			 *
+			 * ## 为什么必须暴露这条
+			 *
+			 * "刷新后不再重复播报"这件事**只有跨会话才观察得到** —— 单测里
+			 * 建两次控制器可以覆盖逻辑，但真机上"到底有没有写进 localStorage"
+			 * （隐私模式 / 配额满 / 被别的插件清了）只能靠这条看。
+			 * `persistent: false` 就是那类静默降级的直接证据。
+			 *
+			 * @returns `{ ledger, seq }`。
+			 */
+			playback: () => ({
+				ledger: controller.ledger?.snapshot?.() ?? null,
+				seq: controller.seqWatermark?.snapshot?.() ?? null,
+				interactionCursor: controller.interactionCursor ?? null,
+				reportCursor: controller.reportCursor ?? null,
+				interactionsAvailable: controller.interactionsAvailable === true,
+			}),
+			/**
+			 * 清掉播报账本（**仅测试用**）：让"首次打开"这条路径可复现。
+			 * @returns 清完之后的账本快照。
+			 */
+			resetPlayback: () => {
+				controller.ledger?.clear?.();
+				controller.seqWatermark?.clear?.();
+				controller.interactionCursor = undefined;
+				controller.reportCursor = undefined;
+				controller.cursorSeeded = false;
+				return globalThis.__xfvDebug.playback();
 			},
 			// 最近 40 条会话事件（type + 摘要），排障 turn 为何空转用。
 			// 注意事件负载在 `data` 下（见 session.js handleEvent 的说明）。

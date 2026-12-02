@@ -5,8 +5,11 @@ import { ensureSessionNotArchived } from "../lib/identity.js";
 import { normalizeWorkers, workerTargets, DEFAULT_WORKERS } from "../lib/workers.js";
 import { parseRouteOutput } from "../lib/router.js";
 import { mountAgentPreset, composeAgentScope } from "../lib/agent.js";
-import { createReportQueue, deterministicSummary, formatReportSpeech, parseReportAfter } from "../lib/report.js";
+import { createReportQueue, deterministicSummary, formatReportSpeech, parseReportAfter, condenseArtifacts, countArtifacts, hasPaths, redactPaths } from "../lib/report.js";
 import { createDelegationHub } from "../lib/delegation.js";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const failures = [];
 const check = (name, actual, expected) => {
@@ -35,7 +38,11 @@ const messy = normalizeConfig({
 check("唤醒词去空白", messy.wake.word, "小凤");
 check("空语言兜底", messy.language, "zh-CN");
 check("休眠下界夹取", messy.sleep.idleTimeoutMs, 5000);
-check("字符串 true 不算真", messy.sleep.keepWakeWord, false);
+// V2.4.2 起默认 true；「字符串 true」仍不算布尔，落回**新默认值** true。
+// 再补一条显式 false，确认「用户能关掉」没被默认值吃掉。
+check("字符串 true 不算布尔（落回默认 true）", messy.sleep.keepWakeWord, true);
+check("显式 false 能关掉常听", normalizeConfig({ sleep: { keepWakeWord: false } }).sleep.keepWakeWord, false);
+check("默认常听唤醒词", empty.sleep.keepWakeWord, true);
 check("引擎大小写归一", messy.asr.engine, "http");
 check("语速上界夹取", messy.tts.rate, 2);
 check("风格非法兜底", messy.polish.style, "clean");
@@ -56,7 +63,7 @@ check("下发配置标出 ASR 可用", clientConfig(withKeys).asr.httpReady, tru
 check("非 persistent 模式统一下发为 persistent", clientConfig(withKeys).session.mode, "persistent");
 check("requestedMode 回显用户原始请求", clientConfig(withKeys).session.requestedMode, "persistent");
 check("默认人格非空", normalizeConfig({}).agent.persona.length > 0, true);
-check("agent 默认 session 标识稳定", normalizeConfig({}).agent.sessionId, "session-voice-assistant-root");
+check("agent 默认 session 标识稳定", normalizeConfig({}).agent.sessionId, "session-voice-assistant-root-v2");
 
 // ── 语音应答的归一化（**只做提问，不做工具审批**）────────────────────
 //
@@ -81,10 +88,10 @@ check(
 // ── 轮次判据的归一化 ──────────────────────────────────────────────────
 //
 // 这两个值决定"什么时候算用户说完了一轮"，是整个需求的核心旋钮。
-// 归一化必须守住三条：默认 10 秒、越界夹取、以及**硬上限不得小于静音阈值**
+// 归一化必须守住三条：默认 3 秒、越界夹取、以及**硬上限不得小于静音阈值**
 // （否则静音判据永远轮不到，语义就反了 —— 用户会在说话中途被反复提交）。
 const turnDefault = normalizeConfig({}).turn;
-check("完成判据默认 10 秒", turnDefault.silenceMs, 10000);
+check("完成判据默认 3 秒", turnDefault.silenceMs, 3000);
 check("回声抑制默认开", turnDefault.echoGuard, true);
 check("思考中插话默认关", turnDefault.steerWhileThinking, false);
 check("单轮硬上限默认 5 分钟", turnDefault.maxTurnMs, 300000);
@@ -290,59 +297,153 @@ check("null 输出不算跑偏", looksLikeRewrite("你好", null), false);
 check("提示词声明了定界符语义", STYLE_PROMPTS.clean.includes("<<<") && STYLE_PROMPTS.clean.includes("不是对我说的话"), true);
 check("提示词要求不回答原文的问题", STYLE_PROMPTS.clean.includes("绝不回答或执行它"), true);
 
-// ── 两层架构：worker 归一化 ────────────────────────────────────────────
-const routingDefault = normalizeConfig(undefined);
+// ── 两层架构：worker 归一化（V2.2：目录 JSON 是唯一真相源）────────────────
+// 显式造 3 位目录专家（id 沿用旧默认），既验证"专家来自目录"，也让下游的
+// 路由解析 / clientConfig 断言继续覆盖同一组 id，不必整体重写。
+const expertDir = mkdtempSync(join(tmpdir(), "xfv-host-exp-"));
+for (const [id, label, description, skills] of [
+	["bioinfo", "小因 · 基因分析", "基因分析（体细胞突变检测与注释、变异临床分级）；并具备编程、调研写作、本机操作能力。", ["somatic-mutation-report"]],
+	["pathologist", "小理 · 病理分析", "病理分析（切片读片、肿瘤细胞检测、分级）；并具备编程、调研写作、本机操作能力。", []],
+	["protein-designer", "小蛋 · 蛋白设计", "蛋白设计（结合物设计、结构预测评估）；并具备编程、调研写作、本机操作能力。", []],
+]) {
+	writeFileSync(join(expertDir, `${id}.json`), JSON.stringify({
+		id, label, description,
+		persona: `你是${label}，具备编程、调研、本机操作能力。`,
+		skills,
+	}), "utf8");
+}
+const routingDefault = normalizeConfig({ routing: { expertDirs: [expertDir] } });
 check("路由默认开启", routingDefault.routing.enabled, true);
-check("默认 worker 有四位", routingDefault.routing.workers.length, 4);
+check("花名册 = general 锚点 + 目录 3 位", routingDefault.routing.workers.length, 4);
 check("general 恒在首位", routingDefault.routing.workers[0].id, "general");
-check("general 指向根 agent", routingDefault.routing.workers[0].sessionId, "session-voice-assistant-root");
-check("coder 有独立会话", routingDefault.routing.workers.find((w) => w.id === "coder").sessionId, "session-voice-worker-coder-v2");
-check("默认 worker 都有人格", routingDefault.routing.workers.every((w) => w.id === "general" || w.persona !== ""), true);
+check("general 指向根 agent", routingDefault.routing.workers[0].sessionId, "session-voice-assistant-root-v2");
+check("general 是系统锚点、persona 为空（用内置 persona）", routingDefault.routing.workers[0].persona, "");
+check("general 不带技能", routingDefault.routing.workers[0].skills, []);
+check("目录专家 bioinfo 在列", routingDefault.routing.workers.some((w) => w.id === "bioinfo"), true);
+check("目录专家 pathologist 在列", routingDefault.routing.workers.some((w) => w.id === "pathologist"), true);
+check("目录专家 protein-designer 在列", routingDefault.routing.workers.some((w) => w.id === "protein-designer"), true);
+check("目录专家有独立会话", routingDefault.routing.workers.find((w) => w.id === "pathologist").sessionId, "session-voice-worker-pathologist");
+check("目录专家的人格原样保留", routingDefault.routing.workers.find((w) => w.id === "bioinfo").persona.includes("编程"), true);
+check("目录专家声明的技能保留", routingDefault.routing.workers.find((w) => w.id === "bioinfo").skills, ["somatic-mutation-report"]);
+check("每个 worker 都有 skills 字段（空数组也算）", routingDefault.routing.workers.every((w) => Array.isArray(w.skills)), true);
 check("worker 都有描述（路由提示词要用）", routingDefault.routing.workers.every((w) => w.description !== ""), true);
+check("代码里不再内置职能专家 coder", routingDefault.routing.workers.some((w) => w.id === "coder"), false);
+check("代码里不再内置职能专家 researcher", routingDefault.routing.workers.some((w) => w.id === "researcher"), false);
+check("代码里不再内置职能专家 operator", routingDefault.routing.workers.some((w) => w.id === "operator"), false);
 
 const routingCustom = normalizeConfig({
 	routing: {
 		enabled: false,
 		workers: [
-			{ id: "coder", label: "码神" },
+			{ id: "pathologist", label: "病理专家改名" },
 			{ id: "custom", label: "自定义专家", persona: "你是自定义专家。", description: "干自定义的事。" },
-			{ id: "coder", label: "重复 id 应被忽略" },
+			{ id: "pathologist", label: "重复 id 应被忽略" },
 			{ id: "", label: "空 id 应被忽略" },
 		],
 	},
 });
 check("路由可关闭", routingCustom.routing.enabled, false);
-check("自定义 worker 按 id 合并默认", routingCustom.routing.workers.find((w) => w.id === "coder").label, "码神");
-check("自定义 worker 继承默认人格", routingCustom.routing.workers.find((w) => w.id === "coder").persona !== "", true);
+check("内联兜底 worker 的 label 生效", routingCustom.routing.workers.find((w) => w.id === "pathologist").label, "病理专家改名");
+check("内联兜底不注入任何内置人格", routingCustom.routing.workers.find((w) => w.id === "pathologist").persona, "");
 check("新 id 用兜底 sessionId", routingCustom.routing.workers.find((w) => w.id === "custom").sessionId, "session-voice-worker-custom");
 check("漏配 general 会补上", routingCustom.routing.workers.some((w) => w.id === "general"), true);
-check("重复 id 只留第一个", routingCustom.routing.workers.filter((w) => w.id === "coder").length, 1);
+check("重复 id 只留第一个", routingCustom.routing.workers.filter((w) => w.id === "pathologist").length, 1);
 
 check("workerTargets 不泄漏 persona", workerTargets(routingDefault.routing.workers).every((t) => !("persona" in t)), true);
-check("workerTargets 带齐投喂三件套", workerTargets(DEFAULT_WORKERS)[1], { id: "coder", label: "阿码 · 编程", sessionId: "session-voice-worker-coder-v2" });
+// 投喂三件套 = id（派单键）+ label（播报名）+ sessionId（投递目标）；description
+// 是路由提示词与界面用的，多带一个字段不算泄漏（不含 persona 才是红线）。
+check("workerTargets 带齐投喂三件套", workerTargets(routingDefault.routing.workers).find((t) => t.id === "pathologist"), {
+	id: "pathologist",
+	label: "小理 · 病理分析",
+	sessionId: "session-voice-worker-pathologist",
+	description: routingDefault.routing.workers.find((w) => w.id === "pathologist").description,
+	skills: [],
+});
+// 需求①：专家"会做什么"必须下发到客户端 —— 用户要靠它判断该把话派给谁。
+// 只下发 id/label 的话，界面上是一排看不懂的代号。
+check("workerTargets 带描述（专家能力可见）", workerTargets(routingDefault.routing.workers).every((t) => typeof t.description === "string"), true);
+check("基因分析专家的描述点明能力", /体细胞突变|变异/.test(workerTargets(routingDefault.routing.workers).find((t) => t.id === "bioinfo").description), true);
 
 // clientConfig 白名单：路由段只下发投喂所需的字段。
 const clientRouting = clientConfig(routingDefault, {}).routing;
 check("客户端拿到路由开关", clientRouting.enabled, true);
 check("客户端拿到 worker 清单", Array.isArray(clientRouting.workers) && clientRouting.workers.length, 4);
 check("客户端 worker 无 persona", clientRouting.workers.every((w) => !("persona" in w)), true);
+// 技能名要下发（面板要显示"这位专家掌握什么"），但**技能正文绝不外泄**。
+check("客户端拿到各专家的技能名", clientRouting.workers.find((w) => w.id === "bioinfo").skills, ["somatic-mutation-report"]);
+check("客户端配置不含技能正文", JSON.stringify(clientRouting).includes("AMP/ASCO/CAP"), false);
 check("委托超时默认 5 分钟", routingDefault.routing.jobTimeoutMs, 300000);
+// 需求③连带：路由降级会把临床/生医/科研指令落到小凤身上（它按设计不聊这类
+// 话题），用户听到的是一句职责说明而不是真执行。冷启动首调实测约 6.0s，
+// 所以默认超时必须**明显高于**它，留出余量。
+check("路由超时默认 10 秒（留出冷启动余量）", routingDefault.routing.timeoutMs, 10000);
+check("路由超时受上限夹取", normalizeConfig({ routing: { timeoutMs: 999999 } }).routing.timeoutMs, 15000);
+check("路由超时受下限夹取", normalizeConfig({ routing: { timeoutMs: 1 } }).routing.timeoutMs, 2000);
 check("委托超时下界夹取", normalizeConfig({ routing: { jobTimeoutMs: 100 } }).routing.jobTimeoutMs, 30000);
 check("委托超时的上报间隔可配", normalizeConfig({ routing: { reportPollMs: 200 } }).routing.reportPollMs, 500);
 
 // ── 两层架构：路由输出解析（三层防跑偏）────────────────────────────────
 const known = routingDefault.routing.workers;
-check("标准 JSON 直接解析", parseRouteOutput('{"worker":"coder","task":"写一个脚本"}', known, "原文"), { worker: "coder", task: "写一个脚本" });
-check("剥掉代码块围栏", parseRouteOutput("```json\n{\"worker\":\"researcher\",\"task\":\"调研\"}\n```", known, "原文"), { worker: "researcher", task: "调研" });
-check("前后带解释文字也能抠出 JSON", parseRouteOutput('好的，路由如下：{"worker":"operator","task":"建文件夹"} 请查收', known, "原文"), { worker: "operator", task: "建文件夹" });
+check("标准 JSON 直接解析", parseRouteOutput('{"worker":"pathologist","task":"写一份诊断"}', known, "原文"), { worker: "pathologist", task: "写一份诊断" });
+check("剥掉代码块围栏", parseRouteOutput("```json\n{\"worker\":\"protein-designer\",\"task\":\"设计蛋白\"}\n```", known, "原文"), { worker: "protein-designer", task: "设计蛋白" });
+check("前后带解释文字也能抠出 JSON", parseRouteOutput('好的，路由如下：{"worker":"bioinfo","task":"查突变"} 请查收', known, "原文"), { worker: "bioinfo", task: "查突变" });
 check("未知 worker 落 general", parseRouteOutput('{"worker":"不存在的专家","task":"x"}', known, "原文"), { worker: "general", task: "x" });
-check("task 空串回退原文", parseRouteOutput('{"worker":"coder","task":""}', known, "用户原话"), { worker: "coder", task: "用户原话" });
+check("task 空串回退原文", parseRouteOutput('{"worker":"pathologist","task":""}', known, "用户原话"), { worker: "pathologist", task: "用户原话" });
 check("非 JSON 返回 null", parseRouteOutput("我认为应该交给编程专家处理。", known, "原文"), null);
 check("空输出返回 null", parseRouteOutput("", known, "原文"), null);
 check("null 输出返回 null", parseRouteOutput(null, known, "原文"), null);
 
+// ── 需求③：不闲聊临床/生医/科研，被问起直说职责 ────────────────────────
+//
+// 这条需求有**两层**落点，缺一层就会破：persona 管"已经落到 general 的话
+// 该怎么说"，路由清单管"压根别把这类话落到 general"。只改 persona 而
+// 路由把临床问题判成"问答"送给小凤，它就只能自己硬聊 —— 正是要制止的行为。
+{
+	const { DEFAULT_PERSONA } = await import("../lib/agent.js");
+	const general = DEFAULT_WORKERS.find((w) => w.id === "general");
+
+	// ① persona 里有职责边界段。
+	check("persona 含职责边界段", /职责边界/.test(DEFAULT_PERSONA), true);
+	// 抓"不当聊天对象"这层意思 —— 被问起要直说职责，而不是拒绝执行。
+	check("persona 点明不做这类话题的聊天对象", /临床、生物医学或科研话题的聊天对象/.test(DEFAULT_PERSONA), true);
+	check("persona 要求直说职责", /直接说明你的职责/.test(DEFAULT_PERSONA), true);
+	// 反面断言：绝不能让模型理解成"拒绝此类请求"。这类请求恰恰是本助手
+	// 最该接的活（派给专家），写成拒绝就把核心功能砍了。
+	check("persona 明确不要因为敏感就拒绝", /不要因为话题敏感就拒绝或敷衍/.test(DEFAULT_PERSONA), true);
+	// 反向断言：**不能**让小凤去"派单"。它没有那个工具（派单发生在客户端，
+	// 在它收到消息之前），写进去只会诱发假承诺或自己上手聊。
+	check("persona 不让小凤去派单（它没有这个工具）", /把任务派给/.test(DEFAULT_PERSONA), false);
+	check("persona 改为可兑现的动作（请用户说明具体需求）", /请他说明具体要做什么/.test(DEFAULT_PERSONA), true);
+	check("persona 仍保留输出形态约束", /输出形态约束/.test(DEFAULT_PERSONA), true);
+	// V2.4.5：职责收窄。助手只理解/识别/分发/跟进/汇总，动手活归专家。
+	check("persona 写明工作范围四件事", /工作范围/.test(DEFAULT_PERSONA) && /识别语义/.test(DEFAULT_PERSONA) && /汇总结果/.test(DEFAULT_PERSONA), true);
+	check("persona 明令不操作文件/不生成报告/不调工具", /不操作文件或文件夹/.test(DEFAULT_PERSONA) && /不生成报告/.test(DEFAULT_PERSONA) && /不调用工具/.test(DEFAULT_PERSONA), true);
+	check("persona 不再宣称通用执行能力", /通用执行能力/.test(DEFAULT_PERSONA), false);
+	check("persona 不再让助手直接调用工具", /需要执行操作时直接调用工具/.test(DEFAULT_PERSONA), false);
+	check("general 描述不再把通用执行当卖点", /通用执行/.test(general.description), false);
+
+	// ② 路由清单里的 general 描述也必须体现这层边界。
+	check("general 描述写明临床/生医/科研不属聊天范围", /临床、生物医学、科研类/.test(general.description), true);
+	check("general 描述引导有实质需求的归给专家", /归给对应专家/.test(general.description), true);
+	// general 描述会喂给路由模型，别把"闲聊"这个诱因留在里面。
+	check("general 描述不再把闲聊当卖点", /闲聊/.test(general.description), false);
+
+	// ③ V2.2：专家 persona 完全由目录 JSON 提供，代码只做长度夹取、不再
+	// 注入任何内置文案（旧的"念文件路径/概括口径"契约随内置专家一起删除）。
+	const bioinfo = routingDefault.routing.workers.find((w) => w.id === "bioinfo");
+	check("目录专家 persona 原样保留、不被代码改写", bioinfo.persona, "你是小因 · 基因分析，具备编程、调研、本机操作能力。");
+	check("代码不再向专家 persona 注入播报口径", /念结论与文件路径/.test(bioinfo.persona), false);
+}
+
 // ── preset 挂载（坑十三：不带 preset 的 agent 没有文件/命令工具）──────
-check("默认 preset 是 standard", empty.agent.preset, "standard");
+check("专家 preset 默认 standard", empty.agent.preset, "standard");
+check("根 agent 的 rootPreset 默认 none（不挂工具）", empty.agent.rootPreset, "none");
+check("rootPreset 可显式打开", normalizeConfig({ agent: { rootPreset: "standard" } }).agent.rootPreset, "standard");
+check("rootPreset 与专家 preset 相互独立", normalizeConfig({ agent: { preset: "none", rootPreset: "standard" } }).agent, {
+	...empty.agent,
+	preset: "none",
+	rootPreset: "standard",
+});
 check("preset 写 none 显式关闭", normalizeConfig({ agent: { preset: "none" } }).agent.preset, "none");
 check("preset 非字符串回落默认", normalizeConfig({ agent: { preset: 42 } }).agent.preset, "standard");
 {
@@ -392,9 +493,64 @@ check(
 	check("latest 参数原样解析", parseReportAfter("/plugins/dsh-voice-assistant/api/reports?after=latest"), "latest");
 	check("数字参数原样解析", parseReportAfter("/api/reports?after=1234"), "1234");
 
-	check("规则摘要保留路径", deterministicSummary({ result: "文件在 D:\\a.py", ok: true }), "文件在 D:\\a.py。");
 	check("规则摘要说清失败原因", deterministicSummary({ ok: false, reason: "模型没配置" }), "任务失败，原因是模型没配置。");
-	check("播报文案带专家名", formatReportSpeech({ label: "阿码", summary: "文件在 D:\\a.py。", ok: true }), "阿码回报：文件在 D:\\a.py。");
+	check(
+		"失败原因只洗路径、不概括成文件数（原因才是用户要的）",
+		deterministicSummary({ ok: false, reason: "写 D:\\out\\a.py 被拒" }),
+		"任务失败，原因是写 工作目录 被拒。",
+	);
+
+	// ── 需求①：汇报不逐字念文件名与目录名 ────────────────────────────
+	//
+	// 真机症状：专家一次产出三四个文件时，播报变成一长串
+	// `D:\...\a.py、D:\...\b.py…`，语音场景下用户既记不住也听不出重点。
+	// 新口径是「产生了 N 个文件，都放在工作目录下」。
+	check("数出提及的文件数（去重）", countArtifacts("保存到 D:\\a.py、D:\\b.py 和 D:\\c.py。"), 3);
+	check("同一文件提到两次只算一个", countArtifacts("改了 lib/report.js，lib/report.js 又有注释。"), 1);
+	check("无后缀的目录名不计数（那是目录不是文件）", countArtifacts("已保存到 D:\\work\\out 目录"), 0);
+	check("裸文件名也算产物（worker 常不写目录）", hasPaths("已生成 report.csv。"), true);
+	check("普通中文句不含路径", hasPaths("没有产生文件，只是回答了一个问题。"), false);
+	check("路径被替换成中性说法（不留断尾）", redactPaths("已保存到 D:\\work\\out\\hello.py。"), "已保存到 工作目录。");
+	check(
+		"括号里只有路径时整对括号一起删（不留念不出的空括号）",
+		redactPaths("结果（D:\\out\\a.py）已就绪"),
+		"结果已就绪",
+	);
+	check(
+		"概括成「产生了 N 个文件，都放在工作目录下」",
+		condenseArtifacts("报告已生成：/home/user/report/a.html，另外生成了 /home/user/report/b.csv。"),
+		"报告已生成。产生了 2 个文件，都放在工作目录下。",
+	);
+	check(
+		"结论里的冒号句式保留（不剥掉前半句）",
+		condenseArtifacts("任务完成：把 src/client/core/controller.js 与 lib/report.js 都改了。"),
+		"任务完成。产生了 2 个文件，都放在工作目录下。",
+	);
+	check("结论自己说了数量就不重复播报", condenseArtifacts("已保存到 D:\\a.py、D:\\b.py 和 D:\\c.py，共三个文件。"), "共三个文件。都放在工作目录下。");
+	check("只写了目录名时退化为「结果都放在工作目录下」", condenseArtifacts("我当前的工作目录是 D:\\Users\\xqz19\\WorkBuddy\\DSH_dev。"), "结果都放在工作目录下。");
+	check("没有产物痕迹时原样返回（不硬塞文件数）", condenseArtifacts("没有产生文件，只是回答了一个问题。"), "没有产生文件，只是回答了一个问题。");
+	check("盘符不会被当成子句分隔符切开", condenseArtifacts("已完成。程序写好并保存到 D:\\work\\out\\hello.py。"), "已完成。产生了 1 个文件，都放在工作目录下。");
+// 碎片修正：冒号句式会把引导词（"工作目录"）留在**前一条**子句里，路径被
+// 丢掉后它就变成一个没有信息量的名词。念成「小因回报：工作目录。」比不播还差。
+check("路径叙述碎片不残留（不留光秃秃的「工作目录」）", condenseArtifacts("工作目录：D:\\work\\out，已生成 report.csv。"), "产生了 1 个文件，都放在工作目录下。");
+check("碎片判定逐条生效（多子句场景也拦得住）", condenseArtifacts("已生成报告。工作目录：D:\\work\\out。"), "已生成报告。结果都放在工作目录下。");
+check("碎片判定不误伤真结论", condenseArtifacts("已生成报告，保存在输出目录。"), "已生成报告，保存在输出目录。");
+
+	check(
+		"规则摘要也不念路径（LLM 失败时的兜底同样受限）",
+		deterministicSummary({ result: "已完成。程序写好并保存到 D:\\work\\out\\hello.py。", ok: true }),
+		"已完成。产生了 1 个文件，都放在工作目录下。",
+	);
+	check(
+		"播报文案是最后一道闸（模型不听话也不念盘符）",
+		formatReportSpeech({ label: "阿码", summary: "文件在 D:\\a.py。", ok: true }),
+		"阿码回报：产生了 1 个文件，都放在工作目录下。",
+	);
+	check(
+		"播报文案概括多文件",
+		formatReportSpeech({ label: "阿码", summary: "写好了 D:\\a.py、D:\\b.py", ok: true }),
+		"阿码回报：产生了 2 个文件，都放在工作目录下。",
+	);
 	check("失败文案不重复任务失败四字", formatReportSpeech({ label: "阿码", ok: false, reason: "工具不可用" }), "阿码：任务失败，原因是工具不可用。");
 
 	/** 造一个最小事件总线（只要 on/emit/get/logger）。 */

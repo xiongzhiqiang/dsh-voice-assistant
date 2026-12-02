@@ -12,7 +12,7 @@
  *      却触发了三轮对话，助手三份回答互相不知道对方存在。
  *
  * 所以把「片段」和「轮次」彻底分开：引擎继续按它的粒度出片段，
- * 这里负责累积，直到**静音超过 `silenceMs`**（默认 10 秒）才提交一次。
+ * 这里负责累积，直到**静音超过 `silenceMs`**（默认 3 秒）才提交一次。
  *
  * ## 两条必须有的边界
  *
@@ -104,6 +104,24 @@ export class TurnGate {
 		this.fragments.push(text);
 		this.arm();
 		return true;
+	}
+
+	/**
+	 * 改静音阈值（设置面板的「停止时长」）。可重复下发且幂等。
+	 *
+	 * 有内容待提交时**从现在重新起算**，而不是按已过去的静音时间立刻提交：
+	 * 改设置本身绝不能触发一次提交，否则用户把 10 秒调成 3 秒的瞬间，
+	 * 上一句攒了一半的话就被送进模型。若只是重放同一个值则什么都不做。
+	 *
+	 * @param ms - 新的静音阈值。
+	 * @returns 实际生效的阈值。
+	 */
+	setSilenceMs(ms) {
+		const next = Number.isFinite(ms) && ms > 0 ? ms : SILENCE_SUBMIT_MS;
+		if (next === this.silenceMs) return this.silenceMs;
+		this.silenceMs = next;
+		if (this.pending) this.arm();
+		return next;
 	}
 
 	/**

@@ -8,6 +8,8 @@
  * 验证了 `TurnGate` / `EchoGuard` 两个类本身，验证不了"控制器有没有把它接上、
  * 接线是否漏了状态分支"。这里用无头 Chrome 打开真页面，调 `__xfvDebug.feed()`
  * 模拟"识别到一段话"，直接观察门槛有没有按阈值计时、回声有没有被丢掉。
+ * 测试文本特意用「问职责」类（按路由规则落 general），避免触发专家派单 ——
+ * 派单有专门的 probe:delegation 覆盖，这里只管轮次门槛本身。
  *
  * ## 为什么不用 ask()
  *
@@ -232,7 +234,7 @@ check("钩子暴露 echo 诊断线", bootInfo.hasEcho === "function", bootInfo.h
 // 这一条是本脚本的核心：宿主半必须把 turn 块下发下来。
 // 没下发的话客户端只能用内置默认，用户改 cordis.patch.yml 会"改了不生效"。
 check("首帧下发了 turn 配置", bootInfo.turnCfg !== null && typeof bootInfo.turnCfg === "object", JSON.stringify(bootInfo.turnCfg));
-check("完成判据是 10 秒", bootInfo.turnCfg?.silenceMs === 10000, String(bootInfo.turnCfg?.silenceMs));
+check("完成判据是 3 秒", bootInfo.turnCfg?.silenceMs === 3000, String(bootInfo.turnCfg?.silenceMs));
 check(
 	"完成判据在合理区间（明显大于引擎切段、又不至于干等）",
 	bootInfo.turnCfg?.silenceMs > 1000 && bootInfo.turnCfg?.silenceMs <= 30000,
@@ -263,72 +265,85 @@ check("唤醒后进入正在听", armedInfo.status === "active", `${toActive} / 
 //
 // 连送三个片段（模拟"说到一半停一下又说"），其间只等几秒。
 // 断言：一次都没提交（prompts 为空），片段全部攒在门槛里。
-// 注意每次间隔必须**明显小于** silenceMs（默认 10s），否则脚本自己会把
+// 注意每次间隔必须**明显小于** silenceMs（默认 3s），否则脚本自己会把
 // 门槛提前触发 —— 那样测出来的是"正常提交"，不是"沉住气不提交"。
 const beforePrompts = (await evaluate(`JSON.stringify(globalThis.__xfvDebug?.prompts?.() ?? [])`)) ?? "[]";
 await evaluate(`(async () => {
-	await __xfvDebug.feed("帮我打开D盘");
+	await __xfvDebug.feed("请介绍一下");
 	return "ok";
 })()`, true);
-await sleep(1500); // 远小于 60s
-await evaluate(`(async () => { await __xfvDebug.feed("然后建一个文件夹"); return "ok"; })()`, true);
-await sleep(1500);
-await evaluate(`(async () => { await __xfvDebug.feed("名字叫项目资料"); return "ok"; })()`, true);
-await sleep(2500);
+await sleep(1000); // 明显小于 silenceMs（3s）
+await evaluate(`(async () => { await __xfvDebug.feed("你自己能"); return "ok"; })()`, true);
+await sleep(1000);
+await evaluate(`(async () => { await __xfvDebug.feed("做哪些事"); return "ok"; })()`, true);
+await sleep(1200); // 留足余量给随后的检查与手动提交，别让门槛自己先提交
 
 const gateState = JSON.parse((await evaluate(`JSON.stringify(globalThis.__xfvDebug?.turn?.() ?? null)`)) ?? "null");
-check("片段被攒成整轮", gateState?.text === "帮我打开D盘然后建一个文件夹名字叫项目资料", JSON.stringify(gateState));
+check("片段被攒成整轮", gateState?.text === "请介绍一下你自己能做哪些事", JSON.stringify(gateState));
 check("静音未满不提交（commits=0）", gateState?.commits === 0, String(gateState?.commits));
-check("倒计时已武装（dueInMs 在 0..silenceMs）", typeof gateState?.dueInMs === "number" && gateState.dueInMs > 0 && gateState.dueInMs <= 10000, String(gateState?.dueInMs));
+check("倒计时已武装（dueInMs 在 0..silenceMs）", typeof gateState?.dueInMs === "number" && gateState.dueInMs > 0 && gateState.dueInMs <= bootInfo.turnCfg.silenceMs, String(gateState?.dueInMs));
 
 const midPrompts = (await evaluate(`JSON.stringify(globalThis.__xfvDebug?.prompts?.() ?? [])`)) ?? "[]";
 check("静音期间没有向模型提交", JSON.parse(midPrompts).length === JSON.parse(beforePrompts).length, `before=${JSON.parse(beforePrompts).length} now=${JSON.parse(midPrompts).length}`);
 
 const midSnap = JSON.parse((await evaluate(`JSON.stringify(globalThis.__xfvDebug?.snapshot?.() ?? null)`)) ?? "null");
-check("界面显示待提交内容", (midSnap?.pending ?? "").includes("项目资料"), JSON.stringify(midSnap?.pending));
+check("界面显示待提交内容", (midSnap?.pending ?? "").includes("做哪些事"), JSON.stringify(midSnap?.pending));
 
 // ── 2. 需求一逃生口：单击语音球立即提交 ───────────────────────────────
 const submitted = await evaluate(`__xfvDebug.submit()`);
 check("手动提交返回 true", submitted === true, String(submitted));
 
 /**
- * 等到 `prompts()` 里出现一条含指定文本的 `queue` 提交。
+ * 等到「整轮被一次性提交」的证据出现（两条路径都认）。
  *
- * ## 为什么不能写成固定 `sleep(2500)`
+ * ## 为什么不能拿 `prompts()` 的文本比对整轮
  *
- * 提交到落进 `promptLog` 之间隔着**一次润色网络往返**（宿主 `/api/polish` →
- * `deepseek-flash`）。这个往返的耗时不受本脚本控制：冷缓存/网络抖动时能轻松
- * 超过 2.5 秒，于是固定等待会**偶发**读到空的 `prompts()`，报出一条
- * "整轮内容一次性提交给模型 → []" 的假失败。
+ * `prompts()` 记的是 `session.ask(task)` 的返回，而 `task` 是**路由 LLM 重写
+ * 过的任务描述**（真机实测：整轮「请介绍一下你自己能做哪些事」被改写成
+ * 「介绍自身具备的能力范围，说明可以承接哪些类型的任务与请求。」）。拿它去
+ * 比「三个片段都在」从根上就不成立 —— 真正送出去的整轮原文在
+ * `snapshot().heard`（只经润色补标点）。
  *
- * 本轮实测就撞上了：重建 bundle 后的**第一次**跑（冷）挂 3 条，之后连跑
- * 4 次全绿 —— 典型的时序竞态，不是代码问题。本项目已有明确教训：
- * **固定 sleep 与真实耗时挂上钩时，要么重算步长、要么改成轮询**。
- * 这里选轮询（上界 30s），断言就变成确定性的。
+ * ## 为什么两条路径都认
  *
- * @param needle - 提交文本里必须包含的片段。
+ * V2.4.5 起路由 prompt 要求「操作文件/文件夹、生成报告等动手活一律派给
+ * 专家」，`delegate()` 派单后直接 return，不进根会话，`prompts()` 一直是空的。
+ * 真机实测失败那次 `routedWorker=「小报 · 报告撰写」`、`commits=1`，那是
+ * 职责收窄**生效**的证据，不是"没提交"。本探针的文本特意选「问职责」类
+ * （按路由规则落 general），双路径判定只是兜底。
+ *
+ * ## 为什么仍然轮询
+ *
+ * 提交到落证据之间隔着润色 + 路由两次网络往返，冷缓存/抖动时轻松超过
+ * 2.5 秒；固定 sleep 会偶发假失败（本项目反复踩过）。上界 30s。
+ *
+ * @param beforeCount - 提交前的 promptLog 长度。
  * @param timeoutMs - 最长等待毫秒数。
- * @returns `promptLog` 全量（无论是否等到）。
+ * @returns `{ prompts, snap }`（无论是否等到都返回当前值）。
  */
-async function waitForCommit(needle, timeoutMs = 30000) {
+async function waitForSubmission(beforeCount, timeoutMs = 30000) {
 	const deadline = Date.now() + timeoutMs;
 	for (;;) {
-		const log = JSON.parse((await evaluate(`JSON.stringify(globalThis.__xfvDebug?.prompts?.() ?? [])`)) ?? "[]");
-		if (log.some((entry) => entry.mode === "queue" && String(entry.text).includes(needle))) return log;
-		if (Date.now() > deadline) return log;
+		const prompts = JSON.parse((await evaluate(`JSON.stringify(globalThis.__xfvDebug?.prompts?.() ?? [])`)) ?? "[]");
+		const snap = JSON.parse((await evaluate(`JSON.stringify(globalThis.__xfvDebug?.snapshot?.() ?? null)`)) ?? "null");
+		if (prompts.length > beforeCount) return { prompts, snap };
+		if (String(snap?.routedWorker ?? "") !== "") return { prompts, snap };
+		if (Date.now() > deadline) return { prompts, snap };
 		await sleep(500);
 	}
 }
 
-const promptsAfter = await waitForCommit("项目资料");
-// 诊断线：`prompts()` 空有两种可能 —— "压根没调 ask()"（提交路径被状态挡掉、
-// 或 `runCommand` 在润色期间被换代打断）与"调了但没记上"。这两者对用户的
-// 含义完全不同，所以失败时把旁证一起打出来（本项目反复踩"症状指向错误方向"）。
-if (promptsAfter.length === 0) {
+const beforeQueueCount = JSON.parse(beforePrompts).filter((p) => p.mode === "queue").length;
+const { prompts: promptsAfter, snap: submitSnap } = await waitForSubmission(JSON.parse(beforePrompts).length);
+// 诊断线：两条提交路径都没证据时才打印旁证（"压根没提交" vs "提交了但没记上"
+// 对用户的含义完全不同，本项目反复踩"症状指向错误方向"）。
+if (promptsAfter.length === JSON.parse(beforePrompts).length && String(submitSnap?.routedWorker ?? "") === "") {
 	const diag = JSON.parse(
 		(await evaluate(
 			`JSON.stringify({
 				status: __xfvDebug?.snapshot?.()?.status ?? null,
+				routedWorker: __xfvDebug?.snapshot?.()?.routedWorker ?? null,
+				heard: __xfvDebug?.snapshot?.()?.heard ?? null,
 				fails: __xfvDebug?.fails?.() ?? null,
 				trace: __xfvDebug?.trace?.() ?? null,
 				gate: __xfvDebug?.turn?.() ?? null,
@@ -341,22 +356,28 @@ const afterSubmit = JSON.parse((await evaluate(`JSON.stringify(globalThis.__xfvD
 check("手动提交计入 commits", afterSubmit?.commits === 1, String(afterSubmit?.commits));
 check("手动提交归因是 manual", afterSubmit?.lastReason === "manual", afterSubmit?.lastReason);
 
-const manualRecord = promptsAfter.find((p) => p.mode === "queue" && p.text.includes("项目资料"));
-check("整轮内容一次性提交给模型", manualRecord !== undefined, JSON.stringify(promptsAfter.map((p) => p.text)));
+const queueRecords = promptsAfter.filter((p) => p.mode === "queue");
+const newQueue = queueRecords.length - beforeQueueCount;
+const delegated = String(submitSnap?.routedWorker ?? "") !== "";
+// 真正提交出去的整轮原文：runCommand 里 patch 的 heard（只经润色补标点），
+// 不是路由 LLM 重写过的 task —— 那一份在 prompts() 里，词完全不同。
+const submittedText = String(submitSnap?.heard ?? "");
+check(
+	"整轮内容一次性提交给模型",
+	newQueue > 0 || delegated,
+	JSON.stringify({ prompts: promptsAfter.map((p) => p.text), routedWorker: submitSnap?.routedWorker ?? "" }),
+);
 // 提交文本会经过润色（补标点、引号转向），不能精确比对；
 // 关键是三个片段的**内容全都在**，证明攒的是整轮而不是半句。
 check(
 	"提交的是整轮（三个片段都在）",
-	manualRecord !== undefined &&
-		manualRecord.text.includes("打开") &&
-		manualRecord.text.includes("文件夹") &&
-		manualRecord.text.includes("项目资料"),
-	manualRecord?.text,
+	submittedText.includes("介绍") && submittedText.includes("自己") && submittedText.includes("做哪些事"),
+	submittedText,
 );
 check(
 	"只提交了一次（没拆成三句）",
-	promptsAfter.filter((p) => p.mode === "queue").length === 1,
-	String(promptsAfter.filter((p) => p.mode === "queue").length),
+	afterSubmit?.commits === 1 && newQueue <= 1,
+	String(afterSubmit?.commits) + " / newQueue=" + newQueue,
 );
 
 // ── 等 agent 把回答播完、状态落到「正在听」────────────────────────────

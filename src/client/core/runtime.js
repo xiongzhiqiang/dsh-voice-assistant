@@ -16,7 +16,7 @@ import { API_PREFIX } from "./constants.js";
 const FALLBACK = {
 	wake: { word: "小凤", aliases: ["小风", "晓凤", "小枫"], inlineCommand: true },
 	language: "zh-CN",
-	sleep: { idleTimeoutMs: 60000, keepWakeWord: false, chime: true },
+	sleep: { idleTimeoutMs: 60000, keepWakeWord: true, chime: true },
 	asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
 	tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1" },
 	polish: { enabled: true, style: "clean", timeoutMs: 8000, available: false, model: "" },
@@ -25,12 +25,14 @@ const FALLBACK = {
 	// 两层架构：宿主缺失时路由视为关闭（没有 worker 可切）。
 	routing: { enabled: false, workers: [], reportPollMs: 1500 },
 	answers: { questionTimeoutMs: 60000, chime: true, repeatOnce: true },
+	// 需求④统一互动流：宿主缺失时视为关闭（没有宿主就没有审批/汇报可播）。
+	interactions: { enabled: false, announceApprovals: true, announceQuestions: true, pollMs: 1500, catchupWindowMs: 600000 },
 	// 全局记忆。宿主缺失时一律视为未生效 —— 它本来就只能在宿主侧注册，
 	// 这里给 `global:false` 是为了让面板有一句确定的"未开启"而不是 `undefined`。
 	memory: { global: false, active: false },
 	// 轮次门槛：宿主缺失时也必须有一份可用默认值，否则客户端会以
 	// `undefined` 建 `TurnGate`（退化成内置默认，但界面显示会缺字段）。
-	turn: { silenceMs: 10000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false },
+	turn: { silenceMs: 3000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false },
 	ui: { position: "bottom-right", accent: "#2f6bff", showTranscript: true },
 	capabilities: { polishAvailable: false, asrHttpReady: false, ttsHttpReady: false, agentAvailable: false },
 };
@@ -66,6 +68,7 @@ export function readConfig() {
 			agent: { ...base.agent, ...(injected.agent ?? {}) },
 			routing: { ...base.routing, ...(injected.routing ?? {}) },
 			answers: { ...base.answers, ...(injected.answers ?? {}) },
+			interactions: { ...base.interactions, ...(injected.interactions ?? {}) },
 			memory: { ...base.memory, ...(injected.memory ?? {}) },
 			turn: { ...base.turn, ...(injected.turn ?? {}) },
 			ui: { ...base.ui, ...(injected.ui ?? {}) },
@@ -140,16 +143,144 @@ export async function route(text) {
 }
 
 /**
+ * V2.1：探测本项目内置识别后端（SenseVoice / Whisper）是否就绪。
+ *
+ * 不依赖任何 DSH 插件是否安装 —— 这是插件自己的 HTTP API。
+ * @returns `{ ok, enabled, sensevoice, whisper, dataRoot }`；不可用时抛错由调用方吞。
+ */
+export async function asrStatus() {
+	const response = await request("/asr/status", { method: "GET" });
+	return response.json();
+}
+
+/**
+ * V2.1：把归一化后的 16 kHz PCM16 WAV 交给本项目内置识别。
+ *
+ * @param engine - `sensevoice` / `whisper`。
+ * @param audioBase64 - 纯 base64（不含 data URI 前缀）。
+ * @param language - 语言提示。
+ * @returns `{ text, via, engine }`。
+ */
+export async function asrTranscribe(engine, audioBase64, language = "auto") {
+	const response = await request("/asr/local", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ engine, audioBase64, language }),
+	});
+	return response.json();
+}
+
+/**
  * V1.3：把任务委托给 worker 后台执行（当场返回，不切会话）。
  * @param worker - worker id。
  * @param task - 路由改写后的任务文本。
  * @returns `{ ok, jobId?, workerId, label?, error? }`。
  */
-export async function delegate(worker, task) {
+export async function delegate(worker, task, sessionId = "") {
+	const payload = { worker, task };
+	if (sessionId !== "") payload.sessionId = sessionId;
 	const response = await request("/delegate", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ worker, task }),
+		body: JSON.stringify(payload),
+	});
+	return response.json();
+}
+
+/**
+ * V1.7：列出专家（管理命令用）。
+ * @returns `{ ok, workers, custom, tombstones, problems, dir }`。
+ */
+export async function listExperts() {
+	const response = await request("/experts", { method: "GET" });
+	return response.json();
+}
+
+/**
+ * V1.7：新增一位专家。
+ * @param spec - `{ id?, label, description, persona?, skills? }`。
+ * @returns `{ ok, expert?, speech?, error? }`。
+ */
+export async function addExpert(spec) {
+	const response = await request("/experts", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(spec),
+	});
+	return response.json();
+}
+
+/**
+ * V1.7：删除一位专家（内置专家写墓碑）。
+ * @param id - 专家 id。
+ * @returns `{ ok, id?, mode?, speech?, error? }`。
+ */
+export async function removeExpert(id) {
+	const response = await request(`/experts/${encodeURIComponent(id)}`, { method: "DELETE" });
+	return response.json();
+}
+
+/** V1.8：列出专家会话（不传 id = 全部）。 */
+export async function listSessions(workerId = "") {
+	const suffix = workerId === "" ? "" : `/${encodeURIComponent(workerId)}`;
+	const response = await request(`/sessions${suffix}`, { method: "GET" });
+	return response.json();
+}
+
+/** V1.8：为专家开新会话。 */
+export async function createSession(workerId, label = "") {
+	const response = await request(`/sessions/${encodeURIComponent(workerId)}`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ label }),
+	});
+	return response.json();
+}
+
+/** V1.8：切换专家的活跃会话。 */
+export async function switchSession(workerId, sessionId) {
+	const response = await request(`/sessions/${encodeURIComponent(workerId)}/switch`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ sessionId }),
+	});
+	return response.json();
+}
+
+/**
+ * V2.4 需求④：改一个专家会话的状态（活跃 / 挂起 / 完结）。
+ *
+ * 这是**唯一**的状态写入口 —— 界面上勾选、语音命令都走它，落到宿主同一个
+ * 状态机。任务派发路径不会调它（需求④：状态变更必须由用户确认）。
+ *
+ * @param workerId - 专家 id。
+ * @param sessionId - 目标会话。
+ * @param status - `"active"` / `"suspended"` / `"finished"`。
+ * @returns `{ ok, session?, error?, speech? }`。
+ */
+export async function setSessionStatus(workerId, sessionId, status) {
+	const response = await request(`/sessions/${encodeURIComponent(workerId)}/status`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ sessionId, status }),
+	});
+	return response.json();
+}
+
+/** V2.4 需求③：手动给专家会话改名。 */
+export async function renameSession(workerId, sessionId, label) {
+	const response = await request(`/sessions/${encodeURIComponent(workerId)}/rename`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ sessionId, label }),
+	});
+	return response.json();
+}
+
+/** V1.8：关闭专家的一个会话。 */
+export async function closeSession(workerId, sessionId) {
+	const response = await request(`/sessions/${encodeURIComponent(workerId)}/${encodeURIComponent(sessionId)}`, {
+		method: "DELETE",
 	});
 	return response.json();
 }
@@ -163,6 +294,36 @@ export async function reports(after) {
 	const query = after === undefined || after === null ? "" : `?after=${encodeURIComponent(String(after))}`;
 	const response = await request(`/reports${query}`, { method: "GET" });
 	return response.json();
+}
+
+/**
+ * 需求④：按 `at` 游标取回**统一互动流**（权限审核 / 模型提问 / 结果汇报）。
+ *
+ * 与 `reports()` 并存而不是取而代之：`reports` 仍被既有调用与冒烟脚本
+ * 使用；这条流是"需要用户知道的事"的更宽口径。两者数据有重叠（汇报），
+ * 但客户端只**播报其中一条**（见 controller 的 `interactionCursor` 注释），
+ * 否则同一条汇报会被念两遍。
+ *
+ * @param after - 毫秒时间戳，或 `"latest"`（首帧只取游标、不重放历史）。
+ * @returns `{ interactions: [{seq,at,kind,key,label,speech,detail}], cursor }`。
+ */
+export async function interactions(after) {
+	const query = after === undefined || after === null ? "" : `?after=${encodeURIComponent(String(after))}`;
+	const response = await request(`/interactions${query}`, { method: "GET" });
+	return response.json();
+}
+
+/**
+ * V1.6：取专家工作态（卡通桌宠的忙闲 + 当前任务）。
+ * @returns `{ at, workers:[{id,label,busy,task,...}], activeCount }`；失败返回 null。
+ */
+export async function activities() {
+	try {
+		const response = await request("/activities", { method: "GET" });
+		return await response.json();
+	} catch {
+		return null;
+	}
 }
 
 /**

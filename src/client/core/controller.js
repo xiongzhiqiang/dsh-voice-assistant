@@ -53,16 +53,38 @@ import { TurnGate } from "./turn.js";
 import { EchoGuard } from "./echo.js";
 import { QuestionBridge, matchAnswer, speakQuestion } from "./questions.js";
 import { playChime, unlockAudio } from "./chime.js";
-import { polish, route, delegate, reports as fetchReports, log, warn } from "./runtime.js";
+import { createPlaybackLedger, createSeqWatermark, withinCatchup } from "./ledger.js";
+import {
+	polish, route, delegate, reports as fetchReports, interactions as fetchInteractions,
+	listExperts, addExpert, removeExpert,
+	listSessions, createSession, switchSession, closeSession,
+	setSessionStatus, renameSession,
+	log, warn,
+} from "./runtime.js";
+import { parseExpertCommand, formatCommandSpeech, parseSessionCommand, formatSessionSpeech } from "./expert-commands.js";
 import { WebSpeechEngine, isAvailable as webSpeechAvailable } from "./engines/webspeech.js";
 import { HttpAsrEngine, isAvailable as httpAsrAvailable } from "./engines/http.js";
 import { makeEarsRecognizer, probeEars } from "./engines/ears.js";
+import { makeSpeechRecognizer, probeSpeech, SPEECH_LANGUAGES } from "./engines/speech.js";
+import { readPreference, writePreference, normalizePreference } from "./asr-preference.js";
+import { readWakePreference, writeWakePreference } from "./wake-preference.js";
+import { readSilencePreference, writeSilencePreference } from "./silence-preference.js";
+import { listeningPolicy, applyListeningPolicy } from "./listen-policy.js";
 
 /** 通知在界面上停留的时长（毫秒）。 */
 const NOTICE_TTL_MS = 4200;
 
 /** 语音历史保留条数（HUD 只显示最近几条）。 */
 const HISTORY_LIMIT = 4;
+
+/** V2.4：会话状态 → 中文（与宿主 `SESSION_STATUS_LABEL` 同口径）。 */
+function statusWord(session) {
+	if (session?.status === "active" || session?.active === true) return "活跃";
+	if (session?.status === "finished") return "完结";
+	if (session?.status === "suspended") return "挂起";
+	// 老宿主没有 status 字段：按 active 布尔反推，不谎报"挂起"。
+	return session?.active === true ? "活跃" : "挂起";
+}
 
 /** 语音控制器。 */
 export class VoiceController {
@@ -73,6 +95,42 @@ export class VoiceController {
 		this.ctx = options.ctx;
 		this.config = options.config;
 		this.fromHost = options.fromHost === true;
+
+		/**
+		 * 用户在 UI 里选的 ASR 偏好（`{ engine, language, manual }`）。
+		 *
+		 * `manual=true` 表示用户明确选过 —— 这一选择**优先于配置文件**，
+		 * 刷新后从 localStorage 恢复。但"自动降级链"仍在：手动选的引擎若
+		 * 运行时失败，照样按死名单回退到其它可用引擎（见 fail()）。
+		 *
+		 * ⚠️ 必须在 `createEngine()` 之前读：配置若强制 `sensevoice`，
+		 * 引擎构造时就要取 `asrPreference.language`。曾在 V2.1 把它放在
+		 * 构造函数末尾，结果首帧 `this.asrPreference` 还是 undefined，
+		 * `Cannot read properties of undefined (reading 'language')`
+		 * 直接让整个语音球装配失败（界面上看就是"卡通不见了"）。
+		 */
+		this.asrPreference = readPreference();
+		if (this.asrPreference.manual === true) {
+			// 用户选过 sensevoice 时语言一并带过来；其它引擎语言不影响。
+			this.config = { ...this.config, asr: { ...this.config.asr, engine: this.asrPreference.engine } };
+		}
+
+		// V2.4.2：休眠常听开关。用户在设置面板选过就覆盖配置值（刷新保留），
+		// 没选过用配置的默认值（true）。必须在 machine/engine 之前读好。
+		const savedKeepWake = readWakePreference();
+		if (savedKeepWake !== null) {
+			this.config = { ...this.config, sleep: { ...this.config.sleep, keepWakeWord: savedKeepWake } };
+		}
+
+		// 「停止时长」（静音提交阈值）：宿主值先留底，「跟随配置」要能原样退回去。
+		// 用户偏好在 TurnGate 构造前覆盖，避免首轮就用错阈值。
+		this.baseSilenceMs = Number.isFinite(this.config.turn?.silenceMs)
+			? this.config.turn.silenceMs
+			: SILENCE_SUBMIT_MS;
+		this.stopSilencePreference = readSilencePreference();
+		if (this.stopSilencePreference !== null) {
+			this.config = { ...this.config, turn: { ...this.config.turn, silenceMs: this.stopSilencePreference } };
+		}
 
 		this.machine = new VoiceMachine(STATES.OFF);
 		this.listeners = new Set();
@@ -95,16 +153,20 @@ export class VoiceController {
 			routedWorker: "",
 			routeVia: "",
 			/**
-			 * V1.3 委托汇报：当前已派给 worker、还在后台执行的任务数（界面显示"处理中"）。
+			 * V1.3 委托汇报 / 需求④互动：当前已派给 worker、还在后台执行的任务数（界面显示"处理中"）。
 			 */
 			pendingDelegations: 0,
-			/** 最近一条 worker 汇报要点（HUD 显示用）。 */
+			/** 最近一条互动播报（HUD 显示用；三类共用这一条摘要）。 */
 			lastReport: "",
+			/** 最近一条互动的类型（`approval` / `question` / `report`；空 = 还没有）。 */
+			lastInteractionKind: "",
 			error: "",
 			/** 已攒下、尚未提交的整轮发言（界面显示"听到（待提交）"）。 */
 			pending: "",
 			/** 本次静音计时的截止时刻（毫秒时间戳），`null` = 没有在计。 */
 			pendingDueAt: null,
+			/** 「停止时长」变更时间戳：面板靠它重渲染（纯 config 变更不会推快照）。 */
+			stopDurationAt: 0,
 			/**
 			 * 语音指令当前会进哪个会话（跨会话功能的唯一关键信息）。
 			 *
@@ -113,6 +175,14 @@ export class VoiceController {
 			 * 推一次，UI 才知道要重渲染。跟着 `patch()` 走天然有这两点。
 			 */
 			sessionTarget: { mode: "", label: "尚未建立", id: null },
+			/**
+			 * V2.4 需求④：每位专家名下的会话清单（含 `status`）。
+			 *
+			 * 形状 `{ [workerId]: {sessions:[{sessionId,label,status,active}], activeSessionId} }`。
+			 * 为什么入快照治：面板里的状态按钮要"当前是什么状态"才点得明白，
+			 * 而这个数据来自宿主（每次改完都要重拉），必须由 controller 主动推。
+			 */
+			expertSessions: {},
 			/**
 			 * 当前正等着用户语音作答的问题（没有则为 `null`）。
 			 *
@@ -126,6 +196,36 @@ export class VoiceController {
 			 */
 			question: null,
 		};
+
+		/**
+		 * 播报账本（需求②）：持久化"已播到哪个时间点" + "哪些内容播过了"。
+		 *
+		 * ## 为什么必须有它
+		 *
+		 * 刷新页面会把内存里的水位全部清零，而服务端队列活在宿主进程里
+		 * 不受刷新影响 —— 两条合起来就是"用户每刷新一次，就再听一遍旧汇报"。
+		 *
+		 * 账本做两件事：
+		 *   1. 记住毫秒水位（`cursor`），刷新后从它续上，不再靠 `latest` 猜；
+		 *   2. 记住已播内容的身份（`kind:key`），同一条**无论走哪条通道、
+		 *      被投递几次，一辈子只播一次**（这是兜底，比水位更硬）。
+		 *
+		 * 作用域按常驻会话 id 隔离：多个 DSH 实例共用同一个 origin 时，
+		 * 各自的账本不会互相污染。
+		 *
+		 * **必须在 `questions` / `session` 之前建好**：提问旁听桥要拿它做
+		 * "这个问题念过没有"的跨刷新判定。晚一步就是 `undefined`。
+		 */
+		this.ledger = createPlaybackLedger({ scope: this.config.agent?.sessionId ?? "default" });
+		/**
+		 * 会话 `seq` 水位（需求②的另一半）。
+		 *
+		 * 会话事件的去重靠 `seq`，而 `seq` 原先只在内存。刷新时代价是
+		 * "窗口为空 → 水位 −1 → 历史整批灌入"，只剩时间地板兜着；
+		 * 而时间地板对**没有 `time` 字段的事件**是放行的。
+		 * `seq` 是单调整数、天生跨刷新可比，比时间戳硬得多。
+		 */
+		this.seqWatermark = createSeqWatermark();
 
 		// ── 轮次门槛与回声抑制 ──────────────────────────────────────────
 		//
@@ -147,6 +247,18 @@ export class VoiceController {
 		// 播报时关麦只覆盖"播报期间"，而回声常出现在 `onend` 之后的那几百
 		// 毫秒里。再补一道文本级防线：识别到的话若就是助手刚说的，丢掉。
 		this.echoGuard = new EchoGuard();
+
+		/**
+		 * 内置识别的接线选择（`local` = 项目自有实现，`remote` = 旧插件兜底）。
+		 *
+		 * ⚠️ 必须在 `createEngine()` **之前**初始化：引擎里的 recognizer 会在
+		 * 识别时读这两个字段。曾在 V2.1 把它们放在构造函数末尾，首帧
+		 * `createEngine()` 时还是 undefined → recognizer 快照成 `remote`
+		 * → 即使探测异步改成 `local` 也不生效 → 说话时报 speech-unavailable。
+		 * 默认 `local`：V2.1 内置优先，remote 只在旧装配兜底时才用。
+		 */
+		this.earsVia = "local";
+		this.speechVia = "local";
 
 		this.engine = this.createEngine();
 		this.speaker = new Speaker({
@@ -173,6 +285,11 @@ export class VoiceController {
 		// `remote.userQuestions.answer` 的 `continued` 通道。
 		this.questions = new QuestionBridge({
 			ctx: this.ctx,
+			// 需求②：提问播报也走同一份持久账本，否则「刷新后投影重放同一个
+			// active 问题」会再念一遍（`announced` 是内存态）。共用一份账本
+			// 还有个好处：身份空间按下述前缀区分（`question:` / `report:` /
+			// 审批 id），不会互相顶掉。
+			ledger: this.ledger,
 			onQuestion: (payload) => this.handleQuestion(payload),
 			onResolved: () => this.patch({ question: null }),
 			log: (message) => log(message),
@@ -182,6 +299,8 @@ export class VoiceController {
 		this.session = new VoiceSession({
 			ctx: this.ctx,
 			config: this.config,
+			// 需求②：把会话 seq 水位也落持久化（刷新后不再靠时间戳猜历史）。
+			seqWatermark: this.seqWatermark,
 			onTurnStart: () => this.handleTurnStart(),
 			onTurnEnd: (payload) => this.handleTurnEnd(payload),
 			// 提问旁听**主路径**：原始事件流的 `tool/call`。
@@ -214,16 +333,33 @@ export class VoiceController {
 		this.echoTimer = null;
 		this.disposed = false;
 		/**
-		 * V1.3 委托汇报队列：worker 完成的要点按完成先后排队，逐条播报。
+		 * 需求④统一互动流：审批 / 提问 / 汇报按 `at`（发生时间）排队，逐条播报。
 		 *
-		 * `reportCursor` 是服务端的 monotonic 时间戳游标：首帧传 `"latest"`
-		 * 只同步不重放；之后只取 `at > cursor` 的新汇报。
+		 * `interactionCursor` 是服务端的 monotonic 时间戳游标：首帧传
+		 * `"latest"` 只同步不重放；之后只取 `at > cursor` 的新条目。
 		 */
+		this.interactionCursor = undefined;
+		this.interactionQueue = [];
+		this.interactionDraining = false;
+		/**
+		 * 统一互动流是否可用。
+		 *
+		 * 初始 `false`：`pollReports` 据此决定要不要走**旧的 `/reports` 口径**
+		 * （老宿主没有 `/interactions`）。第一次成功拉到互动流就置真，此后
+		 * `/reports` 完全不再播报 —— 否则宿主同时写两条流会造成同一条念两遍。
+		 */
+		this.interactionsAvailable = false;
+		/** 旧的 `/reports` 游标（仅在统一流不可用时使用）。 */
 		this.reportCursor = undefined;
-		this.reportQueue = [];
-		this.reportDraining = false;
 		this.reportTimer = null;
 		this.lastReportText = "";
+		/**
+		 * 是否已经跟服务端对齐过水位（首帧 `latest`）。
+		 *
+		 * 只对齐一次：之后靠**持久化账本**续上（见下），而不是每次启动
+		 * 都退回到 `latest` —— 那正是"重开又播一遍"的成因之一。
+		 */
+		this.cursorSeeded = false;
 		/**
 		 * 在这台机器上**已确认不可用**的引擎名。
 		 *
@@ -241,6 +377,7 @@ export class VoiceController {
 		 * 前者可以试，后者不该再试。
 		 */
 		this.earsAvailable = null;
+		// `earsVia` 已在 createEngine() 之前初始化（见构造函数开头），此处不再重复赋值。
 		/**
 		 * dsh-ears 当前后端是否要求**浏览器归一化后的 16 kHz PCM16 WAV**。
 		 *
@@ -265,6 +402,17 @@ export class VoiceController {
 		this.earsPaths = [];
 		/** ctx 的能力清单（排障"取不到命名空间"到底是没口、还是服务没上来"）。 */
 		this.earsShape = null;
+
+		/**
+		 * DSH 官方 speech 识别（SenseVoice）的探测结论与语言清单。
+		 *
+		 * 与 dsh-ears 同为可选依赖：探测失败就标不可用，不影响其它引擎。
+		 */
+		this.speechAvailable = null;
+		// `speechVia` 已在 createEngine() 之前初始化（见构造函数开头），此处不再重复赋值。
+		this.speechLanguages = SPEECH_LANGUAGES.slice();
+		this.speechPaths = [];
+
 		/**
 		 * 是否处于"刚唤醒、还没听到第一句话"。
 		 *
@@ -275,6 +423,18 @@ export class VoiceController {
 		this.awaitingFirstUtterance = false;
 		/** 最近几次错误的调用来源（排障"念出来了却又报错"这种矛盾态）。 */
 		this.failLog = [];
+		/**
+		 * 每段音频的识别流水（V2.4.4，只读诊断线，最多 20 条）。
+		 *
+		 * 待机时的识别结果**完全不显示**：没命中唤醒词就等于"什么都没发生"，
+		 * 用户只能反馈"唤不醒"，而排查要区分三种完全不同的原因 ——
+		 * ① 这段根本没录到（没有条目）；② 录到了但被字节下限丢掉（dropped）；
+		 * ③ 送出去识别了，但听到的是「晓峰」「小」之类（text 有值但没命中）。
+		 * 三者修法完全不同，所以必须在同一条线上可分辨。
+		 */
+		this.asrLog = [];
+		/** 最近一次「唤醒自检」的结果（面板可见，也是排障入口）。 */
+		this.selfCheck = null;
 		/**
 		 * 最近一次"把识别文本当回答"的判定（排障"为什么没答上"）。
 		 *
@@ -293,6 +453,9 @@ export class VoiceController {
 		// 首探**极可能太早**（本插件 apply 早于 dsh-ears 挂服务，见 `watchEars`），
 		// 所以必须挂一条"服务就位就接上"的路，否则本地 Whisper 配了也用不上。
 		this.watchEars().catch((error) => warn("dsh-ears 就位等待异常", error?.message ?? error));
+		// 官方 speech 识别同理（仅当 auto / 用户选了 sensevoice 时探测）。
+		this.detectSpeech().catch((error) => warn("speech 探测异常", error?.message ?? error));
+		this.watchSpeech().catch((error) => warn("speech 就位等待异常", error?.message ?? error));
 	}
 
 	/** ── 对外只读状态 ─────────────────────────────────────────────── */
@@ -347,6 +510,11 @@ export class VoiceController {
 	 */
 	pickEngineName() {
 		const preferred = this.config.asr.engine;
+		if (preferred === "sensevoice") {
+			// 官方 SenseVoice 是可选依赖，可用性靠异步探测。首帧先标 sensevoice，
+			// 探测失败由 detectSpeech() 回退（同 ears 的处理）。
+			return "sensevoice";
+		}
 		if (preferred === "ears") return "ears";
 		if (preferred === "http") {
 			if (this.config.asr.httpReady && httpAsrAvailable()) return "http";
@@ -379,11 +547,16 @@ export class VoiceController {
 	async detectEars(options = {}) {
 		if (this.disposed) return;
 		const preferred = this.config.asr.engine;
-		if (preferred !== "auto" && preferred !== "ears") return;
-
+		// V2.1：两个后端都已内置，探测成本只是一次本地 GET，且 UI 的
+		// Whisper 选项可用性**必须**如实显示（用户要能自主切换）。
+		// 旧版这里按 `preferred` 门控，配置固定 sensevoice 时 Whisper
+		// 永远探不到 → UI 标「未检测到」，明明模型就在项目里。
+		// 探测与"是否切过去"是两件事：下面的 forced/webspeech 判据负责
+		// 不抢引擎，这里只管把可用性查清楚。
 		const probe = await probeEars(this.ctx);
 		if (this.disposed) return;
 		this.earsAvailable = probe.available === true;
+		this.earsVia = probe.via === "local" ? "local" : "remote";
 		this.earsNeedsWav = probe.needsWav === true;
 		this.earsBackends = Array.isArray(probe.backends) ? probe.backends : [];
 		this.earsPaths = Array.isArray(probe.paths) ? probe.paths : [];
@@ -409,8 +582,8 @@ export class VoiceController {
 				const actual = this.snapshot.engine;
 				this.notice(
 					actual === "none"
-						? "没有检测到可用的 dsh-ears 识别后端，且没有其它可用引擎。请在设置里配置 ASR。"
-						: `没有检测到可用的 dsh-ears 识别后端，已退回「${this.engineLabel(actual)}」。`,
+						? "没有检测到可用的本地 Whisper 识别后端，且没有其它可用引擎。请在设置里配置 ASR。"
+						: `没有检测到可用的本地 Whisper 识别后端，已退回「${this.engineLabel(actual)}」。`,
 					"warn",
 				);
 			}
@@ -439,11 +612,116 @@ export class VoiceController {
 		// 这样两条都不丢：**网络可用时用更准的浏览器识别；受限网络下仍会
 		// 自动退到本地 Whisper**（`asr-unreachable` → 死名单 → 回退）。
 		const forced = preferred === "ears";
+		// 探测无条件做（UI 要如实标注可用性），但**切换**必须尊重偏好：
+		// 用户选了 sensevoice / webspeech / http 时，本地 Whisper 再可用
+		// 也只记 availability，绝不顶掉他选的引擎。
+		if (preferred !== "auto" && !forced) {
+			log(`当前偏好 ${preferred}，只记录 Whisper 可用性，不切换引擎`);
+			return;
+		}
 		if (!forced && this.snapshot.engine !== "ears" && this.engineUsable("webspeech")) {
 			log("浏览器识别可用（auto 模式优先），不切到 dsh-ears");
 			return;
 		}
 		this.swapEngine("ears");
+	}
+
+	/**
+	 * 探测 DSH 官方 speech 识别（SenseVoice）。
+	 *
+	 * 与 dsh-ears 一样是可选依赖。职责边界：
+	 *   - 只记录可用性 / 语言清单，供 UI 展示与回退判定；
+	 *   - 仅当当前引擎是 `sensevoice` **且探测确认不可用**时，才回退到别的引擎；
+	 *   - 绝不主动把别的引擎顶掉（用户没选就不抢麦克风）。
+	 *
+	 * @param options - `{ silent? }`：为真时连失败提示也不发（重试路径用）。
+	 */
+	async detectSpeech(options = {}) {
+		if (this.disposed) return;
+		const preferred = this.config.asr.engine;
+		// 与 detectEars 同理（V2.1）：内置后端的可用性必须无条件探测，
+		// UI 才能如实标注两个选项；切引擎仍由下面的回退判据与
+		// selectAsr() 决定，探测本身不会抢麦克风。
+		const probe = await probeSpeech(this.ctx);
+		if (this.disposed) return;
+		this.speechAvailable = probe.available === true;
+		this.speechVia = probe.via === "local" ? "local" : "remote";
+		if (Array.isArray(probe.languages) && probe.languages.length > 0) this.speechLanguages = probe.languages.slice();
+		this.speechPaths = Array.isArray(probe.paths) ? probe.paths : [];
+		// 广播一次，让设置面板的可用性标记 / 语言下拉刷新（纯字段变更不会重渲染）。
+		this.patch({ speechProbeAt: Date.now() });
+
+		if (!probe.available) {
+			if (this.snapshot.engine === "sensevoice") {
+				const candidates = ["ears", "http", "http-fallback", "webspeech", "webspeech-fallback"];
+				this.swapEngine(candidates.find((name) => this.engineUsable(name)) ?? "none");
+			}
+			if (preferred === "sensevoice" && options.silent !== true) {
+				const actual = this.snapshot.engine;
+				this.notice(
+					actual === "none"
+						? "没有检测到内置 SenseVoice 识别，且没有其它可用引擎。"
+						: `没有检测到内置 SenseVoice 识别，已退回「${this.engineLabel(actual)}」。`,
+					"warn",
+				);
+			}
+		}
+	}
+
+	/**
+	 * 等服务就位后再探一次 speech（与 watchEars 同样的时序竞争问题）。
+	 */
+	async watchSpeech() {
+		if (this.disposed) return;
+		// V2.1：内置 API 无外部服务依赖，任何偏好下都允许重探，
+		// 避免首探过早失败后 UI 永久标「未检测到」。切换由 detectSpeech 守门。
+		if (this.speechAvailable === true) return;
+
+		try {
+			await this.ctx?.inject?.(["remote.speech"], () => {
+				if (this.disposed || this.speechAvailable === true) return;
+				log("speech 识别服务已就位，重新探测");
+				this.detectSpeech({ silent: true }).catch((error) => warn("speech 重探异常", error?.message ?? error));
+			});
+		} catch (error) {
+			warn("等待 speech 服务就位失败（改用重试兜底）", error?.message ?? error);
+		}
+		for (let attempt = 0; attempt < 2; attempt += 1) {
+			if (this.disposed || this.speechAvailable === true) return;
+			await new Promise((resolve) => setTimeout(resolve, 1500));
+			if (this.disposed || this.speechAvailable === true) return;
+			await this.detectSpeech({ silent: true });
+		}
+	}
+
+	/**
+	 * 用户在 UI 里选择识别引擎 / 语言。**即时切换 + 持久化**。
+	 *
+	 * 这是 UI 选择器唯一应该调用的入口：它同时更新偏好、落盘、切引擎，
+	 * 保证"界面显示"与"实际生效"永远一致（分开做就会漂移）。
+	 *
+	 * @param engine - 引擎名（`auto` / `webspeech` / `ears` / `sensevoice` / `http`）。
+	 * @param language - SenseVoice 语言提示（可选）。
+	 * @returns 结果 `{ ok, engine, language, notice }`。
+	 */
+	selectAsr(engine, language) {
+		const next = normalizePreference({
+			engine,
+			language: language ?? this.asrPreference.language,
+			manual: true,
+		});
+		this.asrPreference = writePreference(next);
+		// 让 config 也反映用户选择，detectEars/detectSpeech 的 preferred 判据才对。
+		this.config = { ...this.config, asr: { ...this.config.asr, engine: next.engine } };
+
+		const target = this.pickEngineName();
+		this.swapEngine(target);
+		// 新引擎可能是异步探测的可选依赖，立刻补一次探测（silent：选择场景
+		// 不弹"没检测到"的警告，面板上的可用性标记已经足够表达）。
+		if (target === "ears") this.detectEars({ silent: true }).catch(() => {});
+		if (target === "sensevoice") this.detectSpeech({ silent: true }).catch(() => {});
+
+		return { ok: true, engine: target, language: this.asrPreference.language };
 	}
 
 	/**
@@ -485,31 +763,32 @@ export class VoiceController {
 	 */
 	async watchEars() {
 		if (this.disposed) return;
-		const preferred = this.config.asr.engine;
-		if (preferred !== "auto" && preferred !== "ears") return;
+		// V2.1：同上——任何偏好下都允许重探 Whisper 可用性（UI 要如实标注）。
+		// 是否切到 ears 由 detectEars 里的 preferred 判据守住，这里只催探测。
 		if (this.snapshot.engine === "ears") return;
 		const started = Date.now();
 
 		// ① 就绪回调（正路）。
 		try {
 			await this.ctx?.inject?.(["remote.dshEars"], () => {
-				if (this.disposed || this.snapshot.engine === "ears") return;
-				log(`dsh-ears 服务已就位（等待 ${Date.now() - started} ms），重新探测`);
-				this.detectEars().catch((error) => warn("dsh-ears 重探异常", error?.message ?? error));
+				if (this.disposed || this.earsAvailable === true) return;
+				log(`local Whisper 服务已就位（等待 ${Date.now() - started} ms），重新探测`);
+				this.detectEars({ silent: true }).catch((error) => warn("Whisper 重探异常", error?.message ?? error));
 			});
 		} catch (error) {
 			// `inject` 在精简 profile 上可能不支持或抛错，不当致命。
-			warn("等待 dsh-ears 服务就位失败（改用重试兜底）", error?.message ?? error);
+			warn("等待 Whisper 服务就位失败（改用重试兜底）", error?.message ?? error);
 		}
 
 		// ② 重试兜底：等在途的 `apply` 收敛。
 		//
-		//    2 次、间隔 1.5s —— 够覆盖"dsh-ears 的 apply 还没 await 完"，
-		//    又不会让用户为此干等。`silent` 是因为首次探测已经如实提示过。
+		//    2 次、间隔 1.5s —— 够覆盖"应用还没 await 完"。V2.1 起终止条件
+		//    改成 `earsAvailable === true`（可用性探到即可，不必等到切引擎），
+		//    否则 preferred=sensevoice 时引擎永远不会变成 ears，循环白跑满。
 		for (let attempt = 0; attempt < 2; attempt += 1) {
-			if (this.disposed || this.snapshot.engine === "ears") return;
+			if (this.disposed || this.earsAvailable === true) return;
 			await new Promise((resolve) => setTimeout(resolve, 1500));
-			if (this.disposed || this.snapshot.engine === "ears") return;
+			if (this.disposed || this.earsAvailable === true) return;
 			await this.detectEars({ silent: true });
 			if (this.earsAvailable === true) return;
 		}
@@ -521,12 +800,38 @@ export class VoiceController {
 	 */
 	swapEngine(name) {
 		if (this.snapshot.engine === name) return;
-		const wasListening = this.engine.wanted === true;
 		this.engine.stop();
 		this.patch({ engine: name });
 		this.engine = this.createEngine();
-		if (wasListening) this.engine.start();
+		// V2.4.4：**必须重新下发监听策略**，不能只恢复"之前是否在听"。
+		//
+		// 新引擎的 VAD 是构造时的常规档（700ms 收尾 / 2000 字节下限），
+		// 而唤醒短档只在**状态迁移**时下发过一次。换引擎却几乎总发生在待机中：
+		// 异步探测完成（`speech.available` 首帧是 false，几秒后才 true），
+		// 或者用户就在面板里选了「本地 SenseVoice」。
+		// 结果：新引擎拿常规档听「小凤」→ 短片段被 2000 字节下限丢掉 →
+		// 一声不响。Web Speech 不走这套 VAD，所以表现为
+		// 「浏览器能唤醒、本地 SenseVoice 不行」——看着像识别不准，其实是
+		// 音频根本没送到识别后端。详见 `listen-policy.js` 顶部。
+		this.syncEngineListening();
 		log(`识别引擎切换为 ${name}`);
+	}
+
+	/**
+	 * 把「当前状态要求的监听策略」重新下发到现有引擎（幂等）。
+	 *
+	 * 状态迁移与换引擎共用同一份判据，避免两边各写一遍 —— 上一版就是
+	 * 迁移路径写了、换引擎路径漏了。
+	 * @returns `{ listen, wake }` 实际下发的策略（真机探针据此断言）。
+	 */
+	syncEngineListening() {
+		const policy = listeningPolicy({
+			status: this.machine.get(),
+			keepWakeWord: this.keepWakeWord,
+			steer: this.config.turn?.steerWhileThinking === true && this.config.agent?.steer !== false,
+		});
+		applyListeningPolicy(this.engine, policy, { echoGuardPending: this.echoTimer !== null });
+		return policy;
 	}
 
 	/** 按 `engine` 字段构造识别引擎。 */
@@ -537,6 +842,9 @@ export class VoiceController {
 			maxSegmentMs: this.config.asr.maxSegmentMs ?? 15000,
 			onPartial: (text) => this.handlePartial(text),
 			onFinal: (text) => this.handleFinal(text),
+			// V2.4.4：每段音频的识别流水（字节数/耗时/原文/是否唤醒段）都留一条，
+			// 排障时能一眼区分「没录到」「被下限丢掉」「识别成别的字」。
+			onSegment: (info) => this.recordSegment(info),
 			onError: (error) => this.fail(error),
 			onClose: () => {},
 		});
@@ -544,7 +852,23 @@ export class VoiceController {
 			// 复用 dsh-ears 的远程 transcribe：VAD 采集在本插件，识别在它那边。
 			// `needsWav` 传函数而不是布尔值 —— 用户可能在会话中途去
 			// dsh-ears 设置页换后端（例如从云端换成本地 Whisper）。
-			return new HttpAsrEngine({ ...handlers(), recognize: makeEarsRecognizer(this.ctx, { needsWav: () => this.earsNeedsWav }) });
+			return new HttpAsrEngine({
+				...handlers(),
+				recognize: makeEarsRecognizer(this.ctx, { needsWav: () => this.earsNeedsWav, via: () => this.earsVia }),
+			});
+		}
+		if (name === "sensevoice") {
+			// DSH 官方语音输入：remote `speech` → SenseVoice 本地识别。
+			// 宿主侧 validateWave 只收 WAV，识别器内部会做归一化。
+			// `wakeWord` 供识别器判断"短唤醒片段该钉哪个语言"（见 speech.js）。
+			return new HttpAsrEngine({
+				...handlers(),
+				recognize: makeSpeechRecognizer(this.ctx, {
+					language: () => this.asrPreference.language,
+					via: () => this.speechVia,
+					wakeWord: () => this.config.wake.word,
+				}),
+			});
 		}
 		if (name === "http" || name === "http-fallback") return new HttpAsrEngine(handlers());
 		return new WebSpeechEngine(handlers());
@@ -566,9 +890,10 @@ export class VoiceController {
 		this.patch({ powered: true, error: "" });
 		this.machine.send(EVENTS.START);
 		// 若之前已有委托在途（例如休眠/停用期间提交的），恢复后继续取汇报。
-		if (this.reportQueue.length > 0 || this.snapshot.pendingDelegations > 0) {
+		if (this.interactionQueue.length > 0 || this.snapshot.pendingDelegations > 0) {
 			this.startReportPolling();
 			this.pollReports();
+			this.pollInteractions();
 		}
 		return true;
 	}
@@ -636,12 +961,29 @@ export class VoiceController {
 		// 每迁一次就换代：在途的识别/播报回调据此自废，避免跨代串台。
 		this.generation += 1;
 
+		// V2.4.2：待机与「常听唤醒词的休眠」都用短档 VAD（300ms 收尾 /
+		// 600 字节下限），让两个字的「小凤」尽快成段、不被当噪声丢掉；
+		// active / thinking / speaking 恢复常规档，避免把整句指令切碎。
+		// Web Speech 引擎没有这个方法，用可选调用兼容。
+		//
+		// V2.4.4：判据与 `syncEngineListening()` 对齐（休眠一律标短档，
+		// 关麦与否由下面那道 `keepWakeWord` 分支决定），这样换引擎时
+		// 重新下发的结果与迁移时完全一致。
+		const wakeListening = to === STATES.STANDBY || to === STATES.SLEEPING;
+		this.engine.setWakeMode?.(wakeListening);
+
 		if (to === STATES.SLEEPING) {
 			clearTimeout(this.idleTimer);
 			this.idleTimer = null;
 			clearTimeout(this.echoTimer);
 			this.echoTimer = null;
-			this.engine.stop();
+			if (this.keepWakeWord) {
+				// 常听唤醒词：麦克风保持开启，只是继续以短档 VAD 监听。
+				// 唤醒判定在 handleFinal 的 SLEEPING 分支里（SLEEPING + WAKE → ACTIVE）。
+				if (!this.engine.wanted) this.engine.start();
+			} else {
+				this.engine.stop();
+			}
 			// 休眠时丢弃未提交的片段：用户已经离开了，攒着的话下次唤醒
 			// 会被当成新指令一起提交（"你十分钟前说的话又发了一遍"）。
 			this.turnGate.reset();
@@ -814,6 +1156,99 @@ export class VoiceController {
 	/** ── 识别事件 ─────────────────────────────────────────────────── */
 
 	/**
+	 * 记一条识别流水（只读诊断线，有界 20 条）。
+	 * @param info - 引擎上报的 `{ bytes, ms, text, wake, dropped?, error? }`。
+	 */
+	recordSegment(info) {
+		const entry = { at: Date.now(), status: this.machine.get(), ...(info ?? {}) };
+		// 顺手把"是否命中唤醒词"算进去：待机/休眠外不算（那边不判唤醒）。
+		if (entry.dropped !== true && typeof entry.text === "string" && entry.text !== "") {
+			const hit = findWake(entry.text, { ...this.wakeOptions(), fuzzy: true });
+			entry.hit = hit.hit;
+			if (hit.hit) entry.via = hit.via;
+		}
+		this.asrLog.push(entry);
+		if (this.asrLog.length > 20) this.asrLog.shift();
+		return entry;
+	}
+
+	/**
+	 * 唤醒自检：录一小段、走**当前引擎**的识别、报告"到底听到了什么"。
+	 *
+	 * ## 为什么需要它
+	 *
+	 * 待机态不显示识别结果，所以"唤不醒"在界面上永远只有一个表现：没反应。
+	 * 但真实原因至少三种 —— 音频没录到、被字节下限丢掉、识别成别的字。
+	 * 这个自检绕过 VAD（直接录 3 秒整段送去识别），把①③两类一次问清：
+	 * 录到的音频能不能被识别成「小凤」，以及模型实际吐出的原文。
+	 *
+	 * 它不替代真机链路（VAD 部分不在内），但能把"模型听成什么"这个
+	 * 一直是黑洞的环节摊开。
+	 *
+	 * @param ms - 录音时长，默认 3000ms。
+	 * @returns `{ ok, text, hit, matched, via, bytes, ms }` 或 `{ ok:false, error }`。
+	 */
+	async selfCheckWake(ms = 3000) {
+		const duration = Math.min(Math.max(Number(ms) || 3000, 800), 10000);
+		const fail = (error) => {
+			const result = { ok: false, error: String(error?.message ?? error) };
+			this.selfCheck = result;
+			this.patch({ selfCheckAt: Date.now() });
+			return result;
+		};
+		if (typeof this.engine.recognize !== "function") return fail("当前引擎不支持自检（浏览器识别请直接用嘴测）");
+		const devices = globalThis.navigator?.mediaDevices;
+		if (typeof devices?.getUserMedia !== "function" || typeof globalThis.MediaRecorder !== "function") {
+			return fail("这个浏览器没有录音能力");
+		}
+
+		let stream = null;
+		try {
+			stream = await devices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+			const chunks = [];
+			const recorder = new globalThis.MediaRecorder(stream);
+			recorder.ondataavailable = (event) => {
+				if (event.data && event.data.size > 0) chunks.push(event.data);
+			};
+			const blob = await new Promise((resolve, reject) => {
+				recorder.onerror = (event) => reject(event?.error ?? new Error("recorder-failed"));
+				recorder.onstop = () => resolve(new Blob(chunks, { type: chunks[0]?.type || "audio/webm" }));
+				recorder.start();
+				setTimeout(() => {
+					try {
+						recorder.stop();
+					} catch {
+						// 已经停了。
+					}
+				}, duration);
+			});
+
+			const started = Date.now();
+			const text = await this.engine.recognize(blob, this.config.language, { wake: true });
+			const heard = String(text ?? "").trim();
+			const hit = findWake(heard, { ...this.wakeOptions(), fuzzy: true });
+			const result = {
+				ok: true,
+				text: heard,
+				hit: hit.hit,
+				matched: hit.hit ? hit.matched : "",
+				via: hit.hit ? hit.via : "",
+				bytes: blob.size,
+				ms: Date.now() - started,
+				audioMs: duration,
+			};
+			this.selfCheck = result;
+			this.recordSegment({ bytes: blob.size, ms: result.ms, text: heard, wake: true, selfCheck: true });
+			this.patch({ selfCheckAt: Date.now() });
+			return result;
+		} catch (error) {
+			return fail(error);
+		} finally {
+			for (const track of stream?.getTracks?.() ?? []) track.stop();
+		}
+	}
+
+	/**
 	 * 中间结果：用于快速唤醒与实时字幕。
 	 *
 	 * 唤醒必须吃中间结果 —— 等最终结果要 900ms 静默，用户会觉得"喊完半天没反应"。
@@ -825,7 +1260,10 @@ export class VoiceController {
 		// 回声过滤必须放在最前：待机时的回声虽然不提交，但它可能**含唤醒词**
 		// （助手念"小凤…"时），会把机器从待机唤醒 —— 那就等于自己喊自己。
 		if (this.config.turn?.echoGuard !== false && this.echoGuard.check(text_).echo) return;
-		if (status === STATES.STANDBY) {
+		if (status === STATES.STANDBY || status === STATES.SLEEPING) {
+			// 休眠常听唤醒词时（keepWakeWord），中间结果与待机同样处理。
+			// 注意：内置 ASR 的「中间结果」目前只是「（识别中…）」占位符，
+			// 不会命中；这条分支主要为 Web Speech 这类真·流式引擎留着。
 			const hit = findWake(text_, this.wakeOptions());
 			if (hit.hit) {
 				this.chime("wake");
@@ -853,7 +1291,7 @@ export class VoiceController {
 	 * 用户说到一半（想词、换气）就被提交上半句；一个意图被拆成好几轮对话。
 	 *
 	 * 所以片段一律先经 `TurnGate` 攒着，只有
-	 *   - 静音满 `turn.silenceMs`（默认 10 秒），或
+	 *   - 静音满 `turn.silenceMs`（默认 3 秒，面板可调），或
 	 *   - 用户单击语音球（手动「我说完了」），或
 	 *   - 触到单轮硬上限（连续不断说话的安全阀）
 	 * 才真正走 `runCommand` 提交一次。
@@ -879,9 +1317,15 @@ export class VoiceController {
 			}
 		}
 
-		if (status === STATES.STANDBY) {
+		if (status === STATES.STANDBY || status === STATES.SLEEPING) {
+			// V2.4.2：休眠默认常听唤醒词（keepWakeWord），所以 sleeping 与
+			// standby 走同一条判定。SLEEPING + WAKE → ACTIVE 在状态机里已有。
+			//
+			// 内置 ASR 没有实时中间结果，唤醒就落在**这一段最终结果**上：
+			// VAD 短档（300ms 收尾 / 600 字节下限）保证「小凤」两个字不会
+			// 被当作噪声碎片丢掉，也不必等 700ms 才收尾。
 			const hit = findWake(content, this.wakeOptions());
-			if (!hit.hit) return; // 待机时的日常说话不理会。
+			if (!hit.hit) return; // 待机/休眠时的日常说话不理会。
 			this.chime("wake");
 			this.machine.send(EVENTS.WAKE);
 			// 唤醒词后面带的内容同样进轮次门槛：用户可能还要接着说。
@@ -920,8 +1364,8 @@ export class VoiceController {
 			if (accepted) this.notice("已插话纠偏。", "info");
 			return;
 		}
-		// speaking / sleeping 期间到达的最终结果一律丢弃：
-		// 那是上一代识别器的残留，处理它会造成重复提交。
+		// speaking 期间到达的最终结果一律丢弃：那是上一代识别器的残留，
+		// 处理它会造成重复提交。（sleeping 已在上面单独处理唤醒词。）
 	}
 
 	/**
@@ -979,13 +1423,86 @@ export class VoiceController {
 		return true;
 	}
 
-	/** 唤醒匹配参数。 */
+	/**
+	 * 唤醒匹配参数。
+	 *
+	 * `fuzzy`（读音等价容错）**只在待机/休眠态开**：那两个状态等的就是
+	 * 唤醒词，识别器把「小凤」写成「小鳳」「晓峰」时也该唤醒；而 `active`
+	 * 里调 `findWake` 是为了剥掉正文里可能带的前缀，此时若开 fuzzy，
+	 * 会把「小缝纫机」这类正常中文当成唤醒词切掉 —— 那是帮倒忙。
+	 */
 	wakeOptions() {
+		const status = this.machine.get();
 		return {
 			word: this.config.wake.word,
 			aliases: this.config.wake.aliases,
 			inline: this.config.wake.inlineCommand,
+			fuzzy: status === STATES.STANDBY || status === STATES.SLEEPING,
 		};
+	}
+
+	/** 休眠时是否保持唤醒词监听（默认 true，见 config / wake-preference）。 */
+	get keepWakeWord() {
+		return this.config.sleep?.keepWakeWord !== false;
+	}
+
+	/**
+	 * 设置面板开关：改「休眠常听唤醒词」并立刻生效。
+	 *
+	 * 立刻生效是必需的 —— 用户关掉时若正处休眠，麦克风应该**当场**关掉；
+	 * 反之打开时当场开麦。只改配置不碰设备的话，要等下一次休眠才生效，
+	 * 界面上看着像开关没反应。
+	 *
+	 * @param value - true/false。
+	 * @returns 实际生效的值。
+	 */
+	setKeepWakeWord(value) {
+		const next = writeWakePreference(value === true);
+		this.config = { ...this.config, sleep: { ...this.config.sleep, keepWakeWord: next } };
+		const status = this.machine.get();
+		if (status === STATES.SLEEPING) {
+			if (next) {
+				this.engine.setWakeMode?.(true);
+				if (!this.engine.wanted) this.engine.start();
+			} else {
+				this.engine.setWakeMode?.(false);
+				this.engine.stop();
+			}
+		} else if (status === STATES.STANDBY) {
+			this.engine.setWakeMode?.(true);
+		}
+		// 广播一次让面板的勾选状态跟着变（纯 config 变更不会触发重渲染）。
+		this.patch({ keepWakeWordAt: Date.now() });
+		return next;
+	}
+
+	/** 当前生效的静音提交阈值（毫秒）。 */
+	get stopSilenceMs() {
+		return this.turnGate?.silenceMs ?? this.baseSilenceMs ?? SILENCE_SUBMIT_MS;
+	}
+
+	/**
+	 * 设置面板：改「停止时长」并立刻生效、刷新后保留。
+	 *
+	 * `null` / `"config"` 是「跟随配置」：回到宿主下发的 `turn.silenceMs`，
+	 * 而不是回到某个写死的默认值 —— 否则用户改了 cordis.patch.yml 之后
+	 * 点「跟随配置」反而会被客户端默认值顶掉。
+	 *
+	 * 若此刻已有待提交片段，`TurnGate.setSilenceMs()` 会从切换时刻重新
+	 * 起算计时，避免改设置本身触发一次提交。
+	 *
+	 * @param value - 毫秒档位或「跟随配置」哨兵。
+	 * @returns 实际生效的阈值（毫秒）。
+	 */
+	setStopSilence(value) {
+		const next = writeSilencePreference(value);
+		const effective = next ?? this.baseSilenceMs;
+		this.stopSilencePreference = next;
+		this.config = { ...this.config, turn: { ...this.config.turn, silenceMs: effective } };
+		this.turnGate?.setSilenceMs(effective);
+		// 广播一次让面板的下拉值跟着变（纯 config 变更不会触发重渲染）。
+		this.patch({ stopDurationAt: Date.now() });
+		return effective;
 	}
 
 	/**
@@ -995,6 +1512,20 @@ export class VoiceController {
 	async runCommand(raw) {
 		const generation = this.generation;
 		this.patch({ heard: raw, partial: raw, error: "" });
+
+		// V1.7：专家管理命令在**润色前**用规则识别（润色会把结构化命令改写成
+		// 自然语言，反而丢参数）。命中就执行并口头回报，不再走 LLM 路由。
+		const command = parseExpertCommand(raw);
+		if (command !== null) {
+			await this.runExpertManagement(command, generation);
+			return;
+		}
+		// V1.8：专家会话命令（列/开/切/关会话），同样在润色前用规则识别。
+		const sessionCommand = parseSessionCommand(raw);
+		if (sessionCommand !== null) {
+			await this.runSessionManagement(sessionCommand, generation);
+			return;
+		}
 
 		let text = raw;
 		let via = "off";
@@ -1055,10 +1586,19 @@ export class VoiceController {
 								pendingDelegations: this.snapshot.pendingDelegations + 1,
 								sessionTarget: this.session.describe(),
 							});
-							this.notice(`已交给${worker.label}处理，完成后我会汇报要点。`, "info");
+							// V2.4 需求④：该专家当时没有活跃会话 → 宿主新开了一个。
+							// 必须说出来，否则用户不知道"任务跑哪去了"（新会话在
+							// 侧边栏里多出来一条，不提示会以为是系统乱建）。
+							this.notice(
+								result.openedSession === true
+									? `${worker.label}当时没有活跃会话，已新开一个会话交给它处理。`
+									: `已交给${worker.label}处理，完成后我会汇报要点。`,
+								"info",
+							);
 							// 立刻探一次（worker 可能几百毫秒就完成），并启动轮询。
 							this.startReportPolling();
 							this.pollReports();
+							this.pollInteractions();
 							return;
 						}
 						warn("委托被拒，指令改投根会话", worker.id, result?.error);
@@ -1097,25 +1637,267 @@ export class VoiceController {
 		}
 	}
 
-	/** ── V1.3 委托汇报：轮询 + 按完成时间依次播报 ───────────────────── */
+	/**
+	 * V1.7：执行一条专家管理命令（增 / 删 / 列）并口头回报。
+	 *
+	 * 与正常指令不同：管理命令不写会话、不派单，执行完直接说话。走完整的
+	 * COMMAND → AGENT_MESSAGE → SPEAK_END 状态机，避免播完停在"思考中"。
+	 *
+	 * @param command - `parseExpertCommand()` 的结果。
+	 * @param generation - 进入时的代号，用于检测期间被打断。
+	 */
+	async runExpertManagement(command, generation) {
+		this.machine.send(EVENTS.COMMAND);
+		let result;
+		let speech;
+		try {
+			if (command.kind === "list") {
+				const data = await listExperts();
+				const names = (data?.workers ?? []).map((w) => w.label ?? w.id).join("、");
+				result = { ok: data?.ok === true, ...data };
+				speech = result.ok && names !== "" ? `现在的专家有：${names}。` : "现在没有可用专家。";
+				if (Array.isArray(data?.workers)) this.refreshExperts(data.workers);
+			} else if (command.kind === "add") {
+				result = await addExpert(command.expert);
+				speech = formatCommandSpeech(result, "add");
+				if (result?.ok === true) {
+					// 带上生成的 id，方便用户后续用名字删除。
+					speech += `它的编号是 ${result.expert.id}。`;
+					await this.syncExpertsAfterChange();
+				}
+			} else if (command.kind === "remove") {
+				result = await removeExpert(command.id);
+				speech = formatCommandSpeech(result, "remove");
+				if (result?.ok === true) await this.syncExpertsAfterChange();
+			}
+		} catch (error) {
+			warn("专家管理命令失败", error?.message ?? error);
+			result = { ok: false, error: String(error?.message ?? error) };
+			speech = formatCommandSpeech(result, command.kind);
+		}
+		if (generation !== this.generation) return;
+
+		this.notice(speech, result?.ok === true ? "info" : "warn");
+		this.patch({ lastReport: speech, answer: speech, routedWorker: "", routeVia: "expert-command" });
+		this.pushHistory("assistant", speech);
+		this.echoGuard.remember(speech);
+		try {
+			await this.speaker.speak(speech);
+		} catch (error) {
+			warn("管理命令播报失败", error?.message ?? error);
+		}
+		if (generation !== this.generation) return;
+		this.machine.send(EVENTS.SPEAK_END);
+		this.patch({ partial: "" });
+	}
 
 	/**
-	 * 启动汇报轮询（幂等）。在首次成功委托后调用 —— 没有委托就轮询纯属浪费。
+	 * V1.8：执行一条专家会话命令（列出 / 开 / 切 / 关会话）并口头回报。
 	 *
-	 * 间隔取宿主下发的 `routing.reportPollMs`（默认 1.5s）；首次同步用
-	 * `"latest"` 游标，只对齐水位、不重放历史汇报。
+	 * 与专家管理命令同一状态机：不写会话、不派单，直接说话。
+	 *
+	 * @param command - `parseSessionCommand()` 的结果。
+	 * @param generation - 代号，检测期间被打断。
+	 */
+	async runSessionManagement(command, generation) {
+		this.machine.send(EVENTS.COMMAND);
+		let result;
+		let speech;
+		try {
+			if (command.kind === "session-list") {
+				const data = await listSessions();
+				const sessions = data?.sessions ?? {};
+				const parts = [];
+				for (const [id, view] of Object.entries(sessions)) {
+					const worker = (this.config.routing?.workers ?? []).find((w) => w.id === id);
+					const label = worker?.label ?? id;
+					// V2.4：逐条念出**会话名 + 状态**，不再只说序号 —— 用户要
+					// 判断"哪个该激活"必须知道每个会话在干什么、现在什么状态。
+					const list = (view.sessions ?? [])
+						.map((s, i) => {
+							const status = statusWord(s);
+							const mark = s.active === true || s.status === "active" ? "（当前活跃）" : `（${status}）`;
+							return `${i + 1}、${s.label ?? "未命名"}${mark}`;
+						})
+						.join("；");
+					parts.push(`${label}：${list || "无"}`);
+				}
+				result = { ok: data?.ok === true, ...data };
+				speech = parts.length > 0 ? `专家会话情况：${parts.join("；")}。` : "现在还没有会话。";
+			} else {
+				// 把中文 label 解析成专家 id。
+				const worker = this.resolveExpertByIdOrLabel(command.expertLabel);
+				if (!worker) {
+					result = { ok: false, error: "worker-not-found" };
+					speech = formatSessionSpeech(result, command.kind);
+				} else {
+					const id = worker.id;
+					if (command.kind === "session-create") {
+						result = await createSession(id);
+						speech = formatSessionSpeech(result, "session-create");
+					} else if (command.kind === "session-switch") {
+						const data = await listSessions(id);
+						const view = data?.sessions?.[id];
+						const sessions = (view?.sessions ?? []).map((s) => s.sessionId);
+						const target = this.pickSessionId(sessions, command.index, view?.activeSessionId);
+						if (!target) {
+							result = { ok: false, error: "session-not-found" };
+							speech = formatSessionSpeech(result, "session-switch");
+						} else {
+							result = await switchSession(id, target);
+							speech = result?.ok === true ? `已切换到${worker.label}的会话。` : formatSessionSpeech(result, "session-switch");
+						}
+					} else if (command.kind === "session-close") {
+						const data = await listSessions(id);
+						const view = data?.sessions?.[id];
+						const sessions = (view?.sessions ?? []).map((s) => s.sessionId);
+						const target = this.pickSessionId(sessions, command.index, view?.activeSessionId);
+						if (!target) {
+							result = { ok: false, error: "session-not-found" };
+							speech = formatSessionSpeech(result, "session-close");
+						} else {
+							result = await closeSession(id, target);
+							speech = result?.ok === true ? `已关闭${worker.label}的一个会话。` : formatSessionSpeech(result, "session-close");
+						}
+					} else if (command.kind === "session-status") {
+						// V2.4 需求④：改状态走 setSessionStatus（宿主唯一写入口）。
+						const data = await listSessions(id);
+						const view = data?.sessions?.[id];
+						const sessions = (view?.sessions ?? []).map((s) => s.sessionId);
+						const target = this.pickSessionId(sessions, command.index, view?.activeSessionId);
+						if (!target) {
+							result = { ok: false, error: "session-not-found" };
+							speech = formatSessionSpeech(result, "session-status");
+						} else {
+							result = await setSessionStatus(id, target, command.status);
+							speech = result?.ok === true
+								? (result.speech ?? `已改好${worker.label}的会话状态。`)
+								: formatSessionSpeech(result, "session-status");
+						}
+					}
+				}
+			}
+		} catch (error) {
+			warn("会话命令失败", error?.message ?? error);
+			result = { ok: false, error: String(error?.message ?? error) };
+			speech = formatSessionSpeech(result, command.kind);
+		}
+		if (generation !== this.generation) return;
+
+		this.notice(speech, result?.ok === true ? "info" : "warn");
+		this.patch({ lastReport: speech, answer: speech, routedWorker: "", routeVia: "session-command" });
+		this.pushHistory("assistant", speech);
+		this.echoGuard.remember(speech);
+		try {
+			await this.speaker.speak(speech);
+		} catch (error) {
+			warn("会话命令播报失败", error?.message ?? error);
+		}
+		if (generation !== this.generation) return;
+		this.machine.send(EVENTS.SPEAK_END);
+		this.patch({ partial: "" });
+	}
+
+	/** 按 id 或展示名（含部分匹配）解析专家。 */
+	resolveExpertByIdOrLabel(text) {
+		const raw = String(text ?? "").trim().toLowerCase();
+		if (raw === "") return null;
+		const workers = this.config.routing?.workers ?? [];
+		return workers.find((w) => w.id === raw || String(w.label ?? "").toLowerCase() === raw)
+			?? workers.find((w) => String(w.label ?? "").toLowerCase().includes(raw) || w.id.includes(raw))
+			?? null;
+	}
+
+	/** 按序号（1-based）挑会话 id；序号为 0 时用活跃会话。 */
+	pickSessionId(sessionIds, index, activeId) {
+		if (!Array.isArray(sessionIds) || sessionIds.length === 0) return "";
+		if (Number.isInteger(index) && index > 0) return sessionIds[Math.min(index, sessionIds.length) - 1];
+		return sessionIds.includes(activeId) ? activeId : sessionIds[sessionIds.length - 1];
+	}
+
+	/** 增删后重新拉清单，更新本地配置（卡通桌宠浮层据此增减）。 */
+	async syncExpertsAfterChange() {
+		try {
+			const data = await listExperts();
+			if (Array.isArray(data?.workers)) this.refreshExperts(data.workers);
+		} catch (error) {
+			warn("刷新专家清单失败", error?.message ?? error);
+		}
+	}
+
+	/** 原地替换本地专家清单（保住配置对象引用）。 */
+	refreshExperts(workers) {
+		if (!Array.isArray(this.config.routing?.workers)) return;
+		this.config.routing.workers.splice(0, this.config.routing.workers.length, ...workers);
+	}
+
+	/** ── 需求④ 统一互动流：按发生时间依次播报 ──────────────────────────
+	 *
+	 * ## 为什么是"一条流"而不是"各播各的"
+	 *
+	 * 三类需要用户介入的事来自不同通道：
+	 *   - 权限审核 —— 宿主旁听会话事件的 `approval/asked`；
+	 *   - 模型提问 —— 客户端自己旁听当前会话的 `tool/call`；
+	 *   - 结果汇报 —— 委托中枢完成后入队。
+	 *
+	 * 各播各的话，两件几乎同时发生的事谁先出声取决于哪条通道先跑完，用户
+	 * 听到的顺序是乱的。这里全部收进 `interactionQueue`（一个**按 `at` 排序**
+	 * 的队列），由单一 drain 循环串行播报 —— 听到的顺序 = 发生的顺序。
+	 *
+	 * ## 游标为什么要 `"latest"` 起步
+	 *
+	 * 队列在宿主侧跨刷新存活。首帧从 0 拉会把上次会话（甚至几天前）的事
+	 * 一次性全念出来。所以首帧只同步水位、不重放。
+	 *
+	 * ## 与 `/reports` 的关系（不重复播报）
+	 *
+	 * 宿主把汇报**同时**放进了 `/reports`（旧口径，冒烟脚本与既有调用仍在用）
+	 * 与 `/interactions`（新口径）。本控制器只播报**后者**。开启统一流时
+	 * 就不再单独轮询 `/reports`，否则同一条汇报会被念两遍。
+	 * 统一流不可用时（老宿主）自动退回 `/reports` —— 降级链不断。
+	 */
+
+	/**
+	 * 启动互动流轮询（幂等）。首次成功委托后调用（没有后台任务就无需轮询）。
+	 *
+	 * ## 起点：账本优先，`latest` 只是最后手段
+	 *
+	 * 早先的实现每次启动都把游标设成 `"latest"`（"只对齐水位、不重放历史"）。
+	 * 那条策略挡得住"整批历史涌入"，但有两个洞 —— 也正是真机上"前面汇报过的
+	 * 内容再打开又播一遍"的成因：
+	 *
+	 *   1. `latest` 对齐的是**服务端当前游标**，而它是 `max(Date.now(), …)`。
+	 *      刷新发生在两次播报之间时，上次已播的条目会重新落进增量窗口；
+	 *   2. 双通道：`/reports` 与 `/interactions` 是同一条汇报的两个端点，
+	 *      首帧各拉一次，谁先到谁念（`interactionsAvailable` 要到第二轮才生效）。
+	 *
+	 * 现在改为：**有账本就从账本续**（水位 + 已播集合双重去重），
+	 * 只有账本为空（首次使用、或用户清了存储）才退回 `latest` 对齐。
 	 */
 	startReportPolling() {
 		if (this.disposed || this.reportTimer !== null) return;
-		if (this.reportCursor === undefined) this.reportCursor = "latest";
-		const interval = Number.isFinite(this.config.routing?.reportPollMs)
-			? Math.max(500, this.config.routing.reportPollMs)
-			: 1500;
-		this.reportTimer = setInterval(() => this.pollReports(), interval);
-		log(`汇报轮询已启动（间隔 ${interval}ms）`);
+		// 账本里有水位 → 从它续上（这就是"记住回答到哪个位置"）。
+		if (this.interactionCursor === undefined) {
+			const saved = this.ledger.cursor;
+			this.interactionCursor = saved > 0 ? saved : "latest";
+		}
+		if (this.reportCursor === undefined) {
+			const saved = this.ledger.cursor;
+			this.reportCursor = saved > 0 ? saved : "latest";
+		}
+		const interval = Number.isFinite(this.config.interactions?.pollMs)
+			? Math.max(500, this.config.interactions.pollMs)
+			: Number.isFinite(this.config.routing?.reportPollMs)
+				? Math.max(500, this.config.routing.reportPollMs)
+				: 1500;
+		this.reportTimer = setInterval(() => {
+			this.pollReports();
+			this.pollInteractions();
+		}, interval);
+		log(`互动流轮询已启动（间隔 ${interval}ms，水位 ${this.ledger.cursor > 0 ? this.ledger.cursor : "首次"}）`);
 	}
 
-	/** 停止汇报轮询。 */
+	/** 停止互动流轮询。 */
 	stopReportPolling() {
 		if (this.reportTimer !== null) {
 			clearInterval(this.reportTimer);
@@ -1124,7 +1906,7 @@ export class VoiceController {
 	}
 
 	/**
-	 * 拉一次新汇报，入队后依次播报。
+	 * 拉一次新汇报，入队后依次播报（**仅统一流不可用时走这条**）。
 	 *
 	 * ## 为什么"首帧 latest"不能省
 	 *
@@ -1134,16 +1916,47 @@ export class VoiceController {
 	 */
 	async pollReports() {
 		if (this.disposed) return;
+		// 统一互动流可用时由 pollInteractions 独占播报（避免同一条念两遍）。
+		if (this.interactionsAvailable) return;
 		try {
 			const payload = await fetchReports(this.reportCursor);
 			if (this.disposed) return;
-			if (typeof payload?.cursor === "number") this.reportCursor = payload.cursor;
+			if (typeof payload?.cursor === "number") {
+				if (this.cursorSeeded) this.ledger.advance(payload.cursor);
+				else {
+					this.ledger.seed(payload.cursor);
+					this.cursorSeeded = true;
+				}
+				this.reportCursor = payload.cursor;
+			}
 			const incoming = Array.isArray(payload?.reports) ? payload.reports : [];
 			if (incoming.length > 0) {
-				// 服务端已按完成时间升序；客户端只做去重（游标兜底）。
-				for (const report of incoming) this.reportQueue.push(report);
-				this.patch({ pendingDelegations: Math.max(0, this.snapshot.pendingDelegations - incoming.length) });
-				this.drainReports();
+				// 服务端已按完成时间升序；客户端只做去重。
+				//
+				// 去重用**同一个账本**（`kind:"report"` + jobId）：这样降级通道
+				// 与统一流共享一份"播过了"的记录 —— 即便两条通道同时活着、
+				// 同一条汇报两边都拿到，也只会念一次（需求②的硬防线）。
+				let queued = 0;
+				for (const report of incoming) {
+					const entry = {
+						kind: "report",
+						at: typeof report?.at === "number" ? report.at : undefined,
+						key: String(report?.jobId ?? ""),
+						label: String(report?.label ?? ""),
+						speech: String(report?.speech ?? report?.summary ?? ""),
+					};
+					if (!this.ledger.claim(entry)) continue;
+					if (!withinCatchup(entry, { now: Date.now(), windowMs: this.catchupWindowMs() })) {
+						log("跳过过期汇报（太老了不补播）");
+						continue;
+					}
+					this.interactionQueue.push(entry);
+					queued += 1;
+				}
+				if (queued > 0) {
+					this.patch({ pendingDelegations: Math.max(0, this.snapshot.pendingDelegations - queued) });
+					this.drainInteractions();
+				}
 			}
 		} catch (error) {
 			// 轮询失败不打扰用户（间隔短、会重试），但要留一条可见结论。
@@ -1152,28 +1965,95 @@ export class VoiceController {
 	}
 
 	/**
-	 * 逐条播报队列里的汇报要点（完成先后 = 入队顺序）。
+	 * 拉一次统一互动流（权限审核 / 模型提问 / 结果汇报），入队后依次播报。
+	 *
+	 * 失败一次就把 `interactionsAvailable` 置假并退回报废的 `/reports` 轮询：
+	 * 老宿主没有这个端点，持续 404 刷屏没有意义。但**每次**都会重试探测
+	 * （见下面的恢复逻辑），所以临时故障不会永久降级。
+	 */
+	async pollInteractions() {
+		if (this.disposed) return;
+		if (this.config.interactions?.enabled === false) return;
+		try {
+			const payload = await fetchInteractions(this.interactionCursor);
+			if (this.disposed) return;
+			if (typeof payload?.cursor === "number") {
+				// 首次（游标是 `latest`）只**对齐水位**不记账；之后每轮都推进账本，
+				// 这样"重开时从哪儿续"有一个跨刷新可用的答案。
+				if (this.cursorSeeded) this.ledger.advance(payload.cursor);
+				else {
+					this.ledger.seed(payload.cursor);
+					this.cursorSeeded = true;
+				}
+				this.interactionCursor = payload.cursor;
+			}
+			if (!this.interactionsAvailable) {
+				this.interactionsAvailable = true;
+				log("统一互动流已接入（审批 / 提问 / 汇报按时间播出）");
+			}
+			const incoming = Array.isArray(payload?.interactions) ? payload.interactions : [];
+			if (incoming.length === 0) return;
+			const settings = this.config.interactions ?? {};
+			let queued = 0;
+			for (const entry of incoming) {
+				// 宿主已按类型过滤过一遍，客户端再按配置守一次：两头都判才能
+				// 保证"关掉审批播报"这件事在任一端改配置都立刻生效。
+				if (entry?.kind === "approval" && settings.announceApprovals === false) continue;
+				if (entry?.kind === "question" && settings.announceQuestions === false) continue;
+				// 需求②的硬防线：同一条内容（按 `kind:key`）一辈子只播一次。
+				// 跨刷新有效 —— 刷新后游标可能把旧条目重新纳入窗口，但账本认得它。
+				if (!this.ledger.claim(entry)) continue;
+				// 追补窗口：太老的条目记账（在上面 claim 里已记）但不真出声。
+				// 用户关页面一天再回来时，不至于被一次性念完整个队列。
+				if (!withinCatchup(entry, { now: Date.now(), windowMs: this.catchupWindowMs() })) {
+					log(`跳过过期互动（${String(entry?.kind ?? "")}，太老了不补播）`);
+					continue;
+				}
+				this.interactionQueue.push(entry);
+				queued += 1;
+				if (entry?.kind === "report") {
+					this.patch({ pendingDelegations: Math.max(0, this.snapshot.pendingDelegations - 1) });
+				}
+			}
+			if (queued > 0) this.drainInteractions();
+		} catch (error) {
+			if (this.interactionsAvailable) {
+				this.interactionsAvailable = false;
+				warn("统一互动流不可用，回退到汇报轮询", error?.message ?? error);
+			}
+		}
+	}
+
+	/**
+	 * 追补窗口长度（毫秒）。配置可覆盖；`0` = 关掉窗口限制（全部补播）。
+	 * @returns 窗口长度。
+	 */
+	catchupWindowMs() {
+		const raw = this.config.interactions?.catchupWindowMs;
+		return Number.isFinite(raw) ? Math.max(0, raw) : undefined;
+	}
+
+	/**
+	 * 逐条播报互动队列（发生先后 = `at` 升序 = 入队顺序）。
 	 *
 	 * ## 为什么必须串行 + 等 SPEAK_END
 	 *
-	 * 多个 worker 几乎同时完成时，如果各自直接 `speak()`，后一条会 cancel
-	 * 前一条 —— 用户只听到最后一句。这里用 `reportDraining` 做互斥，一条
-	 * 播完（含回声静默）再播下一条，保证需求 2 的"按时间先后依次汇报"。
+	 * 多项几乎同时发生时，如果各自直接 `speak()`，后一条会 cancel 前一条
+	 * —— 用户只听到最后一句。这里用 `interactionDraining` 做互斥，一条
+	 * 播完（含回声静默）再播下一条，保证"按时间先后依次呈现"。
 	 */
-	async drainReports() {
-		if (this.disposed || this.reportDraining) return;
-		this.reportDraining = true;
+	async drainInteractions() {
+		if (this.disposed || this.interactionDraining) return;
+		this.interactionDraining = true;
 		try {
-			while (this.reportQueue.length > 0 && !this.disposed) {
+			while (this.interactionQueue.length > 0 && !this.disposed) {
 				// 用户停用语音：队列留着，等下次 start() 再播，不擅自出声。
 				if (this.machine.get() === STATES.OFF) break;
-				const report = this.reportQueue.shift();
-				const text = typeof report?.speech === "string" && report.speech.trim() !== ""
-					? report.speech.trim()
-					: String(report?.summary ?? "").trim();
+				const entry = this.interactionQueue.shift();
+				const text = String(entry?.speech ?? "").trim();
 				if (text === "") continue;
 
-				this.patch({ lastReport: text, answer: text });
+				this.patch({ lastReport: text, lastInteractionKind: String(entry?.kind ?? ""), answer: text });
 				this.pushHistory("assistant", text);
 				const wasSleeping = this.machine.get() === STATES.SLEEPING;
 				if (wasSleeping) this.chime("wake");
@@ -1184,16 +2064,16 @@ export class VoiceController {
 				try {
 					await this.speaker.speak(text);
 				} catch (error) {
-					warn("汇报播报失败", error?.message ?? error);
+					warn("互动播报失败", error?.message ?? error);
 				}
 				if (generation !== this.generation) break; // 期间被打断/休眠。
 				this.machine.send(EVENTS.SPEAK_END);
 				this.patch({ partial: "" });
-				// 两条汇报之间留一小段静默，避免连读糊成一句。
+				// 两条之间留一小段静默，避免连读糊成一句。
 				await new Promise((resolve) => setTimeout(resolve, 400));
 			}
 		} finally {
-			this.reportDraining = false;
+			this.interactionDraining = false;
 		}
 	}
 
@@ -1269,6 +2149,77 @@ export class VoiceController {
 		this.notice("已开一个新会话，接下来我说的都进这里。", "info");
 		await this.session.ensure({ open: true });
 		return id;
+	}
+
+	/** ── V2.4 需求③④：专家会话（状态机 + 命名）──────────────────────── */
+
+	/**
+	 * 拉一次宿主侧的专家会话清单（含 status）。
+	 *
+	 * 与 `listSessions()`（DSH 会话投影，用于"语音去向"）是**两件事**：
+	 * 那个是"小凤的语音投到哪个 DSH 会话"，这个是"每位专家名下有哪些会话、
+	 * 各自什么状态"。需求④只关心后者，所以单独一个读写面。
+	 *
+	 * @returns `{ [workerId]: {sessions, activeSessionId, digestCount} }`；失败返回 `{}`。
+	 */
+	async refreshExpertSessions() {
+		try {
+			const data = await listSessions();
+			const sessions = data?.sessions ?? {};
+			// 存进快照，界面重渲染时直接可用（不必每次渲染都发请求）。
+			this.patch({ expertSessions: sessions });
+			return sessions;
+		} catch (error) {
+			warn("拉取专家会话失败", error?.message ?? error);
+			return this.snapshot.expertSessions ?? {};
+		}
+	}
+
+	/**
+	 * V2.4 需求④：改某个专家会话的状态（**用户确认后才调**）。
+	 *
+	 * 面板上点按钮 → 这里 → 宿主 `/sessions/<id>/status`。改完顺手刷新列表，
+	 * 让界面立刻反映"原来那个活跃的变成挂起了"。
+	 *
+	 * @param workerId - 专家 id。
+	 * @param sessionId - 目标会话。
+	 * @param status - `active` / `suspended` / `finished`。
+	 * @returns 宿主返回的结果对象。
+	 */
+	async setExpertSessionStatus(workerId, sessionId, status) {
+		let result;
+		try {
+			result = await setSessionStatus(workerId, sessionId, status);
+		} catch (error) {
+			warn("设置会话状态失败", error?.message ?? error);
+			result = { ok: false, error: String(error?.message ?? error) };
+		}
+		const worker = (this.config.routing?.workers ?? []).find((w) => w.id === workerId);
+		const label = worker?.label ?? workerId;
+		const word = { active: "活跃", suspended: "挂起", finished: "完结" }[status] ?? status;
+		this.notice(
+			result?.ok === true ? `已把${label}的这个会话设为${word}。` : formatSessionSpeech(result, "session-status"),
+			result?.ok === true ? "info" : "warn",
+		);
+		await this.refreshExpertSessions();
+		return result;
+	}
+
+	/**
+	 * V2.4 需求③：手动给专家会话改名。
+	 * @returns 宿主返回的结果对象。
+	 */
+	async renameExpertSession(workerId, sessionId, label) {
+		let result;
+		try {
+			result = await renameSession(workerId, sessionId, label);
+		} catch (error) {
+			warn("会话改名失败", error?.message ?? error);
+			result = { ok: false, error: String(error?.message ?? error) };
+		}
+		if (result?.ok !== true) this.notice("改名没成功。", "warn");
+		await this.refreshExpertSessions();
+		return result;
 	}
 
 	/**
@@ -1684,7 +2635,7 @@ export class VoiceController {
 			this.notice(
 				switched
 					? `浏览器识别连不上识别服务（它依赖境外云端）。已自动改用「${this.engineLabel(this.snapshot.engine)}」。`
-					: "浏览器识别连不上识别服务（它依赖境外云端）。请在设置里改用 dsh-ears 或上游 ASR 端点。",
+					: "浏览器识别连不上识别服务（它依赖境外云端）。请在设置里改用内置本地识别或上游 ASR 端点。",
 				"error",
 			);
 			return;
@@ -1702,7 +2653,8 @@ export class VoiceController {
 				"webspeech-fallback": "浏览器识别（已降级）",
 				http: "上游转写",
 				"http-fallback": "上游转写（已降级）",
-				ears: "dsh-ears 转写",
+				ears: "内置本地 Whisper",
+				sensevoice: "内置本地 SenseVoice",
 				none: "无可用引擎",
 			}[name] ?? name
 		);
@@ -1747,6 +2699,10 @@ export class VoiceController {
 			this.swapEngine("ears");
 			return true;
 		}
+		if (this.speechAvailable && !this.deadEngines.has("sensevoice")) {
+			this.swapEngine("sensevoice");
+			return true;
+		}
 		for (const name of ["http", "http-fallback", "webspeech", "webspeech-fallback"]) {
 			if (this.deadEngines.has(this.engineFamily(name))) continue;
 			if (!this.engineUsable(name)) continue;
@@ -1766,6 +2722,7 @@ export class VoiceController {
 		if (name === "webspeech" || name === "webspeech-fallback") return webSpeechAvailable();
 		if (name === "http" || name === "http-fallback") return this.config.asr.httpReady && httpAsrAvailable();
 		if (name === "ears") return this.earsAvailable === true;
+		if (name === "sensevoice") return this.speechAvailable === true;
 		return false;
 	}
 

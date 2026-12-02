@@ -31,18 +31,30 @@
           # 无语音、无播报、无 agent 消息的静默时长；到点进入休眠。
           idleTimeoutMs: 60000
           # 休眠时是否仍保留唤醒词监听（true 更"随时在线"，但麦克风常开、
-          # 浏览器会显示录音指示灯）。默认 false：休眠即释放麦克风。
-          keepWakeWord: false
+          # 浏览器会显示录音指示灯）。V2.4.2 起默认 true：内置识别是本地
+          # 推理，音频只走 127.0.0.1，不上传云端；喊「小凤」随时能唤醒。
+          # 想让休眠真正释放麦克风，设 false 或在设置面板关掉开关。
+          keepWakeWord: true
           # 唤醒/休眠提示音（WebAudio 合成，无外部资源）
           chime: true
 
         # ── 语音识别（转录）──────────────────────────────────────────────
         asr:
-          # auto      = 装了 dsh-ears 就用它的 8 个后端；否则浏览器 Web Speech
-          # ears      = 强制复用 dsh-ears（本地 Whisper / Groq / 阿里云 / 腾讯云…）
-          # webspeech = 只用浏览器 Web Speech API（零配置）
-          # http      = 只用下面 http 里配的 OpenAI 兼容端点
-          engine: 'auto'
+          # auto       = 浏览器识别优先，失败时按死名单降级（ears / sensevoice / http）
+          # ears       = 强制走本地 Whisper（项目内置实现）
+          # sensevoice = 强制走本地 SenseVoice（项目内置实现，不联网）
+          # webspeech  = 只用浏览器 Web Speech API
+          # http       = 只用下面 http 里配的 OpenAI 兼容端点
+          #
+          # 2026-11-25 用户确认改为固定本地 SenseVoice：
+          # 断网也能识别，且不受浏览器 Web Speech 可用性影响。
+          engine: 'sensevoice'
+          local:
+            enabled: true
+            # V2.4.3：短于此秒数的音频整段直推 decode，不再套宿主 Silero VAD。
+            # 浏览器侧已把「小凤」切成 0.5–0.9s 的片段，二次切句会把整段吞掉
+            # （一个 segment 都不吐 → 一次 decode 都没有 → 返回空文本）。
+            shortUtteranceSeconds: 3
           http:
             baseURL: ''
             apiKey: ''
@@ -84,7 +96,11 @@
         agent:
           enabled: true
           # 稳定标识：首次用它创建，重启后用它 resume，记忆不断。
-          sessionId: 'session-voice-assistant-root'
+          # V1.8：换成 -v2 —— 旧 root 会话里残留 DSH 原生智能体团队
+          # （team/task + subagent/catalog 三位 spawn 子智能体），与插件专家系统
+          # 混在一起。新 id 让常驻助手在干净会话里全新启动；旧会话已由
+          # tools/backup-team-sessions.mjs 移出 sessions/ 备份（不删除）。
+          sessionId: 'session-voice-assistant-root-v2'
           # 助手的工作目录（工具落地处）；留空 = 取第一个工作区，再退到主目录。
           cwd: ''
           # true = 跨重启保留记忆（依赖 sessionPersistence）
@@ -98,24 +114,32 @@
           steer: true
           # 人格段（会被朗读，所以约束成口语化短句）。留空 = 用内置默认。
           persona: ''
+          # V2.4.5：助手自身的能力集。默认 none = 不挂文件/命令工具。
+          # 助手只做语义理解、任务分发、进度跟进、结果汇总；
+          # 动手的活（文件/文件夹、报告、工具、命令）由专家完成。
+          # 注意：这只影响根 agent「小凤」，专家继续用 agent.preset 的 standard。
+          rootPreset: 'none'
 
         # ── 轮次判据（什么时候算"你这一轮说完了"）────────────────────────
         #
         # 识别引擎给的是一段段**片段**（约 1 秒静音就切一段，粒度是给字幕用的），
         # 片段不等于"说完了"。这里决定片段攒到什么时候才提交给模型。
         turn:
-          # 声音停止多久 = 这一轮说完了。默认 10 秒。
+          # 声音停止多久 = 这一轮说完了。默认 3 秒。
           #   太长：每轮都要干等这么久才得到回应；太短：还没说完就被提交（只回了半句）。
-          # 取 10 秒的依据：人说话的句中停顿（想词、换气、列举）一般 2–5 秒，
-          # 10 秒能稳稳跨过；再往上加只是纯等待，边际收益为零。
-          # 下界 3s、上界 10min（越界会被自动夹取）。
+          # 当前取 3 秒（2026-12-01 按用户要求从 5 秒调小）：等待感进一步变短；
+          # 已到夹取下界，再短就会把句中停顿误判成说完。
+          # 设置面板的「停止时长」可在 3/5/8/10 秒间即时切换（落浏览器偏好，
+          # 覆盖这里的值，刷新后保留；选「跟随配置」回到本文件的值）。
+          # 若发现"话说到一半被提交"，单击语音球可立即提交已攒内容；
+          # 想放宽就调大这个值。下界 3s、上界 10min（越界会被自动夹取）。
           # 等不及的时候：**单击语音球**立即提交，不必干等。
           #
           # ⚠️ 这个值必须与 `core/constants.js` 的 `SILENCE_SUBMIT_MS`、
           # `lib/config.js` 的默认值、`README.md` 与三套测试**保持一致**，
           # 否则会出现"代码默认 10s、实机跑 5s"的幽灵差异
           # （`smoke-turn-gate` 有一条断言专门钉这个一致性）。
-          silenceMs: 10000
+          silenceMs: 3000
           # 单轮硬上限：连续不断说话时的安全阀，到点无论如何提交一次。
           # 必须大于 silenceMs（小于会被自动抬到 silenceMs + 5s）。
           maxTurnMs: 300000
@@ -184,3 +208,6 @@
           position: 'bottom-right'
           accent: '#2f6bff'
           showTranscript: true
+        routing:
+          expertDirs:
+            - C:\Users\xqz19\.dsh\voice-assistant\experts
