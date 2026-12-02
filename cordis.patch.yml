@@ -55,6 +55,12 @@
             # 浏览器侧已把「小凤」切成 0.5–0.9s 的片段，二次切句会把整段吞掉
             # （一个 segment 都不吐 → 一次 decode 都没有 → 返回空文本）。
             shortUtteranceSeconds: 3
+            # V2.4.6：decode 前后两道「语音有效性」闸。信号闸挡静音/白噪/
+            # 纯音，文本闸过滤「。」「嗯。」这类噪声幻觉文本（真实链路音频
+            # 经 AGC/opus 后信号特征会漂移，必须有不依赖音频特征的兜底）。
+            # 默认开启；若真机出现误杀，改成 false 可整体应急关闭。
+            speechGate:
+              enabled: true
           http:
             baseURL: ''
             apiKey: ''

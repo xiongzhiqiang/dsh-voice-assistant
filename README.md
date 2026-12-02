@@ -7,7 +7,7 @@
 一个 DSH bundle 插件：宿主半（配置 / 润色 / 路由 / worker 专家 / **专家技能** /
 **委托中枢** / **互动中枢** / 语音代理）+ 客户端半（浮层 / 状态机 / 唤醒 / 播报）。
 
-版本：`2.4.5`（V2.4.5 = 两项收口：① 停止时长从 5 秒减到 **3 秒**，设置面板新增「停止时长」可即时切 3/5/8/10 秒或「跟随配置」（三态持久化）；② **助手职责固定**为理解问题 / 语义识别 / 分配任务 / 了解进度 / 汇总结果，`DEFAULT_PERSONA` 写明禁令，`agent.rootPreset=none` 让根 agent 真的没有文件/命令工具，专家仍用 `standard`。V2.4.4 = 修「浏览器识别能唤醒、本地 SenseVoice 唤不醒」：**换引擎时没有重新下发唤醒短档**，新引擎退回常规档（2000 字节下限）把「小凤」短片段静默丢掉；同时把唤醒片段钉成 `zh`（避免短片段语言自动检测判错）、起音降到 1 帧（少丢半个字）、丢掉片段不再静默、新增「唤醒自检」按钮与识别流水；V2.4.3 = 修「喊小凤仍唤不醒」的**第四层**：宿主 SenseVoice worker 不再对客户端已切好的短片段二次 VAD 切句，改为短音频整段直推 decode，VAD 零段还有兜底；V2.4.2 = 修客户端三层：短唤醒词不再被 VAD 丢弃、繁体/同音写法能命中、休眠真能喊醒；V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
+版本：`2.4.6`（V2.4.6 = 修「**没有声音也一直在转录**」：客户端出站闸 + 宿主侧双层门控（信号 + 文本）堵住噪音幻觉；V2.4.5 = 两项收口：① 停止时长从 5 秒减到 **3 秒**，设置面板新增「停止时长」可即时切 3/5/8/10 秒或「跟随配置」（三态持久化）；② **助手职责固定**为理解问题 / 语义识别 / 分配任务 / 了解进度 / 汇总结果，`DEFAULT_PERSONA` 写明禁令，`agent.rootPreset=none` 让根 agent 真的没有文件/命令工具，专家仍用 `standard`。V2.4.4 = 修「浏览器识别能唤醒、本地 SenseVoice 唤不醒」：**换引擎时没有重新下发唤醒短档**，新引擎退回常规档（2000 字节下限）把「小凤」短片段静默丢掉；同时把唤醒片段钉成 `zh`（避免短片段语言自动检测判错）、起音降到 1 帧（少丢半个字）、丢掉片段不再静默、新增「唤醒自检」按钮与识别流水；V2.4.3 = 修「喊小凤仍唤不醒」的**第四层**：宿主 SenseVoice worker 不再对客户端已切好的短片段二次 VAD 切句，改为短音频整段直推 decode，VAD 零段还有兜底；V2.4.2 = 修客户端三层：短唤醒词不再被 VAD 丢弃、繁体/同音写法能命中、休眠真能喊醒；V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
 
 > **新用户请先看 [INSTALL.md](./INSTALL.md)** —— 独立的安装与使用说明（前置要求、
 > 安装、配置、语音/专家/会话命令、验证、卸载、识别后端）。本 README 偏设计原理与历史踩坑。
@@ -573,6 +573,7 @@ frontmatter 需要 `name`（小写+连字符）与 `description`；正文就是�
 | **14. V2.4.3：短音频真的能被识别出来**（补上四层里最后一处断点） | **V2.4.2 的探针全绿但用户仍唤不醒** —— 它们用 `__xfvDebug.feed(text)` 把文本直接注入 `handleFinal`，绕过了 `MediaRecorder → onSegmentReady → recognize → /asr/local → onFinal` 整段。真机诊断发现宿主 `lib/asr/worker.js` 对客户端**已经切好**的短片段又用 Silero VAD 二次切句（`minSpeech 0.25` / `minSilence 0.5`），0.5–0.9s 的「小凤」一个 segment 都不吐 → `decode()` 零次 → 返回 `text:""` → `onSegmentReady` 见空串不调 `onFinal` → 唤醒判定根本没机会跑。修法：短音频（≤`shortUtteranceSeconds`，默认 3s）**整段直推 decode**；长音频才走 VAD 切句；两条路都带「零段兜底直推」，绝不静默返回空文本。响应带回 `mode`/`segments` 供真机断言 | `lib/asr/segment.js`、`lib/asr/worker.js`、`lib/asr/runtime.js`、`lib/config.js`；回归 `tests/asr-short-utterance.test.mjs`、`tests/asr-worker-short.test.mjs`、`tools/smoke-wake-asr-http.mjs`、`tools/cdp-wake-chain-probe.mjs` |
 | **15. V2.4.4：本地 SenseVoice 也真的能唤醒**（第五处断点：换引擎） | 用户报「浏览器识别能唤醒、本地 SenseVoice 唤不醒」。差别不在识别精度，而在 **VAD 档位**：唤醒短档只在**状态迁移**时下发，`swapEngine()` 换引擎只恢复了"之前是否在听"，新引擎于是用构造默认的常规档（700ms 收尾 / **2000 字节下限**）听「小凤」—— 0.4–0.6 秒的片段被下限直接丢掉，而且**不报错**。换引擎又几乎总发生在待机中（异步探测完成 / 用户在面板里选引擎）。修法：把「是否开麦 + 用哪一档」抽成 `listen-policy.js` 的单一判据，状态迁移与换引擎共用，换引擎后**重新下发**；唤醒片段标记 `wake=true` 让识别器把 `auto` 钉成 `zh`（短片段语言自动检测必错，同 Whisper 老坑）；唤醒档起音 2 帧→1 帧（确认起音的那 100ms 录不到，「小」的声母会被切掉）；被下限丢掉的片段改为上报 `dropped` 而不是静默 return；设置面板加**「唤醒自检」**（录 3 秒显示模型实际听到的原文）+ `__xfvDebug.asrLog()` 识别流水，把"唤不醒只有一个表现"这个黑洞堵掉 | `core/listen-policy.js`、`core/controller.js`、`core/engines/http.js`、`core/engines/speech.js`、`core/instance.js`、`ui/Orb.js`、`ui/styles.js`；回归 `tests/listen-policy.test.mjs`、`tests/wake-vad.test.mjs`、`tools/cdp-engine-swap-probe.mjs` |
 | **16. V2.4.5：停止时长可调 + 助手职责固定** | ① `turn.silenceMs` 默认 5s→**3s**（`cordis.patch.yml` / `constants.js` / `config.js` / `runtime.js` 四处一致），面板新增「停止时长」下拉（3/5/8/10 秒 / 跟随配置，`silence-preference.js` 三态持久化），`TurnGate.setSilenceMs()` 幂等且改设置**绝不触发提交**；② 助手只理解/识别/分发/跟进/汇总：`DEFAULT_PERSONA` 写四条禁令、路由 prompt 把动手活一律派给专家、`agent.rootPreset=none` 让根 agent 真的没有文件/命令工具（专家仍 `preset: standard`，两个旋钮独立）。 | `core/silence-preference.js`、`core/turn.js`、`core/controller.js`、`ui/Orb.js`、`lib/agent.js`、`lib/router.js`、`lib/workers.js`、`lib/config.js`、`index.js`；回归 `tests/silence-preference.test.mjs`、`tests/host.test.mjs`、`tests/debug-surface.test.mjs`、`tools/cdp-stop-duration-probe.mjs` |
+| **17. V2.4.6：没声音不再一直转录**（噪音幻觉两层堵） | 报障"没声音也一直在转录"。**客户端**：`engines/http.js` 加**出站闸**——`tick()` 累计 `segStats{max,min,speechFrames}`，`recorder.onstop` 传给 `onSegmentReady(stats)`，要求 `speechFrames ≥ 2` 且 `max/min ≥ 1.6`（有音节起伏）才发请求，否则上报 `dropped:true, reason:"no-speech"` 且**不发 recognize**；VAD 两档参数**不动**（保 V2.4.2~V2.4.4）。根因：噪声地板只在安静帧更新（收敛 ~100s），恒定能量背景音永不收尾 → 每 15s `maxSegmentMs` 强切纯噪声送识别。**宿主侧纵深防御**：新增 `lib/asr/speech-gate.js`——信号闸（活跃帧 lag-1 自相关 std）+**文本闸**（去标点后实义字符 < 2 视为幻觉），全部 decode 之前早期返回，命中返回 `mode:"silence-gate"`、空文本、不跑 decode。**关键教训：纯信号特征分不开纯音与真语音**（无真人正样本时合成类语音与 AGC 后蜂鸣几乎一致），文本闸才是真实链路的兜底。 | `core/engines/http.js`、`lib/asr/speech-gate.js`、`lib/asr/worker.js`、`lib/asr/runtime.js`、`lib/config.js`、`cordis.patch.yml`；回归 `tests/vad-silence.test.mjs`、`tests/asr-speech-gate.test.mjs`、`tools/cdp-silence-probe.mjs`、`tools/cdp-noise-gate-probe.mjs`、`tools/diag-noise-pcm.mjs` |
 
 ### 需求 12：提问应答的两条来源与一条边界
 
@@ -949,6 +950,8 @@ node tests/asr-short-utterance.test.mjs # V2.4.3 短音频直推/VAD 零段兜�
 node tests/asr-worker-short.test.mjs    # V2.4.3 worker 真的跑了 decode（假 native 驱动）
 node tests/listen-policy.test.mjs       # V2.4.4 监听策略/换引擎重下发/唤醒片段语言（纯函数）
 node tests/silence-preference.test.mjs  # V2.4.5 停止时长三态偏好（纯函数）
+node tests/vad-silence.test.mjs         # V2.4.6 客户端出站闸：恒定底噪不放行、真语音不误杀（走完整 VAD）
+node tests/asr-speech-gate.test.mjs     # V2.4.6 后端双层闸：信号闸拒噪声、文本闸滤幻觉、真语音放行
 node tools/smoke-bundle.mjs         # 客户端 bundle 语法/模块表/apply/卸载清理
 node tools/smoke-host.mjs           # 宿主半在 fake ctx 上跑通 API 端点
 node tools/smoke-delegation-http.mjs # V1.4 真机派单 → 回报 → 互动流按时间播报
@@ -957,14 +960,17 @@ node tools/smoke-wake-asr-http.mjs  # V2.4.3 真机：短音频后端真的出�
 node tools/cdp-wake-chain-probe.mjs # V2.4.3 真浏览器：webm → onSegmentReady → onFinal → 唤醒
 node tools/cdp-engine-swap-probe.mjs # V2.4.4 真浏览器：待机中换引擎后仍是唤醒短档
 node tools/cdp-stop-duration-probe.mjs # V2.4.5 真浏览器：面板切档/刷新保留/跟随配置
+node tools/cdp-silence-probe.mjs    # V2.4.6 真浏览器：恒定底噪 18s 零 /asr/local 请求
+node tools/cdp-noise-gate-probe.mjs # V2.4.6 真浏览器：起伏噪声打到后端也不产生转录
+node tools/diag-noise-pcm.mjs       # 排障：抓真机 /asr/local 的 WAV 并打印门控特征（--speech 正样本）
 node tools/diag-sensevoice-vad.mjs  # 排障：Silero VAD 参数对短片段出段的影响
 node build.mjs --check              # 只校验不写盘
 node tools/verify-live.mjs          # 对运行中的 dsh 做装机验收（需要 dsh 已启动）
 node tools/cdp-probe.mjs "http://127.0.0.1:3080/?token=…" 12   # 真浏览器抓控制台异常
 ```
 
-前六个是**纯逻辑层**，不需要 dsh 在跑，几十毫秒出结果，改代码后先跑这一组。
-后两个需要真机，用来补纯逻辑层看不见的缺口。
+前面这些 `tests/*.test.mjs` 是**纯逻辑层**，不需要 dsh 在跑，几十毫秒出结果，改代码后先跑这一组。
+后面带 `smoke-` / `cdp-` 的需要真机，用来补纯逻辑层看不见的缺口。
 
 ### 五层各自钉死什么
 

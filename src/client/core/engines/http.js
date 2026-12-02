@@ -26,12 +26,36 @@
  * 起音阈值取 `max(绝对下限, 地板 × 2.5)`。
  * 起音要连续 3 帧（150ms）确认，收音要连续 14 帧（700ms）静音才收尾 ——
  * 前者防咳嗽/敲键盘误触发，后者防句中换气被切断。
+ *
+ * ## 能量门为什么不够：出站「语音有效性」闸（V2.4.6）
+ *
+ * 风扇/空调/假麦克风正弦波是**恒定能量**：它稳定高于起音阈值，而噪声
+ * 地板只在「安静帧」更新（上升系数 0.0005，时间常数约 100 秒）。于是段
+ * 起得来、又因为 `rms > 0.7 × threshold` 永远不收尾，只能等
+ * `maxSegmentMs`（15s）强切，把一段纯噪声送去识别。SenseVoice / Whisper
+ * 一类模型在静音与稳态噪声上会**幻觉出文本**（实测纯静音→「没。」、
+ * 440Hz 正弦→「我。」、白噪声→「嗯。」），表现就是「没人说话也一直转录」。
+ *
+ * 所以除 `minBlobBytes` 外再加一道闸，段内必须同时满足：
+ *   ① 至少 2 帧能量明显高于起音阈值（`speechFrames`）；
+ *   ② 段内 RMS 动态范围 ≥ 1.6（有人声的音节起伏，而非恒定背景音）。
+ * 不满足就丢弃并上报 `dropped: true, reason: "no-speech"`，**不发起识别
+ * 请求**。真语音段必然带尾部静音/音节间隙，动态范围远大于此；唤醒词
+ * 「小凤」两个音节也稳过。这道闸不改任何 VAD 档位参数，V2.4.2~V2.4.4
+ * 的唤醒修复不受影响；直接注入 blob 的自检/单测不带 VAD 统计，维持原行为。
  */
 import { UTTERANCE_SETTLE_MS } from "../constants.js";
 import { transcribe, warn } from "../runtime.js";
 
 /** 绝对能量下限（经验值：安静房间底噪约 0.002–0.006）。 */
 const RMS_FLOOR = 0.008;
+
+/** 段内 RMS 动态范围下限：低于它判定为恒定背景音（风扇/正弦波/白噪声）。 */
+const MIN_SEGMENT_DYNAMIC_RANGE = 1.6;
+/** 段内至少要有这么多帧「明显高于起音阈值」才算真有人声。 */
+const MIN_SPEECH_FRAMES = 2;
+/** 动态范围计算时的下限，避免除零。 */
+const RMS_EPSILON = 1e-6;
 
 /**
  * VAD 参数分两档（V2.4.2）。
@@ -94,6 +118,8 @@ export class HttpAsrEngine {
 		this.inSpeech = false;
 		this.busy = false;
 		this.noiseFloor = RMS_FLOOR / 2;
+		/** 当前段的 RMS 能量统计（V2.4.6 出站闸用）。 */
+		this.segStats = { max: 0, min: Infinity, speechFrames: 0 };
 		/**
 		 * 唤醒监听档（待机/休眠时为 true）。默认 `normal`，由 controller
 		 * 在状态迁移时调 `setWakeMode()` 切换；没接 controller 的纯单测
@@ -189,7 +215,12 @@ export class HttpAsrEngine {
 			return;
 		}
 
-		// 已在说话中：检查收音，或超过单段上限强制切段。
+		// 已在说话中：累计本段能量特征，供出站闸区分「人声」与「恒定背景音」。
+		if (rms > this.segStats.max) this.segStats.max = rms;
+		if (rms < this.segStats.min) this.segStats.min = rms;
+		if (rms > threshold * 1.15) this.segStats.speechFrames += 1;
+
+		// 检查收音，或超过单段上限强制切段。
 		if (rms < threshold * 0.7) this.quietFrames += 1;
 		else this.quietFrames = 0;
 
@@ -207,6 +238,7 @@ export class HttpAsrEngine {
 		this.loudFrames = 0;
 		this.segmentStart = Date.now();
 		this.chunks = [];
+		this.segStats = { max: 0, min: Infinity, speechFrames: 0 };
 		try {
 			this.recorder = new globalThis.MediaRecorder(this.stream, { mimeType: this.pickMimeType() });
 		} catch (error) {
@@ -217,7 +249,9 @@ export class HttpAsrEngine {
 		this.recorder.ondataavailable = (event) => {
 			if (event.data && event.data.size > 0) this.chunks.push(event.data);
 		};
-		this.recorder.onstop = () => this.onSegmentReady();
+		// 捕获本段能量快照：无论 endSegment 还是 MediaRecorder 自停，
+		// 出站闸都拿得到判据。直接注入 blob 的自检/单测不传 stats。
+		this.recorder.onstop = () => this.onSegmentReady({ ...this.segStats });
 		this.recorder.start();
 	}
 
@@ -261,8 +295,8 @@ export class HttpAsrEngine {
 		return "";
 	}
 
-	/** 一段录完：上传转写。 */
-	async onSegmentReady() {
+	/** 一段录完：上传转写。 @param stats - 本段 RMS 能量统计（经 VAD 切段时才有）。 */
+	async onSegmentReady(stats) {
 		const chunks = this.chunks;
 		this.chunks = [];
 		if (chunks.length === 0) return;
@@ -276,13 +310,39 @@ export class HttpAsrEngine {
 			return;
 		}
 
+		// V2.4.6 出站闸：恒定能量（静音/底噪/正弦波/白噪声）不是人声。
+		// 后端短音频整段直推 decode，对它们会幻觉出「没。」「我。」「嗯。」——
+		// 这正是「没有声音也一直转录」的文字来源。直接注入 blob 的自检/单测
+		// 没有 VAD 统计（stats 为空），保持原行为、不做判定。
+		const dynamicRange = stats === undefined || stats === null
+			? null
+			: stats.max / Math.max(stats.min, RMS_EPSILON);
+		const diagnostics = dynamicRange === null
+			? {}
+			: { speechFrames: stats.speechFrames, dynamicRange: Number(dynamicRange.toFixed(2)) };
+		if (
+			dynamicRange !== null &&
+			(stats.speechFrames < MIN_SPEECH_FRAMES || dynamicRange < MIN_SEGMENT_DYNAMIC_RANGE)
+		) {
+			this.options.onSegment?.({
+				bytes: blob.size,
+				ms: 0,
+				text: "",
+				wake,
+				dropped: true,
+				reason: "no-speech",
+				...diagnostics,
+			});
+			return;
+		}
+
 		this.busy = true;
 		const started = Date.now();
 		this.options.onPartial?.("（识别中…）");
 		try {
 			const text = await this.recognize(blob, this.options.language ?? "zh-CN", { wake });
 			const trimmed = typeof text === "string" ? text.trim() : "";
-			this.options.onSegment?.({ bytes: blob.size, ms: Date.now() - started, text: trimmed, wake });
+			this.options.onSegment?.({ bytes: blob.size, ms: Date.now() - started, text: trimmed, wake, ...diagnostics });
 			if (trimmed !== "") this.options.onFinal?.(trimmed);
 		} catch (error) {
 			this.options.onSegment?.({
