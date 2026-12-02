@@ -100,6 +100,45 @@ function speechWav(speechMs, tailMs) {
 	return buffer;
 }
 
+/**
+ * 造「非语音」PCM16 WAV（V2.4.6 纵深门控的负样本）。
+ *
+ * 关键在 `am` / `low`：它们的**能量包络动态范围**跟真语音一样大，客户端
+ * V2.4.6 第一版按 envRange 判 `no-speech` 会放行，正是「还是有噪音幻觉」
+ * 漏过来的那类。后端必须用帧级 r1 标准差把它们挡在 decode 之前。
+ */
+function noiseWav(kind, seconds) {
+	const sr = 16000;
+	const total = Math.round(sr * seconds);
+	const buffer = Buffer.alloc(44 + total * 2);
+	buffer.write("RIFF", 0, "ascii");
+	buffer.writeUInt32LE(36 + total * 2, 4);
+	buffer.write("WAVE", 8, "ascii");
+	buffer.write("fmt ", 12, "ascii");
+	buffer.writeUInt32LE(16, 16);
+	buffer.writeUInt16LE(1, 20);
+	buffer.writeUInt16LE(1, 22);
+	buffer.writeUInt32LE(sr, 24);
+	buffer.writeUInt32LE(sr * 2, 28);
+	buffer.writeUInt16LE(2, 32);
+	buffer.writeUInt16LE(16, 34);
+	buffer.write("data", 36, "ascii");
+	buffer.writeUInt32LE(total * 2, 40);
+	let seed = 777;
+	const rand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff - 0.5; };
+	let y = 0;
+	for (let i = 0; i < total; i += 1) {
+		const t = i / sr;
+		let v = 0;
+		if (kind === "white") v = 0.06 * rand();
+		else if (kind === "am") v = 0.06 * (0.25 + 0.75 * (0.5 + 0.5 * Math.sin(2 * Math.PI * 3 * t))) * rand();
+		else if (kind === "low") { y = y * 0.94 + rand() * 0.06; v = 0.96 * y; }
+		else if (kind === "sine") v = 0.06 * Math.sin(2 * Math.PI * 440 * t);
+		buffer.writeInt16LE(Math.round(Math.max(-1, Math.min(1, v)) * 32767), 44 + i * 2);
+	}
+	return buffer;
+}
+
 const failures = [];
 const check = (name, ok, detail = "") => {
 	console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok ? "" : ` → ${detail}`}`);
@@ -129,26 +168,43 @@ console.log("  长音频响应:", JSON.stringify(longOut));
 check("长音频走 VAD 切句（mode=vad 或 fallback）", longOut.mode === "vad" || longOut.mode === "fallback", JSON.stringify(longOut));
 check("长音频 ok=true", longOut.ok === true, JSON.stringify(longOut));
 
-// ③ 静音 WAV：直推也不该报错（模型合理地返回空文本是允许的）。
-const silent = Buffer.alloc(44 + 16000 * 2);
-silent.write("RIFF", 0, "ascii");
-silent.writeUInt32LE(36 + 16000 * 2, 4);
-silent.write("WAVE", 8, "ascii");
-silent.write("fmt ", 12, "ascii");
-silent.writeUInt32LE(16, 16);
-silent.writeUInt16LE(1, 20);
-silent.writeUInt16LE(1, 22);
-silent.writeUInt32LE(16000, 24);
-silent.writeUInt32LE(32000, 28);
-silent.writeUInt16LE(2, 32);
-silent.writeUInt16LE(16, 34);
-silent.write("data", 36, "ascii");
-silent.writeUInt32LE(16000 * 2, 40);
-const silentOut = await post("/asr/local", { engine: "sensevoice", audioBase64: silent.toString("base64"), language: "zh" });
-check("静音 WAV 走直推且不报错", silentOut.ok === true && silentOut.mode === "direct", JSON.stringify(silentOut));
+// ③ V2.4.6：静音 / 各类噪声都必须在 decode 之前被后端门控拦下。
+// 旧断言写的是「静音走 direct 不报错」（V2.4.3 时代语义），现在正好反过来：
+// 静音恰恰不该跑 decode —— SenseVoice 在纯静音上会幻觉出「没。」。
+// 起伏型噪声（am / low）是客户端 envRange 闸漏过来、用户实测仍幻觉的那类。
+const noiseCases = [
+	["静音", "silence", 1.0],
+	["白噪声", "white", 1.0],
+	["调幅噪声 3Hz", "am", 1.0],
+	["低通风声", "low", 1.0],
+	["正弦 440Hz", "sine", 1.0],
+];
+for (const [label, kind, seconds] of noiseCases) {
+	const wav = kind === "silence" ? Buffer.alloc(44 + 16000 * seconds * 2) : noiseWav(kind, seconds);
+	if (kind === "silence") {
+		wav.write("RIFF", 0, "ascii");
+		wav.writeUInt32LE(36 + 16000 * seconds * 2, 4);
+		wav.write("WAVE", 8, "ascii");
+		wav.write("fmt ", 12, "ascii");
+		wav.writeUInt32LE(16, 16);
+		wav.writeUInt16LE(1, 20);
+		wav.writeUInt16LE(1, 22);
+		wav.writeUInt32LE(16000, 24);
+		wav.writeUInt32LE(32000, 28);
+		wav.writeUInt16LE(2, 32);
+		wav.writeUInt16LE(16, 34);
+		wav.write("data", 36, "ascii");
+		wav.writeUInt32LE(16000 * seconds * 2, 40);
+	}
+	const out = await post("/asr/local", { engine: "sensevoice", audioBase64: wav.toString("base64"), language: "zh" });
+	check(`${label} 被门控拦下（mode=silence-gate）`, out.mode === "silence-gate", JSON.stringify(out));
+	check(`${label} 不产生转录文本`, out.text === "", JSON.stringify(out.text));
+	check(`${label} 没有跑 decode（segments=0）`, Number(out.segments) === 0, String(out.segments));
+	check(`${label} 带 gate 诊断`, typeof out.gate?.reason === "string", JSON.stringify(out.gate));
+}
 
 if (failures.length > 0) {
 	console.error(`\n${failures.length} 项失败：${failures.join(" / ")}`);
 	process.exit(1);
 }
-console.log("\nV2.4.3 短音频识别链路冒烟通过");
+console.log("\nV2.4.3 短音频识别链路 + V2.4.6 后端静音门控冒烟通过");

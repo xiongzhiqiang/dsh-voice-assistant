@@ -292,7 +292,9 @@ npm run probe:wake          # 真浏览器：唤醒词写法 / 休眠唤醒 / �
 npm run probe:wake-chain    # 真浏览器：webm → onFinal → 唤醒 全链路
 npm run probe:engine-swap   # 真浏览器：待机中换引擎后仍是唤醒短档（V2.4.4）
 npm run probe:stop-duration # 真浏览器：停止时长切档/刷新保留/跟随配置（V2.4.5）
-npm run probe:wake-asr      # 真机：短音频后端真的出文本（mode=direct）
+npm run probe:silence       # 真浏览器：恒定底噪 18s 不产生任何 /asr/local 请求（V2.4.6）
+npm run probe:noise-gate    # 真浏览器：起伏噪声打了请求也不出转录文本（V2.4.6）
+npm run probe:wake-asr      # 真机：短音频后端真的出文本（mode=direct），噪声走 silence-gate
 npm run probe:expert-cmd    # 语音专家命令
 npm run probe:session-cmd -- "<带 token 的 URL>"   # 语音会话命令
 ```
@@ -303,7 +305,7 @@ npm run probe:session-cmd -- "<带 token 的 URL>"   # 语音会话命令
 # 1) 取 token（按 mtime 取最新日志里的 token）
 # 2) GET /?token=xxx → 303 + Set-Cookie
 # 3) 带 cookie 访问：/plugins/dsh-voice-assistant/api/health
-#    期望：HTTP 200、version=2.4.5、ok=true、problems=[]、asrLocal.native 两项为 true
+#    期望：HTTP 200、version=2.4.6、ok=true、problems=[]、asrLocal.native 两项为 true
 ```
 
 ---
@@ -402,9 +404,24 @@ asr:
 
 ## 9. 版本
 
-`2.4.5` · MIT License · 详细变更与历史踩坑见 [README.md](./README.md)。
+`2.4.6` · MIT License · 详细变更与历史踩坑见 [README.md](./README.md)。
 
-V2.4.5（本版）在 V2.4.4 基线上只做两件事：
+V2.4.6（本版）修「**没有声音也一直在转录**」（噪音幻觉），两层堵：
+
+1. **客户端出站闸**（`core/engines/http.js`）：一段录完先看段内能量统计，
+   要求 `speechFrames ≥ 2` 且 `max/min ≥ 1.6`（有音节起伏）才发识别请求；
+   恒定背景音（风扇/空调/正弦）只留一条 `dropped: true, reason: "no-speech"`
+   记录，不再打 `/asr/local`。VAD 两档参数**未改动**（保 V2.4.2~V2.4.4 唤醒修复）。
+2. **宿主侧纵深防御**（`lib/asr/speech-gate.js`）：信号闸（活跃帧 lag-1 自相关）
+   + 文本闸（去标点后实义字符 < 2 视为幻觉）双层过滤，命中返回
+   `mode: "silence-gate"`、空文本、不跑 decode。应急开关 `asr.local.speechGate.enabled`。
+
+实测旧行为：纯静音→「没。」、440Hz 正弦→「我。」、白噪声→「嗯。」、调幅噪声→「嗯。」、
+低通风声→「。」——这些现在全部被拦。**信号特征分不开纯音与真语音，文本闸才是兜底**。
+
+**升级后需要重启 DSH + 硬刷新浏览器**（宿主与客户端都改了）。
+
+V2.4.5 在 V2.4.4 基线上只做两件事：
 
 1. **停止时长 5 秒 → 3 秒**：`turn.silenceMs` 默认值的四处
    （`cordis.patch.yml` / `constants.js` / `config.js` / `runtime.js`）一并收到
@@ -416,8 +433,6 @@ V2.4.5（本版）在 V2.4.4 基线上只做两件事：
    工具、不执行命令」，路由 prompt 把动手活一律派给专家；更关键的是
    `agent.rootPreset=none` 让根 agent **真的没有**文件/命令工具，专家仍用
    `agent.preset: standard`（两个旋钮独立，派单架构不空转）。
-
-**升级后需要重启 DSH + 硬刷新浏览器**（宿主与客户端都改了）。
 
 V2.4.4 修「**浏览器识别能唤醒、本地 SenseVoice 唤不醒**」：唤醒短档只在状态
 迁移时下发，`swapEngine()` 换引擎后没重下发，新引擎退回常规档把「小凤」短片段

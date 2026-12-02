@@ -28,23 +28,51 @@ const report = () => {
 	}
 };
 
-/** 造 16 kHz 单声道 PCM16 WAV（内容不重要，判路径用）。 */
+/**
+ * 造 16 kHz 单声道 PCM16 WAV，内容是**类语音**（基频+共振峰+音节包络）。
+ *
+ * V2.4.6 之前这里用 `Buffer.alloc` 全零静音，只判「走哪条 decode 路径」。
+ * 但后端加了语音有效性门控后，静音会被拦成 `mode=silence-gate`，所有路径
+ * 断言都会变红 —— 而且「注入静音的断言再全，也证明不了真开口链路通」。
+ * 所以改成与真实唤醒片段同形状的信号：既保住原有 mode 断言，又顺带证明
+ * 门控**没有误杀**短语音。真机同款造法见 tools/smoke-wake-asr-http.mjs。
+ */
 function wav(seconds) {
-	const frames = Math.round(16000 * seconds);
-	const buffer = Buffer.alloc(44 + frames * 2);
+	const sr = 16000;
+	const total = Math.round(sr * seconds);
+	const speechFrames = Math.round(total * 0.75); // 后 25% 留尾静音
+	const buffer = Buffer.alloc(44 + total * 2);
 	buffer.write("RIFF", 0, "ascii");
-	buffer.writeUInt32LE(36 + frames * 2, 4);
+	buffer.writeUInt32LE(36 + total * 2, 4);
 	buffer.write("WAVE", 8, "ascii");
 	buffer.write("fmt ", 12, "ascii");
 	buffer.writeUInt32LE(16, 16);
 	buffer.writeUInt16LE(1, 20);
 	buffer.writeUInt16LE(1, 22);
-	buffer.writeUInt32LE(16000, 24);
-	buffer.writeUInt32LE(32000, 28);
+	buffer.writeUInt32LE(sr, 24);
+	buffer.writeUInt32LE(sr * 2, 28);
 	buffer.writeUInt16LE(2, 32);
 	buffer.writeUInt16LE(16, 34);
 	buffer.write("data", 36, "ascii");
-	buffer.writeUInt32LE(frames * 2, 40);
+	buffer.writeUInt32LE(total * 2, 40);
+	let seed = 12345;
+	const rand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff - 0.5; };
+	const half = Math.floor(speechFrames / 2);
+	for (let i = 0; i < speechFrames; i += 1) {
+		const t = i / sr;
+		const syllable = i < half ? 0 : 1;
+		const local = (i - syllable * half) / Math.max(1, half);
+		const envelope = Math.max(0, Math.min(1, local * 12)) * Math.max(0, Math.min(1, (1 - local) * 5));
+		const f0 = 170 + syllable * 25 + 12 * Math.sin(2 * Math.PI * 3 * t);
+		let value = 0;
+		for (let harmonic = 1; harmonic <= 8; harmonic += 1) {
+			value += (1 / harmonic) * Math.sin(2 * Math.PI * f0 * harmonic * t);
+		}
+		value += 0.7 * Math.sin(2 * Math.PI * (syllable === 0 ? 700 : 500) * t) * Math.exp(-2 * local);
+		value += 0.5 * Math.sin(2 * Math.PI * (syllable === 0 ? 1200 : 1800) * t) * Math.exp(-3 * local);
+		value += 0.3 * rand();
+		buffer.writeInt16LE(Math.round(Math.max(-1, Math.min(1, value * envelope * 0.28)) * 32767), 44 + i * 2);
+	}
 	return buffer;
 }
 

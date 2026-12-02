@@ -21,10 +21,19 @@
  *   ② hook recognize 返回「小凤」，走真实 `onSegmentReady()`，
  *      断言 `onFinal → handleFinal → standby>active:wake` 接线完好；
  *   ③ 不 hook，跑真实 recognize，抓 `/asr/local` 响应，断言
- *      `mode=direct`（V2.4.3 短音频直推）且真的发过请求。
+ *      「短音频真的跑过 decode（segments>=1）」且真的发过请求。
  *
- * 与 `probe:wake-asr`（HTTP 层，断言后端出文本）互补：那个验后端，
- * 这个验「后端出了文本之后，前端接得上」。
+ * ## V2.4.6：③ 层曾靠幻觉假绿，已修正
+ *
+ * ③ 层送进后端的 blob 是 Chrome fake device 录的**固定蜂鸣**（非语音）——
+ * `MediaRecorder(this.stream)` 录原始麦克风流，hook `AnalyserNode` 改不了
+ * 录音内容。旧 worker 会对它幻觉出「。」「嗯。」，于是老断言
+ * `text !== ""` / `mode=direct` 全绿，证明的却是「后端会幻觉」而非
+ * 「唤醒词能识别」。文本闸上线后幻觉被过滤，老断言如实变红。
+ *
+ * 现在 ③ 层只钉链路事实：decode 真的执行、返回结构完整、非语音不产生
+ * 幻觉转录。**真唤醒词「有文本」由 `smoke-wake-asr-http.mjs` 用类语音
+ * WAV 验证**（HTTP 层），与本探针的 ①② 客户端接线断言互补。
  */
 import { spawn } from "node:child_process";
 import { readFileSync, mkdtempSync, rmSync } from "node:fs";
@@ -250,10 +259,30 @@ try {
 	check("onSegmentReady 无异常", out.chain?.error === null, String(out.chain?.error));
 
 	const local = (out.backend?.calls ?? []).find((c) => String(c.url).includes("/asr/local"));
+	const body = String(local?.body ?? "");
+	let parsed = {};
+	try { parsed = JSON.parse(body); } catch { /* 截断/非 JSON 时下面的断言会如实报红 */ }
 	check("真实 recognize 调用了 /asr/local", local !== undefined, JSON.stringify(out.backend?.calls));
 	check("/asr/local 返回 200", Number(local?.status) === 200, String(local?.status));
-	check("短音频走直推 decode（mode=direct）", String(local?.body ?? "").includes('"mode":"direct"'), String(local?.body));
-	check("后端不再静默返回空文本", !String(local?.body ?? "").includes('"text":""'), String(local?.body));
+
+	/**
+	 * V2.4.6 断言修正：不再要求 `mode=direct` / `text !== ""`。
+	 *
+	 * 这一层送进后端的 blob 是 **Chrome fake device 录的固定蜂鸣**（非语音）：
+	 * `MediaRecorder(this.stream)` 录的是原始麦克风流，hook `AnalyserNode`
+	 * 只能控制 VAD 切段、改不了录音内容。旧 worker 会对这段蜂鸣幻觉出
+	 * 「。」「嗯。」，于是老断言 `text !== ""` 竟然是绿的 —— 那证明的是
+	 * 「后端会幻觉」，不是「唤醒词能被识别」，属于假绿。
+	 *
+	 * 真唤醒词的「有文本」由 `smoke-wake-asr-http.mjs` 用类语音 WAV 验证。
+	 * 这里只钉住三件链路事实：真的跑过 decode（V2.4.3 核心：短音频没被
+	 * Silero VAD 二次切句吞掉）、返回结构完整、非语音不产生幻觉转录。
+	 * 文本闸生效后 `mode` 会是 `silence-gate`，但 `segments>=1` 说明 decode
+	 * 确实执行了 —— 它是在 decode **之后**才拦的。
+	 */
+	check("短音频真的跑过 decode（segments>=1）", Number(parsed.segments) >= 1, body);
+	check("后端返回结构完整（ok/text/via/engine）", parsed.ok === true && typeof parsed.text === "string" && parsed.via === "local", body);
+	check("非语音片段不产生幻觉转录（text 为空）", parsed.text === "", body);
 
 	const pluginErrors = consoleErrors.filter((e) => !/deepseek-account|SyntaxError/.test(e));
 	check("无插件相关 JS 异常", pluginErrors.length === 0, JSON.stringify(pluginErrors.slice(0, 3)));
