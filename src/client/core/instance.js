@@ -292,6 +292,29 @@ export function setController(controller) {
 			/** 设置面板开关的透传（真机验证"关掉后休眠真关麦"）。 */
 			setKeepWakeWord: (value) => controller.setKeepWakeWord(value),
 			/**
+			 * V2.4.7 唤醒应答诊断面（真机断言"喊完到底出没出声"）。
+			 *
+			 * 为什么必须有：本次报障的症状是「界面有字、耳朵没声」。只看
+			 * `snapshot()` / `trace()` 都证明不了"播报器被调过" ——
+			 * `speaker.speak()` 是异步的、还可能静默失败（无
+			 * `speechSynthesis`、系统 TTS 被占用、音量归零）。把应答流水
+			 * 摊开之后，三种完全不同的故障可以一步区分：
+			 *   - 流水为空          → 唤醒分支压根没进（接线问题）；
+			 *   - `action:"deduped"` → 进了但被去重吃掉（去重窗口太宽）；
+			 *   - `action:"disabled"` → 用户把开关关了（配置问题）；
+			 *   - `action:"error"`  → 播报器抛错（环境问题，带 message）。
+			 * 只有 `action:"spoken"` 才是"真的调了播报器并正常返回"。
+			 *
+			 * ⚠️ 名字必须避开 `wake`（动作钩子），见上面 `wakeInfo` 的说明。
+			 */
+			wakeAck: () => ({
+				log: controller.wakeAckLog.slice(),
+				lastAt: controller.lastWakeAckAt,
+				speaking: controller.wakeAckSpeaking === true,
+				enabled: controller.config?.wake?.ackEnabled !== false,
+				ackText: controller.config?.wake?.ackText ?? null,
+			}),
+			/**
 			 * 识别流水（V2.4.4）：每段音频的字节数/耗时/原文/是否丢弃/是否命中。
 			 *
 			 * 为什么必须有：待机态不显示识别结果，"唤不醒"在界面上永远只有

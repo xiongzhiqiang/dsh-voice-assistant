@@ -1,6 +1,6 @@
 {
 	"name": "dsh-voice-assistant",
-	"version": "2.4.6",
+	"version": "2.4.7",
 	"description": "「小凤」always-on voice assistant for DeepSeek Harness: wake-word standby, speech transcription with LLM polish, voice-driven multi-turn session dialogue, spoken replies, and a 60s idle-sleep cycle that wakes on a chime or an incoming agent message.",
 	"type": "module",
 	"main": "index.js",
@@ -78,6 +78,7 @@
 		"probe:engine-swap": "node tools/cdp-engine-swap-probe.mjs",
 		"probe:stop-duration": "node tools/cdp-stop-duration-probe.mjs",
 		"probe:silence": "node tools/cdp-silence-probe.mjs",
-		"probe:noise-gate": "node tools/cdp-noise-gate-probe.mjs"
+		"probe:noise-gate": "node tools/cdp-noise-gate-probe.mjs",
+		"probe:wake-ack": "node tools/cdp-wake-ack-probe.mjs"
 	}
 }

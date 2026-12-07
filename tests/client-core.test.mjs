@@ -1009,6 +1009,137 @@ await (async () => {
 	}
 })();
 
+// ── V2.4.7 唤醒应答：喊到唤醒词后必须**出声**回应 ──────────────────────
+//
+// 报障：「"hi，小凤"唤醒后，语音助手只在语音球面板上打字"我在，请说"，
+// 没有播报语音。」
+//
+// 根因：唤醒分支自 V1.0 起只 `notice()`（界面文字）+ `chime()`（提示音），
+// **从不调 `speaker.speak()`**。属能力缺失，不是回归。
+//
+// ## 这条回归必须钉住什么
+//
+// 只断言"状态变成 active"是**假绿** —— 状态迁移本来就已经是对的，
+// 坏的只是"没有出声"这一步。所以必须直接断言**播报器被调用了、且文本
+// 等于应答文案**。这与本项目最贵的一课同源：注入式的断言再全，
+// 也证明不了那条真实链路被接上。
+await (async () => {
+	const { VoiceController } = await import("../src/client/core/controller.js");
+
+	/**
+	 * 造一个能跑唤醒分支的控制器（真实 `VoiceController`，替身只包住 IO）。
+	 *
+	 * 为什么状态要**直接摆成 standby**：Node 里没有 Web Speech，
+	 * `pickEngineName()` 返回 `"none"`，`start()` 会提前返回、状态机压根不启动。
+	 * 这里要测的是 `handleFinal` 的唤醒分支有没有**出声**，
+	 * 不是状态机能不能启动（那有专门的状态机测试）。
+	 */
+	const makeWakeController = (wakeConfig = {}) => {
+		const notices = [];
+		const spoken = [];
+		const transitions = [];
+		const ctx = { get: () => undefined, on: () => () => {}, effect: () => () => {} };
+		const controller = new VoiceController({
+			ctx,
+			config: {
+				wake: {
+					word: "小凤",
+					aliases: ["小风"],
+					inlineCommand: true,
+					ackEnabled: true,
+					ackText: "嗯，我在，您请说。",
+					...wakeConfig,
+				},
+				asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
+				tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1" },
+				answers: { questionTimeoutMs: 60000, chime: false, repeatOnce: false },
+				turn: { silenceMs: 10000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false },
+				sleep: { idleTimeoutMs: 60000, keepWakeWord: false, chime: false },
+				ui: {},
+				agent: { enabled: false, sessionId: "", steer: false },
+				session: { mode: "dedicated" },
+			},
+		});
+		// 替身只包住 IO：播报与提示。被测的是"控制器选了哪条路径"。
+		controller.speaker = { speak: async (text) => { spoken.push(String(text)); return { spoken: true, reason: "stub" }; }, cancel: () => {} };
+		controller.notice = (message, kind) => notices.push([message, kind]);
+		// 记迁移而不是只看终态：①"应答期间不关麦"这条判据必须看**过程中**
+		// 有没有经过 `speaking`（终态同样是 `active`，光看终态看不出来）。
+		controller.machine.subscribe((to, from, event) => transitions.push(`${from}>${to}:${event}`));
+		controller.machine.state = STATES.STANDBY;
+		return { controller, notices, spoken, transitions };
+	};
+
+	// ① 待机喊唤醒词 → 真的出声，且文本 = 配置里的应答文案。
+	{
+		const { controller, notices, spoken, transitions } = makeWakeController();
+		await controller.handleFinal("小凤");
+		check("唤醒应答：状态进入「正在听」", controller.machine.get(), STATES.ACTIVE);
+		check("唤醒应答：确实调了播报器（这是本次修复的核心）", spoken, ["嗯，我在，您请说。"]);
+		check("唤醒应答：界面提示与朗读同一句（看到的等于听到的）", notices.at(-1)?.[0], "嗯，我在，您请说。");
+		// 关麦与否是本次最关键的取舍：应答期间**不能**进 `speaking`
+		// （那会关麦，把用户紧接着说的那半句吞掉）。终态同样是 `active`，
+		// 所以必须从**迁移轨迹**里判 —— 只看终态完全看不出来。
+		check("唤醒应答：迁移轨迹只有 standby>active:wake（没经过 speaking）", transitions, ["standby>active:wake"]);
+		// 应答文案必须登记进回声防线，否则被外放录回来会当成新指令。
+		check("唤醒应答：文案已登记进回声防线", controller.echoGuard.inspect().tracked > 0, true);
+		controller.dispose();
+	}
+
+	// ② 负向对照：关掉开关就**不出声**，但界面提示仍在。
+	//
+	// 这条是"断言确实在检查那个关系"的证明 —— 若实现里压根没接线，
+	// ①也会因为别的原因（例如提示文本恰好一致）而假绿。
+	{
+		const { controller, notices, spoken } = makeWakeController({ ackEnabled: false });
+		await controller.handleFinal("小凤");
+		check("关掉应答：不出声", spoken, []);
+		check("关掉应答：界面提示仍在（退回旧行为）", notices.at(-1)?.[0], "嗯，我在，您请说。");
+		check("关掉应答：仍能唤醒", controller.machine.get(), STATES.ACTIVE);
+		controller.dispose();
+	}
+
+	// ③ 自定义文案必须被真的念出来（防止文案只在配置里生效、播报仍写死）。
+	{
+		const { controller, spoken } = makeWakeController({ ackText: "在的，请讲。" });
+		await controller.handleFinal("小凤");
+		check("自定义应答文案被真的念出来", spoken, ["在的，请讲。"]);
+		controller.dispose();
+	}
+
+	// ④ 负向对照：**唤醒词后面带指令时不出声应答**。
+	//
+	// 用户已经说出来了，再念一句「我在，请说」只会挡在他自己的指令前面
+	// （应答期间不关麦，但尾音会掩盖他同时说出的字）。
+	{
+		const { controller, spoken } = makeWakeController();
+		await controller.handleFinal("小凤，帮我打开项目文件夹");
+		check("带指令唤醒：不出声应答", spoken, []);
+		check("带指令唤醒：片段进了轮次门槛（指令没丢）", controller.turnGate.text, "帮我打开项目文件夹");
+		check("带指令唤醒：仍进入「正在听」", controller.machine.get(), STATES.ACTIVE);
+		controller.dispose();
+	}
+
+	// ⑤ 负向对照：**不是唤醒词就不该出声**（防止把日常说话也当成唤醒）。
+	{
+		const { controller, spoken } = makeWakeController();
+		await controller.handleFinal("今天天气怎么样");
+		check("非唤醒词：不出声", spoken, []);
+		check("非唤醒词：状态保持待机", controller.machine.get(), STATES.STANDBY);
+		controller.dispose();
+	}
+
+	// ⑥ 同一句唤醒被重复判定（VAD 把「小凤」切成两段 / 流式引擎中间+最终
+	//    结果各命中一次）时，只应答**一次** —— 否则用户会听到两遍。
+	{
+		const { controller, spoken } = makeWakeController({ ackEnabled: true });
+		await controller.handleFinal("小凤"); // 第一段
+		await controller.handleFinal("小凤"); // 重复判定（ACTIVE 分支）
+		check("重复判定同一句唤醒：只应答一次", spoken.length, 1);
+		controller.dispose();
+	}
+})();
+
 // ── 浏览器识别连不上服务（`network`）必须**如实说、别刷屏、能换路** ──────
 //
 // ## 这条回归钉的是什么
