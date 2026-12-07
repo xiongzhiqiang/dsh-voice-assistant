@@ -294,6 +294,7 @@ npm run probe:engine-swap   # 真浏览器：待机中换引擎后仍是唤醒�
 npm run probe:stop-duration # 真浏览器：停止时长切档/刷新保留/跟随配置（V2.4.5）
 npm run probe:silence       # 真浏览器：恒定底噪 18s 不产生任何 /asr/local 请求（V2.4.6）
 npm run probe:noise-gate    # 真浏览器：起伏噪声打了请求也不出转录文本（V2.4.6）
+npm run probe:wake-ack      # 真浏览器：喊唤醒词真的调了播报器、界面与语音同句、去重（V2.4.7）
 npm run probe:wake-asr      # 真机：短音频后端真的出文本（mode=direct），噪声走 silence-gate
 npm run probe:expert-cmd    # 语音专家命令
 npm run probe:session-cmd -- "<带 token 的 URL>"   # 语音会话命令
@@ -305,7 +306,7 @@ npm run probe:session-cmd -- "<带 token 的 URL>"   # 语音会话命令
 # 1) 取 token（按 mtime 取最新日志里的 token）
 # 2) GET /?token=xxx → 303 + Set-Cookie
 # 3) 带 cookie 访问：/plugins/dsh-voice-assistant/api/health
-#    期望：HTTP 200、version=2.4.6、ok=true、problems=[]、asrLocal.native 两项为 true
+#    期望：HTTP 200、version=2.4.7、ok=true、problems=[]、asrLocal.native 两项为 true
 ```
 
 ---
@@ -404,9 +405,36 @@ asr:
 
 ## 9. 版本
 
-`2.4.6` · MIT License · 详细变更与历史踩坑见 [README.md](./README.md)。
+`2.4.7` · MIT License · 详细变更与历史踩坑见 [README.md](./README.md)。
 
-V2.4.6（本版）修「**没有声音也一直在转录**」（噪音幻觉），两层堵：
+V2.4.7（本版）修「**喊了唤醒词，只在语音球上打字「我在，请说」，不出声**」，
+并顺手补掉 V2.4.6 文本闸的一处漏网：
+
+1. **根因是能力缺失，不是回归**：`handleFinal()` 的唤醒分支（待机、休眠两条）
+   从 V1.0 起只调 `notice()` 打一行界面文字 + `chime("wake")` 响一下提示音，
+   整条链路从未调用 `speaker.speak()`。
+2. **修法**：新增 `wakeAck()` 作为唤醒应答的唯一出口 —— 先 `notice()` 显示，
+   再把应答文本登记进 `echoGuard`，最后 `speaker.speak(ack)` 念出来。文案取
+   `wake.ackText`（默认「嗯，我在，您请说。」），开关 `wake.ackEnabled`
+   （默认开）。
+3. **三处配套**：① **去重** —— 同一句唤醒可能被切成两段或被流式引擎判两次，
+   `WAKE_ACK_DEDUPE_MS`（3 秒）内只应答一次；② **抢话打断** —— 用户抢先开口时
+   `pushFragment()` 立刻 `speaker.cancel()`，不把没念完的应答拖下去；
+   ③ **回声登记** —— 应答文本进 `echoGuard`，避免下一段识别到的自回声被当成
+   用户指令（`MIN_ECHO_LENGTH` 是 4，所以默认文案 6 字够用）。
+4. **关键取舍：应答不进「播报中」状态**。进了会触发既有的「播报时关麦」，而
+   唤醒短档只需 300ms 静音就收尾，`「小凤，帮我打开项目文件夹」`会被切成两段，
+   后半句（真指令）正好落进应答期被吞掉。所以应答**保持开麦**，自回声交给
+   文本级 `echoGuard` + 声学级 `echoCancellation: true` 两道既有防线。
+5. **英文幻觉补堵**：真机探针喂 fake device 蜂鸣时 SenseVoice 幻觉出英文
+   **「The.」** —— 归一化后 3 个字母，V2.4.6 的「实义字符 ≥ 2」判据直接放行。
+   文本闸补一条「不含汉字时至少 4 个字符」，专挡 `The.` / `you` / `yes` / `OK`
+   这类短功能词幻觉；带汉字的正常输入（含中英混说）不受影响。
+
+**升级后需要硬刷新浏览器**；若从 V2.4.6 或更早升级，宿主侧也改了
+（`lib/asr/speech-gate.js`、`lib/config.js`），**需一并重启 DSH**。
+
+V2.4.6 修「**没有声音也一直在转录**」（噪音幻觉），两层堵：
 
 1. **客户端出站闸**（`core/engines/http.js`）：一段录完先看段内能量统计，
    要求 `speechFrames ≥ 2` 且 `max/min ≥ 1.6`（有音节起伏）才发识别请求；
@@ -419,7 +447,7 @@ V2.4.6（本版）修「**没有声音也一直在转录**」（噪音幻觉）�
 实测旧行为：纯静音→「没。」、440Hz 正弦→「我。」、白噪声→「嗯。」、调幅噪声→「嗯。」、
 低通风声→「。」——这些现在全部被拦。**信号特征分不开纯音与真语音，文本闸才是兜底**。
 
-**升级后需要重启 DSH + 硬刷新浏览器**（宿主与客户端都改了）。
+**从 V2.4.5 升到 V2.4.6 需要重启 DSH + 硬刷新浏览器**（宿主与客户端都改了）。
 
 V2.4.5 在 V2.4.4 基线上只做两件事：
 

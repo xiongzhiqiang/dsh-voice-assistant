@@ -44,7 +44,16 @@
  *    （例如已进入 thinking）之后才到达；用 `epoch` 计数丢弃跨代结果，
  *    否则会出现"上一句被当成新指令又发一遍"。
  */
-import { EVENTS, STATES, STATE_LABEL, WAKE_GRACE_MS, ECHO_GUARD_MS, SILENCE_SUBMIT_MS } from "./constants.js";
+import {
+	EVENTS,
+	STATES,
+	STATE_LABEL,
+	WAKE_GRACE_MS,
+	WAKE_ACK_DEDUPE_MS,
+	WAKE_ACK_FALLBACK,
+	ECHO_GUARD_MS,
+	SILENCE_SUBMIT_MS,
+} from "./constants.js";
 import { VoiceMachine } from "./machine.js";
 import { findWake } from "./wakeword.js";
 import { Speaker } from "./tts.js";
@@ -421,6 +430,33 @@ export class VoiceController {
 		 * 来判断 —— 那个字段在上一轮结束时不清理，会把新唤醒误判成对话中途。
 		 */
 		this.awaitingFirstUtterance = false;
+		/**
+		 * 上一次「唤醒应答」出声的时刻（V2.4.7，毫秒时间戳；0 = 还没念过）。
+		 *
+		 * 用来吃掉**同一句唤醒的重复判定**：内置 ASR 的 VAD 可能把「小凤」
+		 * 切成两段（两段都识别出唤醒词），流式引擎的中间结果与最终结果也各
+		 * 命中一次。不去重的话用户会听到**两遍**应答，像助手卡在重复自己。
+		 */
+		this.lastWakeAckAt = 0;
+		/** 唤醒应答是否正在念（用户抢先说话时要把它掐掉，V2.4.7）。 */
+		this.wakeAckSpeaking = false;
+		/**
+		 * 唤醒应答流水（V2.4.7，只读诊断线，最多 20 条）。
+		 *
+		 * 为什么必须有：本次报障的表现是「界面有字、耳朵没声」—— 而
+		 * `speaker.speak()` 是**异步且可能静默失败**的（无 `speechSynthesis`、
+		 * 系统 TTS 被占用、音量归零），只看界面永远区分不出
+		 * 「没调播报器」「调了但被去重吃掉」「调了但抛错」。真机探针靠这条
+		 * 断言"确实走到了播报器"，而不是"状态看起来对"。
+		 *
+		 * 每条：`{ at, ack, action }`，`action` ∈
+		 *   - `spoken`：真的调了 `speaker.speak()` 并正常返回；
+		 *   - `deduped`：距上次应答不足 `WAKE_ACK_DEDUPE_MS`，跳过；
+		 *   - `disabled`：`wake.ackEnabled=false`，只留界面提示；
+		 *   - `off`：用户已停用语音；
+		 *   - `error`：播报器抛错（带 `message`）。
+		 */
+		this.wakeAckLog = [];
 		/** 最近几次错误的调用来源（排障"念出来了却又报错"这种矛盾态）。 */
 		this.failLog = [];
 		/**
@@ -1329,8 +1365,10 @@ export class VoiceController {
 			this.chime("wake");
 			this.machine.send(EVENTS.WAKE);
 			// 唤醒词后面带的内容同样进轮次门槛：用户可能还要接着说。
+			// 带了内容就**不出声应答** —— 用户已经说出来了，再念「我在，请说」
+			// 只会挡在他自己的指令前面（应答期间关麦，下一段还会被吞掉）。
 			if (hit.rest !== "") this.pushFragment(hit.rest);
-			else this.notice(`我在，请说。`, "info");
+			else void this.wakeAck();
 			return;
 		}
 
@@ -1340,7 +1378,8 @@ export class VoiceController {
 			const hit = findWake(content, { ...this.wakeOptions(), inline: true });
 			const fragment = (hit.hit ? hit.rest : content).trim();
 			if (fragment === "") {
-				this.notice("我在，请说。", "info");
+				// 已唤醒时又单独喊了一次唤醒词：同样出声应答（V2.4.7）。
+				void this.wakeAck();
 				return;
 			}
 			this.pushFragment(fragment);
@@ -1375,6 +1414,13 @@ export class VoiceController {
 	 * @param fragment - 片段文本。
 	 */
 	pushFragment(fragment) {
+		// 用户已经说出来了：把还没念完的唤醒应答掐掉。
+		// 应答只有几秒，但它**和用户的指令在抢同一段时间** ——
+		// 不掐的话，「小凤」之后紧接的那半句会在应答的尾音里被掩盖。
+		if (this.wakeAckSpeaking) {
+			this.wakeAckSpeaking = false;
+			this.speaker.cancel();
+		}
 		if (!this.turnGate.push(fragment)) return;
 		this.awaitingFirstUtterance = false;
 		// 先 push 再 armIdle：`armIdle` 要按"本轮在攒"抬高下限，
@@ -1439,6 +1485,74 @@ export class VoiceController {
 			inline: this.config.wake.inlineCommand,
 			fuzzy: status === STATES.STANDBY || status === STATES.SLEEPING,
 		};
+	}
+
+	/**
+	 * 唤醒应答（V2.4.7）：喊到唤醒词后**出声**回一句。
+	 *
+	 * ## 为什么以前只有界面文字
+	 *
+	 * 唤醒分支自 V1.0 起只调 `notice()`（界面提示）与 `chime()`（提示音），
+	 * **从不走 `speaker.speak()`**。于是用户听到的只有一声"叮咚"，界面上写着
+	 * 「我在，请说」—— 而语音场景里**界面文字等于没说**（用户不看屏幕）。
+	 * 这不是回归，是一处能力缺失：能用耳朵确认"它听到了"才是语音助手的
+	 * 基本反馈。修复就是把应答真正接到播报器上。
+	 *
+	 * ## 为什么不进 `SPEAKING`（本次最关键的取舍）
+	 *
+	 * 走 `SPEAKING` 会在应答期间关麦（"播报时关麦"那条约束），但唤醒应答
+	 * 之后**紧接着**就该是用户的指令：内置 ASR 的唤醒短档只要求 300ms 静默
+	 * 就收尾，所以「小凤，帮我打开…」很容易被切成两段，而第二段（用户的
+	 * 真正指令）正好落在应答期间 —— 关麦就等于**把用户刚说的话吞掉**，
+	 * 比"没有应答"严重得多。
+	 *
+	 * 所以这里保持麦克风开着，改由**两道既有防线**挡住自回声：
+	 *   1. `echoGuard.remember(ack)`：文本级防线（应答 6 字，够得到 4 字下限）；
+	 *   2. 麦克风采流本身带 `echoCancellation: true`（见 `engines/http.js`）。
+	 * 若用户抢先说话，`pushFragment()` 会取消还没念完的应答（打断取向）。
+	 *
+	 * 与 `handleTurnEnd` 的播报同一条纪律：**记在前、念在后** —— 记晚了，
+	 * 被录回来的那句就永远补不上（播报被打断时更是如此）。
+	 */
+	async wakeAck() {
+		const raw = this.config.wake?.ackText;
+		const ack = typeof raw === "string" && raw.trim() !== "" ? raw.trim() : WAKE_ACK_FALLBACK;
+		// 界面提示始终保留：应答被关掉（`ackEnabled:false`）时它就是唯一反馈。
+		this.notice(ack, "info");
+		const record = (action, extra) => {
+			this.wakeAckLog.push({ at: Date.now(), ack, action, ...(extra ?? {}) });
+			if (this.wakeAckLog.length > 20) this.wakeAckLog.shift();
+		};
+		if (this.config.wake?.ackEnabled === false) {
+			record("disabled");
+			return;
+		}
+		// 用户已停用语音（应答是异步的，中间可能被停掉）就不该突然开口。
+		if (this.machine.get() === STATES.OFF) {
+			record("off");
+			return;
+		}
+		const now = Date.now();
+		// 同一句唤醒可能被判两次（VAD 把「小凤」切成两段、流式引擎的中间结果
+		// 与最终结果各命中一次）。不去重就会听到**两遍**应答。
+		if (now - this.lastWakeAckAt < WAKE_ACK_DEDUPE_MS) {
+			record("deduped");
+			return;
+		}
+		this.lastWakeAckAt = now;
+		this.echoGuard.remember(ack);
+		this.wakeAckSpeaking = true;
+		try {
+			await this.speaker.speak(ack);
+			record("spoken");
+		} catch (error) {
+			// 播报器不可用（无 speechSynthesis、上游 TTS 挂掉）不该拖垮唤醒链路 ——
+			// 界面提示与之前的提示音已经给过反馈。
+			record("error", { message: error?.message ?? String(error) });
+			warn("唤醒应答播报失败", error?.message ?? error);
+		} finally {
+			this.wakeAckSpeaking = false;
+		}
 	}
 
 	/** 休眠时是否保持唤醒词监听（默认 true，见 config / wake-preference）。 */

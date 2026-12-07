@@ -247,10 +247,28 @@ console.log("── 文本闸：幻觉文本与有效指令 ──");
 for (const t of ["。", "嗯。", "我。", "没。", "呃。", "", "  ", "…", "、", "！"]) {
 	check(`幻觉「${t}」被拒`, hasMeaningfulText(t), false);
 }
-for (const t of ["小凤", "打开D盘", "帮我写一份报告", "OK", "1+1", "你好"]) {
+/**
+ * V2.4.7：英文幻觉家族。
+ *
+ * 真机探针喂 fake device 蜂鸣时 SenseVoice 幻觉出 **「The.」** ——
+ * 归一化 3 字母，旧的「实义字符 >= 2」判据直接放行，于是
+ * `cdp-wake-chain-probe.mjs` 的「非语音片段不产生幻觉转录」如实变红。
+ * 修法是补一条「不含汉字时至少 LATIN_MIN_CHARS 个字符」。
+ *
+ * 代价是**显式接受**的：本产品是中文语音助手，正常指令必带汉字；
+ * 而短数字答案（"1"、"2"）在 V2.4.6 就已被 `minChars >= 2` 拒掉，
+ * 这条规则没有引入新的能力损失。
+ */
+for (const t of ["The.", "you", "yes", "no", "OK", "oh", "uh", "and"]) {
+	check(`英文幻觉「${t}」被拒（V2.4.7）`, hasMeaningfulText(t), false);
+}
+for (const t of ["小凤", "打开D盘", "帮我写一份报告", "你好", "把 D 盘的文件整理一下", "Thank you very much"]) {
 	check(`有效「${t}」放行`, hasMeaningfulText(t), true);
 }
 check("最小字符数可配置", [hasMeaningfulText("小凤", 3), hasMeaningfulText("小凤", 2)], [false, true]);
+check("不含汉字的长度阈值可配置",
+	[hasMeaningfulText("The.", 2, 3), hasMeaningfulText("The.", 2, 4)],
+	[true, false]);
 
 console.log("── worker 集成：文本闸拦住信号闸漏过的真实链路噪声 ──");
 for (const t of ["。", "嗯。", "我。", "没。"]) {

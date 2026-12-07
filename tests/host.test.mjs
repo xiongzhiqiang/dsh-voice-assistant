@@ -124,6 +124,33 @@ check("下发配置包含轮次判据", clientTurn.silenceMs, 20000);
 check("下发配置包含回声开关", clientTurn.echoGuard, true);
 check("下发配置包含硬上限", clientTurn.maxTurnMs, 300000);
 
+// ── V2.4.7 唤醒应答（喊到唤醒词后出声回一句）──────────────────────────
+//
+// 报障原文：「"hi，小凤"唤醒后，语音助手只在语音球面板上打字"我在，请说"，
+// 没有播报语音。」根因是唤醒分支自 V1.0 起只 `notice()` + 提示音，
+// **从不走 `speaker.speak()`** —— 属能力缺失。
+//
+// 这里钉**配置面**（归一化 + 下发 + 应急开关）；"客户端真的调了 speak"
+// 由 `tests/client-core.test.mjs` 的唤醒应答回归钉住（两层各测各的）。
+const wakeDefault = normalizeConfig({}).wake;
+check("唤醒应答默认开", wakeDefault.ackEnabled, true);
+check("唤醒应答文案有默认值", wakeDefault.ackText, "嗯，我在，您请说。");
+// 只认真正的布尔：`"false"` 是常见的手写错误，不该被当成"要关掉"。
+check("字符串 false 不算假（只认真布尔）", normalizeConfig({ wake: { ackEnabled: "false" } }).wake.ackEnabled, true);
+check("可显式关闭（给不想被吵到的用户留退路）", normalizeConfig({ wake: { ackEnabled: false } }).wake.ackEnabled, false);
+check("应答文案可自定义", normalizeConfig({ wake: { ackText: " 我在呢 " } }).wake.ackText, "我在呢");
+check("应答文案留空白时回落默认（不能念空）", normalizeConfig({ wake: { ackText: "   " } }).wake.ackText, "嗯，我在，您请说。");
+check("应答文案非字符串时回落默认", normalizeConfig({ wake: { ackText: 42 } }).wake.ackText, "嗯，我在，您请说。");
+
+// 下发面：客户端要拿这两项才能决定"出声不出声、念哪句"。
+const clientWake = clientConfig(normalizeConfig({ wake: { ackEnabled: false, ackText: "甲" } })).wake;
+check("下发配置带上应答开关", clientWake.ackEnabled, false);
+check("下发配置带上应答文案", clientWake.ackText, "甲");
+check("下发配置仍带唤醒词与别名", [clientWake.word, clientWake.aliases.length], ["小凤", 5]);
+// 「看到的」必须等于「听到的」：界面提示与朗读共用同一句文案，
+// 两处各写一份必然漂移（改文案时漏一处，用户看到和听到的就不一样）。
+check("应答文案长度够到回声防线下限（4 字）", wakeDefault.ackText.replace(/[^\p{Script=Han}a-z0-9]/giu, "").length >= 4, true);
+
 // ── 需求①：可见性标注 + 全局记忆 ──────────────────────────────────────
 //
 // 需求原文是"把常驻会话隐藏"。DSH 里没有安全的隐藏机制（归档会让助手哑掉、

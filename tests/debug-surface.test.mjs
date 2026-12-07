@@ -31,7 +31,10 @@ function stub() {
 	let woken = 0;
 	const controller = {
 		machine,
-		config: { wake: { word: "小凤", aliases: ["小风", "晓凤"], inlineCommand: true }, sleep: { keepWakeWord: true } },
+		config: {
+			wake: { word: "小凤", aliases: ["小风", "晓凤"], inlineCommand: true, ackEnabled: true, ackText: "嗯，我在，您请说。" },
+			sleep: { keepWakeWord: true },
+		},
 		engine: { profile: { onset: 2, hangover: 6, minBlobBytes: 600 }, wanted: true, setWakeMode() {} },
 		turnGate: { inspect: () => null },
 		echoGuard: { inspect: () => null, remember() {} },
@@ -57,6 +60,9 @@ function stub() {
 		get earsAvailable() { return true; },
 		get earsVia() { return "local"; },
 		get lastAnswerAttempt() { return null; },
+		get wakeAckLog() { return [{ at: 1, ack: "嗯，我在，您请说。", action: "spoken" }]; },
+		get lastWakeAckAt() { return 1; },
+		get wakeAckSpeaking() { return false; },
 	};
 	return { controller, woken: () => woken };
 }
@@ -91,8 +97,17 @@ try {
 	check("诊断面报出停止时长三值", [stop.effectiveMs, stop.preferenceMs, stop.baseMs], [3000, null, 3000]);
 	check("setStopDuration 走真实 setter", debug.setStopDuration("5000"), 5000);
 
+	// V2.4.7 唤醒应答诊断面：同样是"诊断用对象"，不能覆盖任何动作钩子。
+	const ack = debug.wakeAck();
+	check("wakeAck 是诊断钩子（对象）", typeof ack, "object");
+	check("wakeAck 与动作钩子 wake 不同名", debug.wakeAck === debug.wake, false);
+	check("诊断面报出应答开关", ack.enabled, true);
+	check("诊断面报出应答文案", ack.ackText, "嗯，我在，您请说。");
+	check("诊断面报出应答流水", ack.log?.[0]?.action, "spoken");
+	check("诊断面未在念", ack.speaking, false);
+
 	// 既有脚本还会用到这些动作钩子，一并钉住别被后续新增字段覆盖。
-	for (const key of ["feed", "ask", "snapshot", "trace", "forceState", "submit", "turnEnd", "setStopDuration"]) {
+	for (const key of ["feed", "ask", "snapshot", "trace", "forceState", "submit", "turnEnd", "setStopDuration", "wake"]) {
 		check(`动作钩子 ${key} 仍是函数`, typeof debug[key], "function");
 	}
 } finally {
