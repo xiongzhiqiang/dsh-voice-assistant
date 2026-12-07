@@ -315,6 +315,50 @@ export function setController(controller) {
 				ackText: controller.config?.wake?.ackText ?? null,
 			}),
 			/**
+			 * V2.4.8 工单确认闸诊断面（真机断言"到底有没有拦住直接派单"）。
+			 *
+			 * ## 为什么必须有
+			 *
+			 * 工单链路的失败方向**全是静默的**，而每一种的修法都不同：
+			 *   - 流水为空               → 闸没生效（配置关了 / 接线漏了）；
+			 *   - 只有 `asked` 没有下文  → 用户没答 / 答了但没被认出来；
+			 *   - `superseded`           → 新指令把工单顶了（可能是设计如此，
+			 *                              也可能是判据把"确认"误判成"未明确"）；
+			 *   - `expired`              → 超时（也许时限太短）；
+			 *   - `dispatched` 但没派成  → 派单层的问题（看 `error` / 委托日志）。
+			 *
+			 * 只看界面（面板上那行工单文字）区分不出这些 —— 工单从面板上
+			 * 消失的时候，是"确认了"还是"作废了"看起来完全一样。
+			 *
+			 * ⚠️ 名字避开 `ask` / `feed` / `submit` 这些**动作钩子**（见
+			 * `wakeInfo` 的长注释：曾因重名让 6 个脚本静默失效）。
+			 */
+			workOrder: () => ({
+				pending: controller.workOrderView(),
+				log: controller.workOrderLog.slice(),
+				enabled: controller.config?.confirm?.enabled !== false,
+				/**
+				 * `confirm` 配置块**是不是真的到了客户端**。
+				 *
+				 * ## 为什么必须单独有一条
+				 *
+				 * `enabled: config?.confirm?.enabled !== false` 在配置**整块缺失**
+				 * 时也返回 `true`（`undefined !== false` 成立）—— 也就是说
+				 * "闸开着"这个结论在"宿主压根没下发配置"时**照样成立**。
+				 * 真机探针因此拿到一条**假绿**：实际是 `readConfig()` 的合并
+				 * 白名单漏了 `confirm`，各项参数全是 `null`，而"开关默认开"
+				 * 那一条却始终是绿的（V2.4.8 实测如此）。
+				 *
+				 * `configured` 直接回答"配置块在不在"，把这条假绿堵掉。
+				 */
+				configured: controller.config?.confirm !== undefined && controller.config?.confirm !== null,
+				timeoutMs: controller.config?.confirm?.timeoutMs ?? null,
+				template: controller.config?.confirm?.template ?? null,
+				maxTaskChars: controller.config?.confirm?.maxTaskChars ?? null,
+				/** 是否正在念旁白（工单 / 作废回执）——"念了却没听见"要靠它区分。 */
+				asideSpeaking: controller.asideSpeaking === true,
+			}),
+			/**
 			 * 识别流水（V2.4.4）：每段音频的字节数/耗时/原文/是否丢弃/是否命中。
 			 *
 			 * 为什么必须有：待机态不显示识别结果，"唤不醒"在界面上永远只有

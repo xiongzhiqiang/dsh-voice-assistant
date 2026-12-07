@@ -33,6 +33,12 @@ const FALLBACK = {
 	// 轮次门槛：宿主缺失时也必须有一份可用默认值，否则客户端会以
 	// `undefined` 建 `TurnGate`（退化成内置默认，但界面显示会缺字段）。
 	turn: { silenceMs: 3000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false },
+	/**
+	 * V2.4.8 工单确认闸。默认与 `lib/config.js` 的 `normalizeConfig()` 对齐
+	 * （`enabled: true` / 20s / 60 字），宿主缺失时也应该先确认再派单 ——
+	 * 派单有副作用，"多问一句"永远比"派错一次"便宜。
+	 */
+	confirm: { enabled: true, timeoutMs: 20000, template: "", maxTaskChars: 60 },
 	ui: { position: "bottom-right", accent: "#2f6bff", showTranscript: true },
 	capabilities: { polishAvailable: false, asrHttpReady: false, ttsHttpReady: false, agentAvailable: false },
 };
@@ -71,6 +77,21 @@ export function readConfig() {
 			interactions: { ...base.interactions, ...(injected.interactions ?? {}) },
 			memory: { ...base.memory, ...(injected.memory ?? {}) },
 			turn: { ...base.turn, ...(injected.turn ?? {}) },
+			/**
+			 * V2.4.8 工单确认闸。
+			 *
+			 * ⚠️ 这一层**必须**在白名单里，否则宿主下发了也会被静默丢掉：
+			 * `readConfig()` 是**逐层合并**而非整体替换（这样宿主新增字段时
+			 * 旧客户端不会整块 `undefined` 崩掉），代价是**每加一个顶层配置块
+			 * 都要在这里挂一行**。漏挂的症状很隐蔽 —— `config.confirm` 是
+			 * `undefined`，而 `orderGateEnabled` 的判据是
+			 * `config.confirm?.enabled !== false`。`undefined !== false`
+			 * **成立**，于是"闸开着"碰巧是对的，功能看起来正常；
+			 * 但 `timeoutMs` / `template` / `maxTaskChars` 全部读不到
+			 * （调试面报 `null`），用户自定义的时限与文案**静默失效**。
+			 * 真机探针正是靠"时限读到 null"抓到它的。
+			 */
+			confirm: { ...base.confirm, ...(injected.confirm ?? {}) },
 			ui: { ...base.ui, ...(injected.ui ?? {}) },
 			capabilities: { ...base.capabilities, ...(injected.capabilities ?? {}) },
 		},

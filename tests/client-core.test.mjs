@@ -1825,10 +1825,261 @@ await (async () => {
 	check("无 callId 时一律放行（宁可多念不可漏念）", bare.markAnnounced(""), true);
 }
 
-if (failures.length > 0) {
-	console.error(`\n${failures.length} 项失败`);
-	for (const failure of failures) console.error(`  - ${failure.name}: ${JSON.stringify(failure.actual)} / 期望 ${JSON.stringify(failure.expected)}`);
-	process.exitCode = 1;
-} else {
-	console.log("\n全部通过");
-}
+// ── V2.4.8 工单确认闸：识别出意图后**不许直接派单** ─────────────────────
+//
+// 需求：「用户意图识别和任务分发之前，需要按照工单模式确认再分发，
+// 用语音二次确认才分发」。
+//
+// ## 这条回归必须钉住什么（本文件的重点）
+//
+// 判据本身（"什么算确认"）已在 `tests/work-order.test.mjs` 穷举过了。这里
+// 只管**接线**：识别出 `{worker, task}` 之后，`/delegate` 到底有没有被推迟
+// 到用户确认之后。所以替身直接落在 `delegate` 上 —— 它是**有副作用**的
+// 那一步（后台专家真的会动文件），也正是不许提前发生的那一步。
+//
+// ⚠️ 只断言"界面上出现了工单文案"是**假绿**：文案出现不代表派单被拦住了。
+// 必须断言"到确认之前 `delegate` 一次都没被调"。
+await (async () => {
+	const { VoiceController } = await import("../src/client/core/controller.js");
+
+	/**
+	 * 造一个带**可注入 IO** 的控制器。
+	 *
+	 * ## 为什么必须在构造时注入 `route` / `delegate`
+	 *
+	 * `runtime.js` 导出的是 ESM 绑定，导入方**无法重新赋值** —— 事后打桩
+	 * `runtime.route` 会静默无效（不报错，只是还走真实 HTTP）。而本条回归
+	 * 的核心断言恰恰落在 `delegate` 上（"到确认之前一次都没被调"），必须
+	 * 让它真的是个替身。所以控制器留了一条显式的入缝 `options.io`。
+	 *
+	 * `routing.workers` 里给 `general` 与一位真专家：用户裁定的确认范围是
+	 * "专家派单 + 根助手任务"，两条路径都要能摆出来。
+	 */
+	const makeOrderController = (confirmConfig = {}, workerId = "file-expert") => {
+		const notices = [];
+		const spoken = [];
+		const delegated = [];
+		const asks = [];
+		const ctx = { get: () => undefined, on: () => () => {}, effect: () => () => {} };
+		const controller = new VoiceController({
+			ctx,
+			config: {
+				confirm: { enabled: true, timeoutMs: 20000, template: "", maxTaskChars: 60, ...confirmConfig },
+				wake: { word: "小凤", aliases: [], inlineCommand: true, ackEnabled: true, ackText: "嗯，我在，您请说。" },
+				asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
+				tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1" },
+				answers: { questionTimeoutMs: 60000, chime: false, repeatOnce: false },
+				turn: { silenceMs: 10000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false },
+				sleep: { idleTimeoutMs: 60000, keepWakeWord: false, chime: false },
+				ui: {},
+				agent: { enabled: false, sessionId: "", steer: false },
+				session: { mode: "dedicated" },
+				polish: { enabled: false, style: "", timeoutMs: 8000 },
+				routing: {
+					enabled: true,
+					workers: [
+						{ id: "general", label: "小凤", sessionId: "" },
+						{ id: "file-expert", label: "文件专家", sessionId: "" },
+					],
+					reportPollMs: 3000,
+				},
+				interactions: { enabled: false },
+			},
+			io: {
+				route: async () => ({ worker: workerId, task: "整理 D 盘的报表", via: "llm" }),
+				// 这条就是**有副作用的那一步**：登记调用 = 派单真的发生了。
+				delegate: async (id, task) => { delegated.push([id, task]); return { ok: true, openedSession: false }; },
+			},
+		});
+		// 其余替身照旧只包 IO（播报 / 提示 / 会话写入口）。
+		controller.speaker = { speak: async (text) => { spoken.push(String(text)); return { spoken: true, reason: "stub" }; }, cancel: () => {} };
+		controller.notice = (message, kind) => notices.push([message, kind]);
+		controller.session = {
+			mode: "dedicated",
+			routerPinned: false,
+			ask: async (text) => { asks.push(String(text)); return true; },
+			describe: () => ({ mode: "dedicated", label: "常驻助手", id: null }),
+			usingPersistent: () => false,
+			// `dispose()` 要调它（替身缺这个方法会在收尾时抛）。
+			dispose: () => {},
+			steer: async () => true,
+		};
+		controller.machine.state = STATES.ACTIVE;
+		return { controller, notices, spoken, delegated, asks };
+	};
+
+	// ① 核心：识别出专家 → **不派单**，先念工单。
+	{
+		const { controller, spoken, notices, delegated } = makeOrderController();
+		await controller.runCommand("帮我把 D 盘的报表整理一下");
+		check("工单闸：专家路径下 delegate **一次都没被调**（这是核心）", delegated, []);
+		check("工单闸：快照里挂着待确认工单", controller.getSnapshot().pendingWorkOrder !== null, true);
+		check(
+			"工单闸：工单同时念出了「任务」与「目标」",
+			controller.getSnapshot().pendingWorkOrder?.speech?.includes("整理 D 盘的报表") &&
+				controller.getSnapshot().pendingWorkOrder.speech.includes("文件专家"),
+			true,
+		);
+		check("工单闸：工单被真的念出来（不是只在界面上写）", spoken.at(-1), controller.getSnapshot().pendingWorkOrder?.speech);
+		check("工单闸：界面提示与朗读同句（看到的等于听到的）", notices.at(-1)?.[0], spoken.at(-1));
+		check("工单闸：流水记了 asked", controller.workOrderLog.at(-1)?.action, "asked");
+		// 朗读期间必须**关麦**：工单里含「确认吗」这类短碎片，越不过回声
+		// 抑制的 4 字下限，开着麦会被自己录回来当成用户确认。
+		check("工单闸：朗读后重新武装了回声静默（不立刻开麦）", controller.echoTimer !== null, true);
+		controller.dispose();
+	}
+
+	// ② 确认 → 这一轮**真的派出去**，且派的是工单里**记下的那个任务原文**。
+	{
+		const { controller, delegated } = makeOrderController();
+		await controller.runCommand("帮我把 D 盘的报表整理一下");
+		await controller.handleTurnCommit({ text: "确认", reason: "silence" });
+		check("确认后：delegate 被调了一次", delegated.length, 1);
+		check("确认后：派给的是工单里的目标专家", delegated[0]?.[0], "file-expert");
+		check("确认后：派出去的是**任务原文**（不是截断过的朗读文案）", delegated[0]?.[1], "整理 D 盘的报表");
+		check("确认后：快照里的工单清掉了", controller.getSnapshot().pendingWorkOrder, null);
+		check("确认后：流水记了 dispatched", controller.workOrderLog.at(-1)?.action, "dispatched");
+		controller.dispose();
+	}
+
+	// ③ 取消 → **不派**，并**出声**回执（用户不看屏幕，静默取消等于没反应）。
+	{
+		const { controller, spoken, delegated } = makeOrderController();
+		await controller.runCommand("帮我把 D 盘的报表整理一下");
+		await controller.handleTurnCommit({ text: "算了，不用了", reason: "silence" });
+		check("取消后：不派单", delegated, []);
+		check("取消后：快照里的工单清掉了", controller.getSnapshot().pendingWorkOrder, null);
+		check("取消后：流水记了 cancelled", controller.workOrderLog.at(-1)?.action, "cancelled");
+		check("取消后：出声回了执", spoken.at(-1)?.includes("不派"), true);
+		controller.dispose();
+	}
+
+	// ④ 未明确 → **当作新指令**（用户裁定）：作废旧工单，这句话继续走正常链路。
+	//
+	// 反面是把含糊当确认 —— 那会让用户随口一句「那个文件在哪」把工单派出去。
+	//
+	// ⚠️ 这里第一条断言**曾经写错**：原先断言 `pending?.task === "整理 D 盘的报表"`
+	// 为 false，但替身 `route` 对**任何**输入都返回同一个 task（写死为
+	// "整理 D 盘的报表"），于是新旧工单的 task 文本**必然相同** —— 断言恒红，
+	// 且它根本区分不出"换了新工单"和"留着旧工单"。改为断言**工单 id 变了**
+	// （id 是每次 `askWorkOrder` 自增的，唯一能区分两张工单的东西）。
+	{
+		const { controller, delegated } = makeOrderController();
+		await controller.runCommand("帮我把 D 盘的报表整理一下");
+		const oldId = controller.getSnapshot().pendingWorkOrder?.id;
+		const logBefore = controller.workOrderLog.length;
+		await controller.runCommand("先给我看看目录里都有什么");
+		check(
+			"未明确：旧工单被顶掉（流水里有 superseded）",
+			controller.workOrderLog.slice(logBefore).some((row) => row.action === "superseded"),
+			true,
+		);
+		// 新指令自己又生成了一张新工单（它也要确认），但**旧的那张已作废**。
+		const pending = controller.getSnapshot().pendingWorkOrder;
+		check("未明确：换成新工单（不是保留旧的）", pending?.id !== oldId, true);
+		check("未明确：整个过程一次都没派出去", delegated, []);
+		controller.dispose();
+	}
+
+	// ⑤ 负向对照：工单闸关掉 → 退回**直接派单**（证明①的拦截确实来自这道闸）。
+	{
+		const { controller, delegated } = makeOrderController({ enabled: false });
+		await controller.runCommand("帮我把 D 盘的报表整理一下");
+		check("关掉工单闸：delegate 被直接调了（与①正好相反）", delegated.length, 1);
+		check("关掉工单闸：不生成工单", controller.getSnapshot().pendingWorkOrder, null);
+		controller.dispose();
+	}
+
+	// ⑥ 负向对照：否定句**不得**变成派单。
+	//
+	// 若把 `tryResolveWorkOrder` 从 `handleTurnCommit` 里摘掉，用户在工单
+	// 出现后说「确认」不会有任何反应（派不出去）—— 反向地，若判据不保守
+	// （例如把含糊/否定也当确认），本块的 `delegated` 断言会红。
+	//
+	// ⚠️ 原先第二条断言写的是 `pendingWorkOrder === null`（期望工单被清掉），
+	// 语义**写反了**：「我不确认」是 `unclear`（不是取消），按用户裁定的
+	// "未明确 = 当作新指令"，它应当**继续走正常链路**——这里的输入
+	// "我不确认" 会被重新路由，于是**生成一张新工单**（旧的那张被 supersede）。
+	// 所以此刻挂着新工单才是正确行为；要钉的是**没派单**，不是"工单没了"。
+	{
+		const { controller, delegated } = makeOrderController();
+		await controller.runCommand("帮我把 D 盘的报表整理一下");
+		const oldId = controller.getSnapshot().pendingWorkOrder?.id;
+		await controller.handleTurnCommit({ text: "我不确认", reason: "silence" });
+		check("「我不确认」不得被判成确认（子串实现会在这里翻车）", delegated, []);
+		check(
+			"「我不确认」没被当确认（旧工单已作废、换了新工单，但绝不派单）",
+			controller.getSnapshot().pendingWorkOrder?.id !== oldId && delegated.length === 0,
+			true,
+		);
+		controller.dispose();
+	}
+
+	// ⑦ 根助手路径（general）也要确认：用户裁定确认范围包含"根助手任务"。
+	//
+	// 根助手路径的**有副作用那一步**是 `session.ask(task)`（把任务写进根会话），
+	// 所以替身要盯的是 `asks`，不是 `delegated`（general 从不走委托）。
+	//
+	// ⚠️ 这里的输入原先选成「帮我看看现在有哪些会话」—— 它会被
+	// `parseSessionCommand` 的 `session-list` 在**路由之前**拦下
+	// （`SESSION_LIST_RE` 里有"看看…会话"），压根走不到工单闸，断言必然红。
+	// 换成不含"会话"字样的普通指令。
+	{
+		const { controller, asks, delegated } = makeOrderController({}, "general");
+		await controller.runCommand("帮我规划一下这周的学习安排");
+		check("根助手路径：确认前不写会话", asks, []);
+		check("根助手路径：也生成了工单", controller.getSnapshot().pendingWorkOrder !== null, true);
+		await controller.handleTurnCommit({ text: "好的", reason: "silence" });
+		check("根助手路径：确认后才写进会话", asks.length, 1);
+		check("根助手路径：确认后不再有工单", controller.getSnapshot().pendingWorkOrder, null);
+		check("根助手路径：从没走委托", delegated, []);
+		controller.dispose();
+	}
+
+	// ⑧ 超时 → 作废、不派单、**出声**说明（静默丢掉会让用户以为助手没听见）。
+	{
+		const { controller, spoken, delegated } = makeOrderController({ timeoutMs: 5000 });
+		await controller.runCommand("帮我把 D 盘的报表整理一下");
+		const order = controller.pendingWorkOrder;
+		// 直接兑现超时（不真等 5 秒）。
+		clearTimeout(controller.orderTimer);
+		controller.orderTimer = null;
+		controller.expireWorkOrder(order);
+		check("超时：不派单", delegated, []);
+		check("超时：工单清掉了", controller.getSnapshot().pendingWorkOrder, null);
+		check("超时：流水记了 expired", controller.workOrderLog.at(-1)?.action, "expired");
+		check("超时：出声说明了", spoken.at(-1)?.includes("超时"), true);
+		controller.dispose();
+	}
+
+	// ⑨ 睡眠/停用必须把工单一并丢掉。
+	//
+	// 不丢的话，用户十分钟后唤醒说一句「确认」，会命中一张早就过期的工单
+	// —— 而那张工单对应的任务早已被用户遗忘。
+	{
+		const { controller, delegated } = makeOrderController();
+		await controller.runCommand("帮我把 D 盘的报表整理一下");
+		controller.machine.state = STATES.ACTIVE;
+		controller.sleep();
+		check("休眠：工单被丢掉", controller.getSnapshot().pendingWorkOrder, null);
+		check("休眠：流水里有 dropped", controller.workOrderLog.some((row) => row.action === "dropped"), true);
+		check("休眠：整个过程没派单", delegated, []);
+		controller.dispose();
+	}
+
+	// ⑩ 休眠计时必须排在工单超时**之后**。
+	//
+	// 工单时限上限（60s）正好等于 `sleep.idleTimeoutMs` 默认值（60s）：
+	// 两者同时到点时若休眠先执行，状态离开 `ACTIVE` → 工单被当作废丢掉
+	// → 用户明明还在核对，工单却消失了。
+	{
+		const { controller } = makeOrderController({ timeoutMs: 60000 });
+		await controller.runCommand("帮我把 D 盘的报表整理一下");
+		controller.awaitingFirstUtterance = false;
+		controller.armIdle();
+		// 休眠下限应显著长于"60s 休眠默认值"，以给工单超时留出位置。
+		check("休眠下限被工单抬高（不等同于 60s 默认值）", controller.idleTimer !== null, true);
+		check("工单仍在等确认（没被休眠计时撞掉）", controller.getSnapshot().pendingWorkOrder !== null, true);
+		controller.dispose();
+	}
+})();

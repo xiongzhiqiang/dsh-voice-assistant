@@ -79,6 +79,13 @@ import { readPreference, writePreference, normalizePreference } from "./asr-pref
 import { readWakePreference, writeWakePreference } from "./wake-preference.js";
 import { readSilencePreference, writeSilencePreference } from "./silence-preference.js";
 import { listeningPolicy, applyListeningPolicy } from "./listen-policy.js";
+import {
+	classifyOrderReply,
+	renderOrderSpeech,
+	isOrderLive,
+	ORDER_EXPIRED_TEXT,
+	ORDER_CANCELLED_TEXT,
+} from "./work-order.js";
 
 /** 通知在界面上停留的时长（毫秒）。 */
 const NOTICE_TTL_MS = 4200;
@@ -104,6 +111,26 @@ export class VoiceController {
 		this.ctx = options.ctx;
 		this.config = options.config;
 		this.fromHost = options.fromHost === true;
+		/**
+		 * 宿主 IO 的可注入替身（默认用真实的 HTTP 封装）。
+		 *
+		 * ## 为什么需要这条缝
+		 *
+		 * 工单闸的核心断言是**「到用户确认之前，`/delegate` 一次都没被调」**
+		 * —— 而 `delegate` 是有副作用的那一步。单测里不能真发 HTTP，也不能
+		 * 用"界面上出现了工单文案"来代替（那是假绿：文案出现不代表派单被拦）。
+		 *
+		 * `runtime.js` 导出的是 ESM 绑定，**导入方无法重新赋值**，所以只能由
+		 * 控制器自己持有一层可替换的引用。这与 `createSensevoiceTranscriber
+		 * (config, sherpa)` 可注入 sherpa 是同一条既有惯例。
+		 *
+		 * 只有 `route` / `delegate` 两个入缝 —— 它们正是本需求要拦的那条边，
+		 * 其余 IO 替身测试照旧直接覆盖控制器上的方法（`speaker` / `notice`）。
+		 *
+		 * @param options.io - `{ route?, delegate? }`。
+		 */
+		this.routeFn = options.io?.route ?? route;
+		this.delegateFn = options.io?.delegate ?? delegate;
 
 		/**
 		 * 用户在 UI 里选的 ASR 偏好（`{ engine, language, manual }`）。
@@ -204,6 +231,16 @@ export class VoiceController {
 			 * UI 只有拿到一次推送才知道"现在有条问题在等答"。
 			 */
 			question: null,
+			/**
+			 * V2.4.8：正等用户语音确认的工单（没有则为 `null`）。
+			 *
+			 * 形状 `{ id, task, workerId, workerLabel, speech, createdAt, timeoutMs }`。
+			 *
+		 * 为什么入快照：界面上必须**看得到**"它听到了什么、准备派给谁" ——
+		 * 工单的整个价值就是让用户能核对；只留在控制器的私有字段里，
+		 * 用户就只能靠耳朵听一遍，听漏一个字就核不出来。
+		 */
+			pendingWorkOrder: null,
 		};
 
 		/**
@@ -479,6 +516,55 @@ export class VoiceController {
 		 * 把判定摊成只读字段，真机冒烟就能断言到底断在哪一层。
 		 */
 		this.lastAnswerAttempt = null;
+		/**
+		 * 待确认的工单（V2.4.8）。`null` = 没有工单在等确认。
+		 *
+		 * 形状 `{ id, task, workerId, workerLabel, speech, createdAt, timeoutMs, state }`，
+		 * `state ∈ pending | dispatched | cancelled | expired | superseded`。
+		 *
+		 * ## 为什么工单只留一张（后面的顶掉前面的）
+		 *
+		 * 语音场景下用户不可能同时核对两张工单（"确认"指哪一张？）。新工单
+		 * 产生时把旧的标成 `superseded` 并**不出声**作废 —— 用户正在说新指令，
+		 * 插一句"旧工单作废"只会挡在他自己的话前面。
+		 *
+		 * ## 为什么要 `task` 原文而不是只留 `speech`
+		 *
+		 * `speech` 是**按 `maxTaskChars` 截断过**的朗读文案（长指令念全，
+		 * 用户听不完就错过确认窗口）。派单必须用**未截断的原文**，否则
+		 * 短文案派出去的就是残缺任务。两者分开存是刻意的。
+		 */
+		this.pendingWorkOrder = null;
+		/** 工单超时计时器（念完工单开始计时，到点作废）。 */
+		this.orderTimer = null;
+		/**
+		 * 工单流水（V2.4.8，只读诊断线，最多 20 条）。
+		 *
+		 * 为什么必须有：工单链路的失败方向**全是"静默"的** —— 念了工单却
+		 * 一直没派（用户以为确认了）、确认了却没派（派单被拒）、或工单
+		 * 超时作废而用户还在等。只看界面（面板上那行文字）区分不出
+		 * 「没生成工单」「生成了但没念」「念了但超时」「确认了但派失败」。
+		 * 每条 `{ at, action, ...}`，`action` ∈
+		 *   - `asked`：生成了工单并念出（带 `task` / `workerLabel` / `speech`）；
+		 *   - `dispatched`：用户确认后真的派单（带 `workerId` / `via`）；
+		 *   - `cancelled`：用户明确取消；
+		 *   - `expired`：超时作废；
+		 *   - `superseded`：被新工单顶掉（用户改主意）；
+		 *   - `disabled`：`confirm.enabled=false`，直接派单不等确认；
+		 *   - `error`：派单链路抛错（带 `message`）。
+		 */
+		this.workOrderLog = [];
+		/** 工单序号（只用于生成可读 id，让流水里的两张工单区分得开）。 */
+		this.workOrderSeq = 0;
+		/**
+		 * 是否正在念一句「不关麦的旁白」（V2.4.8）。
+		 *
+		 * 与 `wakeAckSpeaking` 用途相同而**刻意分开**：工单朗读、超时作废、
+		 * 取消回执都属于"说完就继续听"的话，不能进 `SPEAKING`（进播报态会关麦，
+		 * 用户紧接着的那半句就被吞掉 —— 这是 V2.4.7 已经付过学费的取舍）。
+		 * 分开存是为了不污染唤醒应答那条诊断流水的语义。
+		 */
+		this.asideSpeaking = false;
 
 		this.machine.subscribe((to, from, event) => this.onTransition(to, from, event));
 
@@ -1023,6 +1109,9 @@ export class VoiceController {
 			// 休眠时丢弃未提交的片段：用户已经离开了，攒着的话下次唤醒
 			// 会被当成新指令一起提交（"你十分钟前说的话又发了一遍"）。
 			this.turnGate.reset();
+			// V2.4.8：工单一并丢掉。睡着的助手不可能再等确认，留着的话
+			// 下次唤醒时"确认"会被拿去答一张十几分钟前的旧工单。
+			this.discardWorkOrder("dropped", "sleep");
 			this.echoGuard.reset();
 			this.patch({ partial: "", pending: "", pendingDueAt: null });
 			if (to !== from) this.chime("sleep");
@@ -1036,6 +1125,9 @@ export class VoiceController {
 			this.echoTimer = null;
 			this.turnGate.reset();
 			this.echoGuard.reset();
+			// V2.4.8：停用语音时工单一起丢 —— 助手已经哑了，留着只会
+			// 在下次启用时把一句"确认"错配到一张旧工单上。
+			this.discardWorkOrder("dropped", "off");
 			this.engine.stop();
 			this.speaker.cancel();
 			this.patch({ pending: "", pendingDueAt: null });
@@ -1049,6 +1141,8 @@ export class VoiceController {
 			// 这时若还攒着内容必须丢掉，否则会静静地留着，等下一次唤醒
 			// 时和新的指令拼成一句莫名其妙的话。
 			this.turnGate.reset();
+			// V2.4.8：工单同理 —— 停下等确认的助手不该留着上一轮的"确认"。
+			this.discardWorkOrder("dropped", "standby");
 			this.patch({ partial: "", pending: "", pendingDueAt: null });
 			// 这里的 `from === SPEAKING` 在当前迁移表下**已不可达**
 			// （`SPEAKING` 的 `SPEAK_END` / `WAKE` 都指向 `ACTIVE`，见 `machine.js`）
@@ -1106,6 +1200,10 @@ export class VoiceController {
 			// 停止识别后丢掉攒下的片段：那是上一代识别器的残留，
 			// 留着会在下一轮被一起提交（表现为"你上次说的话又发了一遍"）。
 			this.turnGate.reset();
+			// V2.4.8：进播报态会关麦 —— 麦关了就不可能再听到"确认"。
+			// 立刻作废工单并留一条流水，否则用户对着一个关麦的助手喊
+			// "确认"，什么也不会发生。
+			this.discardWorkOrder("dropped", "speaking");
 			this.patch({ pending: "", pendingDueAt: null });
 			return;
 		}
@@ -1151,6 +1249,27 @@ export class VoiceController {
 	 */
 	armIdle() {
 		clearTimeout(this.idleTimer);
+
+		/**
+		 * V2.4.8：有工单在等确认时，休眠必须**排在它后面**。
+		 *
+		 * 与上面"静音提交 vs 休眠"是同一类撞车：工单时限上限（60s）正好
+		 * 等于 `sleep.idleTimeoutMs` 默认值（60s），两者同时到点时休眠先执行
+		 * → 状态离开 `ACTIVE` → 工单被 `onTransition` 当作废丢掉 →
+		 * 用户明明还在核对，工单却消失了。
+		 *
+		 * 抬到"工单剩余 + 5s"还有第二层好处：工单超时**自己会出声**说明
+		 * （`ORDER_EXPIRED_TEXT`），比用户以为助手睡过去了清楚得多。
+		 */
+		const order = this.pendingWorkOrder;
+		if (order !== null && order !== undefined && order.state === "pending") {
+			const deadline = (order.createdAt ?? Date.now()) + order.timeoutMs;
+			const need = deadline - Date.now() + 5000;
+			this.idleTimer = setTimeout(() => {
+				if (this.machine.get() === STATES.ACTIVE) this.sleep();
+			}, Math.max(this.config.sleep.idleTimeoutMs, need));
+			return;
+		}
 
 		// 已攒下内容：等门槛提交，休眠要排在它后面。
 		if (this.turnGate.pending) {
@@ -1421,6 +1540,12 @@ export class VoiceController {
 			this.wakeAckSpeaking = false;
 			this.speaker.cancel();
 		}
+		// V2.4.8：工单朗读同理，而且更紧要 —— 用户听到一半就明白了会直接
+		// 抢答「确认」，若不掐，那句抢答会和朗读尾音叠在一起。
+		if (this.asideSpeaking) {
+			this.asideSpeaking = false;
+			this.speaker.cancel();
+		}
 		if (!this.turnGate.push(fragment)) return;
 		this.awaitingFirstUtterance = false;
 		// 先 push 再 armIdle：`armIdle` 要按"本轮在攒"抬高下限，
@@ -1445,6 +1570,16 @@ export class VoiceController {
 		if (payload?.reason !== "silence") {
 			log(`本轮提交（${payload?.reason}，${text.length} 字）`);
 		}
+		// V2.4.8：有工单在等确认时，这一轮发言**先当成对工单的回答**去判
+		// （确认 / 取消 / 未明确）。放在最前面是因为工单朗读是助手刚刚说的
+		// **最后一句话**，用户接下来的话默认就是在回它。
+		//
+		// 三种结果的去向（判据全在 `work-order.js` 里，三条入口共用）：
+		//   - `confirm` → 派单，这一轮被消费；
+		//   - `cancel`  → 作废 + 出声回执，这一轮被消费；
+		//   - `unclear` → **当作新指令**：作废旧工单，让这句话继续走正常链路
+		//     （用户裁定"没听清就是改主意了"，这样用户想改口最顺手）。
+		if (await this.tryResolveWorkOrder(text)) return;
 		// 有未答问题时，这一轮发言**先当成回答**去匹配。
 		//
 		// 放在这里而不是 `handleFinal`：回答也是一个"整轮发言"，同样要
@@ -1669,8 +1804,13 @@ export class VoiceController {
 		// 执行，客户端留在根会话；worker 完成后由宿主汇总要点入队，再经
 		// /reports 按完成先后依次播报（见下面的轮询器）。
 		// 降级链：路由失败/关闭 → 进根 agent「小凤」；委托失败 → 也进根 agent。
+		// V2.4.8：意图识别出结果后**不立刻派单**，先念回一张工单等用户确认。
+		// 派单是有副作用的动作（后台专家真的会动文件、跑命令），而语音识别
+		// 必然有字错；靠一次识别就落地，派错的代价远大于多问一句。
 		let task = text;
-		let delegated = false;
+		let workerId = "";
+		let workerLabel = "";
+		let routeVia = "";
 		if (
 			this.config.routing?.enabled === true &&
 			Array.isArray(this.config.routing.workers) &&
@@ -1678,65 +1818,371 @@ export class VoiceController {
 			!(this.session.mode === "switched" && this.session.routerPinned !== true)
 		) {
 			try {
-				const outcome = await route(text);
+				const outcome = await this.routeFn(text);
 				if (generation !== this.generation) return;
 				if (typeof outcome?.task === "string" && outcome.task.trim() !== "") task = outcome.task.trim();
-				const workerId = typeof outcome?.worker === "string" ? outcome.worker : "general";
+				const routedId = typeof outcome?.worker === "string" ? outcome.worker : "general";
 				const worker =
-					this.config.routing.workers.find((row) => row.id === workerId) ??
+					this.config.routing.workers.find((row) => row.id === routedId) ??
 					this.config.routing.workers.find((row) => row.id === "general");
-				const routeVia = typeof outcome.via === "string" ? outcome.via : "llm";
-
-				if (worker !== undefined && worker.id !== "general") {
-					// 真正的专家：提交给宿主后台执行，不切会话、不旁听中间过程。
-					try {
-						const result = await delegate(worker.id, task);
-						if (generation !== this.generation) return;
-						if (result?.ok === true) {
-							delegated = true;
-							this.patch({
-								routedWorker: worker.label,
-								routeVia,
-								pendingDelegations: this.snapshot.pendingDelegations + 1,
-								sessionTarget: this.session.describe(),
-							});
-							// V2.4 需求④：该专家当时没有活跃会话 → 宿主新开了一个。
-							// 必须说出来，否则用户不知道"任务跑哪去了"（新会话在
-							// 侧边栏里多出来一条，不提示会以为是系统乱建）。
-							this.notice(
-								result.openedSession === true
-									? `${worker.label}当时没有活跃会话，已新开一个会话交给它处理。`
-									: `已交给${worker.label}处理，完成后我会汇报要点。`,
-								"info",
-							);
-							// 立刻探一次（worker 可能几百毫秒就完成），并启动轮询。
-							this.startReportPolling();
-							this.pollReports();
-							this.pollInteractions();
-							return;
-						}
-						warn("委托被拒，指令改投根会话", worker.id, result?.error);
-						this.notice(`${worker.label}暂时不可用，我先来处理。`, "warn");
-					} catch (error) {
-						warn("委托提交失败，指令改投根会话", error);
-						this.notice("专家派单暂不可用，我先来处理。", "warn");
-					}
-					this.patch({ routedWorker: "", routeVia });
-				} else if (worker !== undefined && worker.id === "general") {
-					// general = 根 agent「小凤」：**回家**（回常驻绑定），不 pin。
-					if (this.session.usingPersistent() && this.session.mode !== "persistent") {
-						await this.session.switchToPersistent();
-					}
-					this.patch({ routedWorker: "", routeVia, sessionTarget: this.session.describe() });
-				} else {
-					this.patch({ routedWorker: "", routeVia });
+				routeVia = typeof outcome.via === "string" ? outcome.via : "llm";
+				if (worker !== undefined) {
+					workerId = worker.id;
+					workerLabel = worker.label ?? "";
 				}
 			} catch (error) {
 				warn("意图路由不可用，按原目标发送", error);
-				this.patch({ routedWorker: "", routeVia: "error" });
+				routeVia = "error";
 			}
+		}
+		this.patch({ routedWorker: "", routeVia });
+
+		if (this.orderGateEnabled) {
+			await this.askWorkOrder({ task, workerId, workerLabel, routeVia, generation });
+			return;
+		}
+		// 工单闸关着时保留旧行为（直接派单）。**不往流水里塞 `disabled`**：
+		// 关闸后每次指令都记一条会把 20 条的有界流水刷满，反而盖掉真正要看的
+		// 记录；"闸到底开没开"由 `__xfvDebug.workOrder().enabled` 直接回答。
+		await this.dispatchTarget({ task, workerId, workerLabel, routeVia, generation });
+	}
+
+	/** 工单闸是否启用（默认启用，见 `lib/config.js` 的 `confirm` 块）。 */
+	get orderGateEnabled() {
+		return this.config.confirm?.enabled !== false;
+	}
+
+	/** 念完工单等确认的时限（毫秒）。 */
+	get orderTimeoutMs() {
+		const value = this.config.confirm?.timeoutMs;
+		return Number.isFinite(value) && value > 0 ? value : 20000;
+	}
+
+	/**
+	 * V2.4.8 工单闸：把识别结果念回成一张**工单**，等用户语音确认再派单。
+	 *
+	 * ## 为什么"念完才开始计时"
+	 *
+	 * `createdAt` 在朗读**返回之后**才落值。若在生成对象时就落值，一张
+	 * 十秒长的工单会自己吃掉十秒确认窗口（念 10 秒 + 等 20 秒 = 实际只剩
+	 * 10 秒可答）。而 `isOrderLive()` 对 `createdAt === null` 返回**有效**
+	 * —— 用户完全可能听到一半就明白了，直接抢答，那一句要过 3 秒静音门槛
+	 * 才提交，提交时文案可能还没念完。
+	 *
+	 * ## 为什么不进 `SPEAKING`
+	 *
+	 * 与 `wakeAck()` 同一条取舍（V2.4.7 已付过学费）：进播报态会关麦，
+	 * 而工单念完之后**紧接着**就是用户那句「确认」—— 关麦等于把答案吞掉。
+	 * 所以工单朗读走 `speakAside()`（不迁状态、不关麦），靠 `echoGuard`
+	 * 挡住自回声（工单文案远超 4 字下限，能挡住）。
+	 *
+	 * @param options - `{ task, workerId, workerLabel, routeVia, generation }`。
+	 */
+	async askWorkOrder({ task, workerId, workerLabel, routeVia, generation }) {
+		// 上一张还在等确认 → 用户改主意了，**静默**作废。出声会挡在用户
+		// 自己新指令的前面，而且那句"旧工单作废"还可能被识别成指令的一部分。
+		this.discardWorkOrder("superseded", "new-command");
+
+		const speech = this.orderSpeech(task, workerLabel);
+		const order = {
+			id: `order-${(this.workOrderSeq += 1)}`,
+			task,
+			workerId,
+			workerLabel,
+			routeVia,
+			speech,
+			createdAt: null,
+			timeoutMs: this.orderTimeoutMs,
+			grace: 0,
+			state: "pending",
+		};
+		this.pendingWorkOrder = order;
+		this.patch({ pendingWorkOrder: this.workOrderView() });
+		this.recordWorkOrder("asked", { id: order.id, task, workerId, workerLabel, speech });
+		this.pushHistory("assistant", speech);
+		// 先抬高休眠下限**再开口**。长工单念十几秒，而 `pushFragment` 那次
+		// 武装的休眠计时是「静音阈值 + 5s」（默认约 8s）—— 不抬高的话，
+		// 它会赶在朗读中途到点，把刚建好的工单当成"用户离开了"睡掉。
+		// （此时 `createdAt` 还是 null，`armIdle` 按"现在 + 时限"算，只会更宽。）
+		this.armIdle();
+
+		await this.speakAside(speech);
+		if (generation !== this.generation) return;
+		// 念的过程中用户已经开口说了新指令 → 这张工单已被顶掉，别再起点。
+		if (this.pendingWorkOrder !== order) return;
+		order.createdAt = Date.now();
+		this.armOrderTimer(order);
+		this.armIdle();
+	}
+
+	/** 按配置渲染工单朗读文案（同时用作界面文字，保证"看到的等于听到的"）。 */
+	orderSpeech(task, workerLabel) {
+		const cfg = this.config.confirm ?? {};
+		return renderOrderSpeech({ task, workerLabel }, cfg.template, cfg.maxTaskChars);
+	}
+
+	/**
+	 * 念一句**旁白**：工单、超时作废、取消回执。
+	 *
+	 * ## 为什么这段期间要**关麦**（与唤醒应答相反，是刻意的分歧）
+	 *
+	 * 唤醒应答（`wakeAck`）故意**不**关麦：它后面紧接的就是用户的指令，
+	 * 关麦会把用户那半句吞掉。这三句旁白的场景完全不同 —— 用户的任务
+	 * **早已提交**，接下来唯一该发生的事就是等他听完再回一句确认。
+	 *
+	 * 而这里不关麦有一个**灾难级**的失败方向：旁白自己就含"确认"「确认吗」
+	 * 「先不派」这类词，而回声抑制的最短比对长度是 4 字（`MIN_ECHO_LENGTH`）
+	 * —— 「确认吗」只有 3 字，**整段越不过闸门**，会被当成用户说的话
+	 * 攒进本轮、3 秒后提交，于是助手**拿自己的问句确认了自己的工单**。
+	 * 这不是猜测：旁白长度上限（`maxTaskChars` 60 + 固定句式）远超应答的
+	 * 6 字，被切成短碎片的机会大得多。
+	 *
+	 * 代价显式接受：用户不能在朗读期间抢答。若他真抢答了，那句话会被丢掉，
+	 * 但 20 秒确认窗口还在，再说一遍即可 —— 而"助手自我确认并派单"是不可
+	 * 挽回的。两个错误的代价不对称，所以选关麦。
+	 *
+	 * ## 为什么不走 `SPEAKING` 状态
+	 *
+	 * 三个硬理由：① `onTransition(SPEAKING)` 会作废工单（麦克风都关了，
+	 * 还等谁确认）；② 迁移会 `generation += 1`，而 `askWorkOrder` 正要靠
+	 * 代号确认"念完之后这张工单还在不在"，一迁就自我作废；
+	 * ③ 界面标签会来回闪「播报中」。所以这里做**局部**的引擎控制 ——
+	 * 停麦、念、按既有的 `armEchoGuard()` 静默 700ms 后重开（复用
+	 * 「播报完不立刻开麦」那条已验证的防线，含 `generation` 守卫）。
+	 *
+	 * @param text - 朗读文本。
+	 */
+	async speakAside(text) {
+		const content = String(text ?? "").trim();
+		if (content === "") return;
+		// 用户已停用语音就不该突然开口（旁白是异步的，中间可能被停掉）。
+		if (this.machine.get() === STATES.OFF) return;
+		this.notice(content, "info");
+		// 记在前、念在后：记晚了，被自己录回来的那句就永远补不上。
+		this.echoGuard.remember(content);
+		// 文本级防线对**整句**有效，但对短碎片（「确认吗」3 字）无效 ——
+		// 所以朗读期间直接关麦，从物理上断掉这条路（见上面长注释）。
+		const micWasOpen = this.machine.get() === STATES.ACTIVE;
+		if (micWasOpen) this.engine.stop();
+		this.asideSpeaking = true;
+		try {
+			await this.speaker.speak(content);
+		} catch (error) {
+			warn("旁白播报失败", error?.message ?? error);
+		} finally {
+			this.asideSpeaking = false;
+			// 与「播报完回正在听」同一手法：留 700ms 静默再开麦，避开
+			// `onend` 早于音频放完的那段余响。
+			if (micWasOpen) this.armEchoGuard();
+		}
+	}
+
+	/**
+	 * 武装工单超时（`remaining` 按 `createdAt` 现算，不要直接用 `timeoutMs`
+	 * —— 宽限过一次之后剩余时间只剩宽限量，拿总时长去等会白等 20 秒）。
+	 *
+	 * @param order - 工单对象。
+	 */
+	armOrderTimer(order) {
+		clearTimeout(this.orderTimer);
+		const deadline = (order.createdAt ?? Date.now()) + order.timeoutMs;
+		const remaining = Math.max(1000, deadline - Date.now());
+		this.orderTimer = setTimeout(() => {
+			this.orderTimer = null;
+			if (this.pendingWorkOrder !== order || order.state !== "pending") return;
+			// 用户此刻**正在说话**（还有攒着没提交的片段）→ 他就是在回答这张
+			// 工单，只是慢半步。宽限一次：否则"第 19 秒开口、第 22 秒提交"
+			// 会被判超时，而那句「确认」随后还会被当成新指令派出去 —— 最坏结果。
+			if (this.turnGate.pending && order.grace < 1) {
+				order.grace += 1;
+				order.timeoutMs += this.stopSilenceMs + 1000;
+				this.patch({ pendingWorkOrder: this.workOrderView() });
+				this.armOrderTimer(order);
+				this.armIdle();
+				return;
+			}
+			this.expireWorkOrder(order);
+		}, remaining);
+	}
+
+	/**
+	 * V2.4.8：这一轮是不是对**待确认工单**的回答。
+	 *
+	 * 判据集中在 `work-order.js` 的纯函数里（三条入口共用），这里只做路由：
+	 *   - `confirm` → 派单；`cancel` → 作废并回一句；`unclear` → **当作新指令**
+	 *     （用户裁定），作废旧工单后让这句话继续走正常链路。
+	 *
+	 * @param text - 整轮发言文本。
+	 * @returns 是否已被这一轮消费（`true` 时调用方不得再当指令处理）。
+	 */
+	async tryResolveWorkOrder(text) {
+		const order = this.pendingWorkOrder;
+		if (order === null || order === undefined || order.state !== "pending") return false;
+		if (!isOrderLive(order, Date.now())) {
+			// 计时器本该已经作废它；走到这里是被别的事挤掉了（主线程忙）。
+			// 补一次作废，别让僵尸工单继续拦后面的指令。
+			this.expireWorkOrder(order);
+			return false;
+		}
+		const verdict = classifyOrderReply(text);
+		if (verdict.action === "confirm") {
+			await this.confirmWorkOrder(order);
+			return true;
+		}
+		if (verdict.action === "cancel") {
+			this.cancelWorkOrder(order);
+			return true;
+		}
+		this.discardWorkOrder("superseded", `unclear:${verdict.matched || "none"}`);
+		return false;
+	}
+
+	/** 用户确认 → 真的派单。 */
+	async confirmWorkOrder(order) {
+		clearTimeout(this.orderTimer);
+		this.orderTimer = null;
+		order.state = "confirmed";
+		this.pendingWorkOrder = null;
+		this.patch({ pendingWorkOrder: null });
+		this.recordWorkOrder("dispatched", { id: order.id, workerId: order.workerId, workerLabel: order.workerLabel, via: order.routeVia });
+		// 工单撤了，休眠计时回到正常档（问工单时被抬高了）。
+		this.armIdle();
+		try {
+			await this.dispatchTarget({
+				task: order.task,
+				workerId: order.workerId,
+				workerLabel: order.workerLabel,
+				routeVia: order.routeVia,
+				generation: this.generation,
+			});
+		} catch (error) {
+			this.recordWorkOrder("error", { id: order.id, message: String(error?.message ?? error) });
+			warn("工单派单失败", error?.message ?? error);
+			this.notice("这次派单没成功，请再说一次。", "warn");
+		}
+	}
+
+	/** 用户明确取消 → 作废并回一句（回执必须出声，用户不看屏幕）。 */
+	cancelWorkOrder(order) {
+		clearTimeout(this.orderTimer);
+		this.orderTimer = null;
+		order.state = "cancelled";
+		this.pendingWorkOrder = null;
+		this.patch({ pendingWorkOrder: null });
+		this.recordWorkOrder("cancelled", { id: order.id, task: order.task });
+		this.armIdle();
+		void this.speakAside(ORDER_CANCELLED_TEXT);
+	}
+
+	/** 超时 → 作废并回一句（不吭声地丢掉一张工单，用户只会以为助手没听见）。 */
+	expireWorkOrder(order) {
+		clearTimeout(this.orderTimer);
+		this.orderTimer = null;
+		order.state = "expired";
+		this.pendingWorkOrder = null;
+		this.patch({ pendingWorkOrder: null });
+		this.recordWorkOrder("expired", { id: order.id, task: order.task, workerLabel: order.workerLabel });
+		this.armIdle();
+		void this.speakAside(ORDER_EXPIRED_TEXT);
+	}
+
+	/**
+	 * 丢掉当前工单：`superseded`（被新指令顶掉 / 用户改主意）、
+	 * `dropped`（状态迁走、麦克风要关、工单已无人可答）。
+	 *
+	 * 两者都**不出声** —— 这两类情形下用户要么正在说新话，要么已经离开。
+	 *
+	 * @param action - `superseded` | `dropped`。
+	 * @param reason - 原因（`new-command` / `sleep` / `off` / `speaking` / …）。
+	 */
+	discardWorkOrder(action, reason) {
+		const order = this.pendingWorkOrder;
+		if (order === null || order === undefined) return;
+		clearTimeout(this.orderTimer);
+		this.orderTimer = null;
+		order.state = action === "dropped" ? "dropped" : "superseded";
+		this.pendingWorkOrder = null;
+		this.patch({ pendingWorkOrder: null });
+		this.recordWorkOrder(action, { id: order.id, reason, task: order.task });
+	}
+
+	/** 工单的对外只读投影（快照与诊断面共用，避免两处形状漂移）。 */
+	workOrderView() {
+		const order = this.pendingWorkOrder;
+		if (order === null || order === undefined) return null;
+		return {
+			id: order.id,
+			task: order.task,
+			workerId: order.workerId,
+			workerLabel: order.workerLabel,
+			speech: order.speech,
+			createdAt: order.createdAt,
+			timeoutMs: order.timeoutMs,
+			deadline: (order.createdAt ?? Date.now()) + order.timeoutMs,
+		};
+	}
+
+	/** 记一条工单流水（只读诊断线，有界 20 条）。 */
+	recordWorkOrder(action, extra) {
+		this.workOrderLog.push({ at: Date.now(), action, ...(extra ?? {}) });
+		if (this.workOrderLog.length > 20) this.workOrderLog.shift();
+	}
+
+	/**
+	 * 真正把任务发出去：专家走 `/delegate` 后台执行，其余写进（根）会话。
+	 *
+	 * 从 `runCommand()` 里抽出来的唯一理由是**工单闸**：确认之后要派的是
+	 * "当时那张工单里记下的目标"，而不是"现在重新路由一遍"。重路由会让
+	 * 用户确认的东西和实际派出去的东西不是一回事 —— 那这道闸就白设了。
+	 *
+	 * 降级链原样保留：委托失败 → 也进根 agent（用户最多损失"分错了人"，
+	 * 不会损失指令本身）。
+	 *
+	 * @param options - `{ task, workerId, workerLabel, routeVia, generation }`。
+	 */
+	async dispatchTarget({ task, workerId, workerLabel, routeVia, generation }) {
+		if (workerId !== "" && workerId !== "general") {
+			// 真正的专家：提交给宿主后台执行，不切会话、不旁听中间过程。
+			try {
+				const result = await this.delegateFn(workerId, task);
+				if (generation !== this.generation) return;
+				if (result?.ok === true) {
+					this.patch({
+						routedWorker: workerLabel,
+						routeVia,
+						pendingDelegations: this.snapshot.pendingDelegations + 1,
+						sessionTarget: this.session.describe(),
+					});
+					// V2.4 需求④：该专家当时没有活跃会话 → 宿主新开了一个。
+					// 必须说出来，否则用户不知道"任务跑哪去了"（新会话在
+					// 侧边栏里多出来一条，不提示会以为是系统乱建）。
+					this.notice(
+						result.openedSession === true
+							? `${workerLabel}当时没有活跃会话，已新开一个会话交给它处理。`
+							: `已交给${workerLabel}处理，完成后我会汇报要点。`,
+						"info",
+					);
+					// 立刻探一次（worker 可能几百毫秒就完成），并启动轮询。
+					this.startReportPolling();
+					this.pollReports();
+					this.pollInteractions();
+					return;
+				}
+				warn("委托被拒，指令改投根会话", workerId, result?.error);
+				this.notice(`${workerLabel}暂时不可用，我先来处理。`, "warn");
+			} catch (error) {
+				warn("委托提交失败，指令改投根会话", error);
+				this.notice("专家派单暂不可用，我先来处理。", "warn");
+			}
+			this.patch({ routedWorker: "", routeVia });
+		} else if (workerId === "general") {
+			// general = 根 agent「小凤」：**回家**（回常驻绑定），不 pin。
+			if (this.session.usingPersistent() && this.session.mode !== "persistent") {
+				await this.session.switchToPersistent();
+			}
+			this.patch({ routedWorker: "", routeVia, sessionTarget: this.session.describe() });
 		} else {
-			this.patch({ routedWorker: "", routeVia: "" });
+			this.patch({ routedWorker: "", routeVia });
 		}
 
 		// 非委托路径：正常把任务写进（根）会话，等它的 turn/end 播报。
@@ -1750,6 +2196,7 @@ export class VoiceController {
 			this.fail(new Error("prompt-rejected"));
 		}
 	}
+
 
 	/**
 	 * V1.7：执行一条专家管理命令（增 / 删 / 列）并口头回报。
@@ -2847,6 +3294,13 @@ export class VoiceController {
 		clearTimeout(this.idleTimer);
 		clearTimeout(this.noticeTimer);
 		clearTimeout(this.echoTimer);
+		// V2.4.8：工单计时器必须一起清掉。漏掉它有两个后果 ——
+		// ① node 里跑回归时进程**不退出**（未清理的 `setTimeout` 会一直挂住
+		// 事件循环，`node --test` 只能靠超时杀进程，输出还可能被缓冲吞掉）；
+		// ② 浏览器里 dispose 之后计时器仍会醒来跑一次 `expireWorkOrder`，
+		// 对着一个已经释放的控制器读状态、发通知。
+		clearTimeout(this.orderTimer);
+		this.orderTimer = null;
 		this.turnGate.dispose();
 		this.engine.stop();
 		this.speaker.cancel();
