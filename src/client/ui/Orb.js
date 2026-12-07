@@ -130,14 +130,37 @@ export function VoiceOrb() {
 	// 状态快照只在 patch 时变化，光靠订阅看不出时间的流逝。
 	const [, tickSecond] = React.useState(0);
 	const pending = snapshot.pending ?? "";
+	// V2.4.8：工单的"还剩 N 秒"也要每秒走 —— 与"待提交倒计时"同一条理由
+	// （快照只在 patch 时变，看不出时间在流逝）。按 id 取依赖：同一张工单
+	// 的 `deadline` 会因宽限而变，id 不变时下面那个 effect 不该重建。
+	const orderId = snapshot.pendingWorkOrder?.id ?? "";
 	React.useEffect(() => {
 		if (status !== STATES.ACTIVE || pending === "") return undefined;
 		const timer = setInterval(() => tickSecond((n) => n + 1), 1000);
 		return () => clearInterval(timer);
 	}, [status, pending]);
+	React.useEffect(() => {
+		if (orderId === "") return undefined;
+		const timer = setInterval(() => tickSecond((n) => n + 1), 1000);
+		return () => clearInterval(timer);
+	}, [orderId]);
 
 	const bubble = (() => {
 		if (snapshot.notice !== "") return { text: snapshot.notice, kind: snapshot.noticeKind, tag: "" };
+		// V2.4.8：工单优先于其它一切 —— 它是一条**正在等回话**的问句，
+		// 用户必须看到"它听到了什么、准备派给谁"才核对得出来。
+		//
+		// 为什么排在 `partial`（播报中字幕）之后而不是之前：播报内容是
+		// `speaker.speak()` 的实时片段，念的正是同一句工单；让字幕先占位，
+		// 工单行在念完后接管 —— 否则会在朗读中途反复切换、看着像闪屏。
+		//
+		// 为什么**不**放进 `notice`：`notice` 有 4.2 秒 TTL，而工单要活
+		// 20 秒（`confirm.timeoutMs`），用提示位显示会让它提前消失。
+		const order = snapshot.pendingWorkOrder ?? null;
+		if (order !== null && snapshot.partial === "") {
+			const left = orderCountdown(order);
+			return { text: `${order.speech}${left}`, kind: "info", tag: "待确认" };
+		}
 		if (snapshot.partial !== "" && status === STATES.SPEAKING) {
 			return { text: snapshot.partial, kind: "info", tag: "播报" };
 		}
@@ -233,6 +256,27 @@ function countdownSuffix(snapshot) {
 	const left = Math.ceil((dueAt - Date.now()) / 1000);
 	if (left <= 0) return "（即将提交）";
 	return `（还有 ${left} 秒自动提交）`;
+}
+
+/**
+ * 拼出"还有 N 秒作废"的后缀（V2.4.8 工单）。
+ *
+ * 与 `countdownSuffix` 同一手法（用截止时刻现算，不由控制器每秒 patch），
+ * 但**必须分开一个函数**：工单的档位语义完全不同 —— 那边是"到点就提交"，
+ * 这边是"到点就作废"。合成一个函数就得传语义参数，反而更容易漂移。
+ *
+ * 剩 0 秒时显示「即将作废」而不是负秒：计时器可能因为主线程忙而晚几十毫秒
+ * 兑现，显示负数会让用户以为卡住了。
+ *
+ * @param order - 工单投影（`{ deadline }`）。
+ * @returns 形如 `（还有 12 秒确认）` 的字符串；算不出来时返回空串。
+ */
+function orderCountdown(order) {
+	const deadline = order?.deadline;
+	if (typeof deadline !== "number") return "";
+	const left = Math.ceil((deadline - Date.now()) / 1000);
+	if (left <= 0) return "（即将作废）";
+	return `（还有 ${left} 秒确认）`;
 }
 
 /**
@@ -825,6 +869,18 @@ function renderPanel(controller, snapshot, onClose) {
 				: "已关闭",
 		),
 		row("休眠", `${Math.round(controller.config.sleep.idleTimeoutMs / 1000)} 秒无语音（播报完也按这个计时）`),
+		// V2.4.8：工单确认闸。派单是有副作用的动作，所以识别出结果后先把
+		// 「任务 + 目标」念回成一张工单，等用户**语音**确认才真派。
+		// 当前有工单在等确认时，把它连倒计时一起显示在这里 —— 设置面板与
+		// 语音球的 HUD 都看得到（用户可能开着设置面板在核对）。
+		row(
+			"派单确认",
+			controller.config.confirm?.enabled === false
+				? "已关闭（识别后直接派单）"
+				: snapshot.pendingWorkOrder
+					? `待确认：${snapshot.pendingWorkOrder.task}${orderCountdown(snapshot.pendingWorkOrder)}`
+					: `开启（念回工单，语音确认后才派；${Math.round((controller.config.confirm?.timeoutMs ?? 20000) / 1000)} 秒未确认即作废）`,
+		),
 		// V2.4.2：休眠常听唤醒词的开关。默认开（内置识别是本地推理，音频
 		// 只走 127.0.0.1，不上传云端），关掉后休眠真正释放麦克风。
 		// 用独立组件挂载而不是直接调函数：与 AsrSection 同理，避免面板开合
@@ -851,8 +907,7 @@ function renderPanel(controller, snapshot, onClose) {
 				? "已关闭（不播报审批 / 提问 / 汇报）"
 				: `已开启（审批 ${controller.config.interactions?.announceApprovals === false ? "关" : "开"}，提问 ${controller.config.interactions?.announceQuestions === false ? "关" : "开"}；只播报，不代答）`,
 		),
-		row("完成判据", `静音 ${Math.round((controller.stopSilenceMs ?? 3000) / 1000)} 秒提交（单击语音球可立即提交）`),
-		// 同一旋钮的用户层入口：切档即时生效、刷新保留，「跟随配置」退回宿主值。
+		row("完成判据", `静音 ${Math.round((controller.stopSilenceMs ?? 3000) / 1000)} 秒提交（单击语音球可立即提交）`),		// 同一旋钮的用户层入口：切档即时生效、刷新保留，「跟随配置」退回宿主值。
 		h(StopDurationSection, { controller, snapshot }),
 		row("回声抑制", controller.config.turn?.echoGuard === false ? "已关闭" : "已开启"),
 		// 常驻会话在侧边栏的标注名。为什么不是"隐藏"：DSH 没有安全的隐藏
