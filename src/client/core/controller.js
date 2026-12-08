@@ -83,6 +83,7 @@ import {
 	classifyOrderReply,
 	renderOrderSpeech,
 	isOrderLive,
+	requiresWorkOrder,
 	ORDER_EXPIRED_TEXT,
 	ORDER_CANCELLED_TEXT,
 } from "./work-order.js";
@@ -1837,7 +1838,11 @@ export class VoiceController {
 		}
 		this.patch({ routedWorker: "", routeVia });
 
-		if (this.orderGateEnabled) {
+		// V2.4.8 工单闸：**只对真专家**出工单等二次确认（用户裁定收窄）。
+		// 通用（general）与无路由（语音助手自己处理）直接派单 —— 那两条路径
+		// 没有"派错人"的风险，而专家派单不可挽回。判据在纯函数
+		// `requiresWorkOrder()` 里，与"总开关"正交（见那里的注释）。
+		if (requiresWorkOrder(workerId, this.config.confirm?.enabled !== false)) {
 			await this.askWorkOrder({ task, workerId, workerLabel, routeVia, generation });
 			return;
 		}
@@ -1847,7 +1852,7 @@ export class VoiceController {
 		await this.dispatchTarget({ task, workerId, workerLabel, routeVia, generation });
 	}
 
-	/** 工单闸是否启用（默认启用，见 `lib/config.js` 的 `confirm` 块）。 */
+	/** 工单闸的**总开关**（与"目标是不是专家"正交，后者见 `requiresWorkOrder()`）。 */
 	get orderGateEnabled() {
 		return this.config.confirm?.enabled !== false;
 	}

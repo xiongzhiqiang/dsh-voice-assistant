@@ -52,6 +52,69 @@ export const CANCEL_WORDS = [
 ];
 
 /**
+ * 根助手（通用）的保留 id。
+ *
+ * 与 `lib/config.js` 的 `GENERAL_ANCHOR`、`dispatchTarget()` 里的判断
+ * 指的是同一个东西；这里单独命名是为了让"谁是专家"这条判据**只有一处定义**
+ * （`isExpertTarget`），不散落在三处各写一遍字符串字面量。
+ */
+export const ROOT_WORKER_ID = "general";
+
+/**
+ * 这条路由目标是不是**真专家**。
+ *
+ * ## 为什么"是不是专家"值得单独抽一个纯函数
+ *
+ * 因为它决定了**要不要出工单等确认**，而这条判据会被多处读：
+ * `runCommand()` 的分支、探针里的选材、单测的断言。字符串 `"general"`
+ * 散在三处写，改一处漏一处就会漂移（本项目 V2.4.1 吃过判据分家的亏）。
+ *
+ * ## 三种目标是不同的东西（`dispatchTarget()` 里各走各的）
+ *
+ * | `workerId` | 是什么 | 会做什么 |
+ * |---|---|---|
+ * | 真专家 id | 后台专家 | `/delegate` 到独立会话 —— **有副作用** |
+ * | `"general"` | 根助手「小凤」/ 通用 | 任务写进常驻会话 |
+ * | `""` | 无路由（路由关 / 没命中） | 语音助手自己处理 |
+ *
+ * 后两者无论算不算"干活"，都是**用户已经在跟助手本人对话**的那条路径
+ * —— 它没有"派错人"的风险，所以不需要工单。
+ *
+ * @param workerId - 路由结果里的目标 id。
+ * @returns 是否是真专家（非保留 id、且非空）。
+ */
+export function isExpertTarget(workerId) {
+	if (typeof workerId !== "string") return false;
+	if (workerId === "") return false;
+	if (workerId === ROOT_WORKER_ID) return false;
+	return true;
+}
+
+/**
+ * 这条路由结果**要不要出工单等二次确认**。
+ *
+ * ## 范围经用户裁定收窄为「仅专家」
+ *
+ * V2.4.8 首版的范围是「专家派单 **+ 根助手任务**」（凡识别出"要干活"就确认）。
+ * 用户随后裁定收窄：**只对专家** —— 通用 / 语音助手自己的任务**直接执行**，
+ * 不再念工单。理由是这两条路径没有"派错人"的风险（任务落在用户正在对话的
+ * 这个助手里，识别错字顶多是"它理解偏了"，用户当场就能看出来并纠正），
+ * 而专家派单是**不可挽回**的（后台真的去动文件、跑命令）。
+ *
+ * **注意这不是"把闸关小一点"，而是判据的分层**：`enabled` 仍然是总开关
+ * （关掉它，专家也不再确认，退回 V2.4.7 的直接派单），是与"目标是不是专家"
+ * **正交**的两个条件，两者都要满足才出工单。
+ *
+ * @param workerId - 路由结果里的目标 id。
+ * @param enabled - `confirm.enabled`；显式 `false` 时一律不出工单。
+ * @returns 是否出工单等确认。
+ */
+export function requiresWorkOrder(workerId, enabled = true) {
+	if (enabled === false) return false;
+	return isExpertTarget(workerId);
+}
+
+/**
  * 归一化：去掉空白、标点、符号并转小写，供词表匹配。
  *
  * 语音识别给的"确认"几乎不会和词表一模一样：会带语气词（"好呀"）、

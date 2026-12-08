@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 /**
- * V2.4.8 真浏览器**工单确认闸**回归探针（npm run probe:work-order）。
+ * V2.4.9 真浏览器**工单确认闸**回归探针（npm run probe:work-order）。
  *
  *     node tools/cdp-work-order-probe.mjs [url]
  *
  * ## 为什么必须有这一支（单测证明不了的部分）
  *
  * 需求：「用户意图识别和任务分发之前，需要按照工单模式确认再分发，
- * 用语音二次确认才分发」。
+ * 用语音二次确认才分发」—— **范围仅限专家**（用户随后裁定收窄；通用与
+ * 语音助手自己的任务直接执行，不出工单）。
  *
  * `tests/client-core.test.mjs` 已经用替身证明"控制器会不会把 `/delegate`
  * 推迟到确认之后"——但它**证明不了这条闸在真浏览器里真的接上了**：
@@ -170,8 +171,8 @@ try {
 		if (ready === true) break;
 		await sleep(500);
 	}
-	check("调试面挂上工单诊断钩子（bundle 是 V2.4.8）", ready === true);
-	if (ready !== true) throw new Error("调试钩子未挂上（bundle 可能不是 V2.4.8）");
+	check("调试面挂上工单诊断钩子（bundle 是 V2.4.8+）", ready === true);
+	if (ready !== true) throw new Error("调试钩子未挂上（bundle 可能不是 V2.4.8+）");
 	await sleep(6000); // 等异步探测跑完
 
 	// 真实启用：off → standby（走完整 onTransition）。
@@ -309,7 +310,7 @@ try {
 				pending: ctrl.getSnapshot().pendingWorkOrder,
 			};
 
-			// ── ⑤ 唤醒分支同一条闸（三条确认入口之一，用户裁定含根助手任务）──
+			// ── ⑤ 唤醒分支同一条闸（三条确认入口之一）──
 			// 走真实 handleFinal（唤醒 + 内联指令），再走真实提交入口。
 			// 还原成宿主下发的原配置（连引用一起还原，见文件末尾）。
 			ctrl.config = origConfig;
@@ -328,6 +329,31 @@ try {
 				spoken: spoken.slice(),
 				pending: ctrl.getSnapshot().pendingWorkOrder,
 				log: ctrl.workOrderLog.slice(-4),
+			};
+
+			// ── ⑤b 确认范围收窄：**通用路径不出工单、直接执行**（用户裁定）──
+			// 把 routeFn 换成回 general，走真实 runCommand，验证它**不**进闸。
+			// 反面（本次变更之前的旧行为）是它也念工单、等 20 秒 ——
+			// 那样每句普通指令都会先被念一遍，助手显得又慢又啰嗦。
+			delegated.length = 0;
+			asks.length = 0;
+			spoken.length = 0;
+			const generalLogStart = ctrl.workOrderLog.length;
+			reset();
+			ctrl.routeFn = async function () {
+				return { worker: 'general', task: '整理 D 盘的报表', via: 'stub' };
+			};
+			await ctrl.runCommand('帮我规划一下这周的学习安排');
+			out.general = {
+				delegated: delegated.slice(),
+				asks: asks.length,
+				spoken: spoken.slice(),
+				pending: ctrl.getSnapshot().pendingWorkOrder,
+				log: ctrl.workOrderLog.slice(generalLogStart),
+				status: ctrl.machine.get(),
+			};
+			ctrl.routeFn = async function () {
+				return { worker: targetId, task: '整理 D 盘的报表', via: 'stub' };
 			};
 
 			// ── ⑥ 作废入口：休眠必须把工单丢掉 ──
@@ -411,6 +437,19 @@ try {
 	check("⑤ 唤醒分支：指令进闸后也不直接派单", (inline.delegated ?? []).length === 0, JSON.stringify(inline.delegated));
 	check("⑤ 唤醒分支：生成了工单并念了出来", (inline.pending !== null && inline.pending !== undefined) && (inline.spoken ?? []).length >= 1, JSON.stringify({ pending: inline.pending, spoken: inline.spoken }));
 
+	const general = out.general ?? {};
+	/**
+	 * ⑤b 本次变更的**核心**：通用（general）路径**不进闸**。
+	 *
+	 * 用户裁定把确认范围收窄为「仅专家」—— 通用 / 语音助手自己的任务直接
+	 * 执行，不再念工单、不再等 20 秒。这条断言在**改回宽范围**（V2.4.8 首版
+	 * 行为）时必须变红，否则它测的其实是"碰巧没出工单"。
+	 */
+	check("⑤b 通用路径：**不**生成工单（用户裁定只对专家确认）", general.pending === null || general.pending === undefined, JSON.stringify(general.pending));
+	check("⑤b 通用路径：零旁白（没念工单）", (general.spoken ?? []).length === 0, JSON.stringify(general.spoken));
+	check("⑤b 通用路径：也没走委托", (general.delegated ?? []).length === 0, JSON.stringify(general.delegated));
+	check("⑤b 通用路径：流水里没有 asked", !(general.log ?? []).some((row) => row.action === "asked"), JSON.stringify(general.log));
+
 	const dropped = out.dropped ?? {};
 	check("⑥ 休眠前确实有工单（否则这条对照无意义）", dropped.hadOrder === true, JSON.stringify(dropped.hadOrder));
 	check("⑥ 休眠把工单一并丢掉", dropped.pending === null, JSON.stringify(dropped.pending));
@@ -431,4 +470,4 @@ if (failures.length > 0) {
 	console.error(`\n${failures.length} 项失败：${failures.join(" / ")}`);
 	process.exit(1);
 }
-console.log("\nV2.4.8 工单确认闸真浏览器回归通过");
+console.log("\n工单确认闸真浏览器回归通过（V2.4.9：范围仅专家）");
