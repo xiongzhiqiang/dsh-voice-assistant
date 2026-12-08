@@ -93,7 +93,27 @@ async function readToken(timeoutMs = 15000) {
 	return "";
 }
 
-const deadline = Date.now() + 90000;
+/**
+ * 就绪等待上限。
+ *
+ * ⚠️ **不要**改小，更**不要**超时即判失败：V2.5 之后宿主冷启动（建任务库、
+ * 注册记忆、拉 LLM 模型目录且**外网抖动时带重试**）实测会**超过 90 秒**。
+ * 早先写死 90s，后果是「DSH 其实已经起来了，脚本却报没就绪、置退出码 1、
+ * 连状态文件都没写」—— 真机踩到，误判比慢等代价大得多。
+ */
+const READY_TIMEOUT_MS = 300000;
+
+/** 写状态文件并把可直接打开的 URL 打出来（就绪即刻、迟到就绪补写，共用一份）。 */
+async function publish(status) {
+	const token = await readToken();
+	const url = token === "" ? "http://127.0.0.1:3080/" : `http://127.0.0.1:3080/?token=${token}`;
+	writeFileSync(STATE, `${JSON.stringify({ pid: dsh.pid, port: 3080, status, token, url, at: new Date().toISOString() }, null, 2)}\n`, "utf8");
+	console.log(`DSH 已就绪（pid ${dsh.pid}，首页 ${status}）`);
+	console.log(`打开这个 URL：${url}`);
+	console.log(`状态文件：${STATE}`);
+}
+
+const deadline = Date.now() + READY_TIMEOUT_MS;
 let status = null;
 while (Date.now() < deadline) {
 	await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -102,31 +122,38 @@ while (Date.now() < deadline) {
 	if (dsh.exitCode !== null) break;
 }
 
+let announced = status !== null;
+if (status !== null) await publish(status);
 if (status === null) {
-	console.error(`90s 内没等到 3080 就绪。exit=${dsh.exitCode}`);
+	// 到点还没就绪 ≠ 失败：子进程还活着，就继续等（心跳里补探测 + 补写状态）。
+	// 只有**子进程真的退出**才判失败 —— 那才是"起不来"。
+	console.error(`${READY_TIMEOUT_MS / 1000}s 内没等到 3080 就绪（exit=${dsh.exitCode}）—— 继续等，不误判失败`);
 	try {
 		console.error("stdout:", readFileSync(LOG, "utf8").slice(-1000) || "(空)");
 		console.error("stderr:", readFileSync(ERR, "utf8").slice(-1000) || "(空)");
 	} catch {
 		// 读不到就算了。
 	}
-	process.exitCode = 1;
-} else {
-	const token = await readToken();
-	const url = token === "" ? "http://127.0.0.1:3080/" : `http://127.0.0.1:3080/?token=${token}`;
-	writeFileSync(STATE, `${JSON.stringify({ pid: dsh.pid, port: 3080, status, token, url, at: new Date().toISOString() }, null, 2)}\n`, "utf8");
-	console.log(`DSH 已就绪（pid ${dsh.pid}，首页 ${status}）`);
-	console.log(`打开这个 URL：${url}`);
-	console.log(`状态文件：${STATE}`);
-	// 心跳：让人能从日志确认它还活着（同时把进程钉住）。
-	let beat = 0;
-	setInterval(() => {
-		beat += 1;
-		const code = dsh.exitCode;
-		if (code !== null) {
-			console.log(`[心跳 ${beat}] DSH 已退出（code ${code}）`);
-			process.exit(1);
-		}
-		if (beat % 6 === 0) console.log(`[心跳 ${beat}] 仍在运行（端口 ${status}）`);
-	}, 10000);
 }
+
+// 心跳：让人能从日志确认它还活着（同时把进程钉住）。
+// 迟到就绪时也在这里补探、补写状态文件 —— 慢启动不该留下一个空的 pid/token。
+let beat = 0;
+setInterval(async () => {
+	beat += 1;
+	const code = dsh.exitCode;
+	if (code !== null) {
+		console.log(`[心跳 ${beat}] DSH 已退出（code ${code}）`);
+		process.exit(1);
+	}
+	if (!announced) {
+		const probeStatus = await probe();
+		if (probeStatus !== null) {
+			announced = true;
+			await publish(probeStatus);
+			status = probeStatus;
+		}
+		return;
+	}
+	if (beat % 6 === 0) console.log(`[心跳 ${beat}] 仍在运行（端口 ${status}）`);
+}, 10000);
