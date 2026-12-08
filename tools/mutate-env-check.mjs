@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 /**
- * 负向对照（变异测试）：环境检测的断言在实现被拿掉时必须变红。
+ * 负向对照（变异测试）：环境准备的断言在实现被拿掉时必须变红。
  *
  * ## 为什么这条尤其要做
  *
- * 环境检测的失效模式**全是静默的**：
+ * 环境准备的失效模式**全是静默的**：
  * - 把超时判据摘掉 → 报给用户的原因从「超时」变成「退出码非零」，
- *   功能看着正常（照样拦住派单），只是用户拿到错的下一步；
- * - 把 TTL 判据摘掉 → 缓存永不过期，用户改了环境却一直被告知"没准备好"；
- * - 把 `declared` 判据摘掉 → 「没声明」被当成「检测失败」，**所有**没写
- *   `env` 的专家都被拦下派单 —— 这是最严重的一种，而它连报错都没有。
+ *   功能看着正常（照样判不通过），只是用户拿到错的下一步；
+ * - 把 `declared` 判据摘掉 → 「没声明 env」被当成「检测失败」，
+ *   **所有**没写 `env` 的专家都被判环境不过 —— 而它连报错都没有；
+ * - 把「复检」摘掉 → install 退出码 0 就算环境好了，任务带着坏环境开跑；
+ * - 把 `prepare` 从任务书里摘掉 → 专家退回手敲 `set`，漏复检的通道重新打开；
+ * - 把 `--no-warnings` 或路径引号摘掉 → 专家敲命令报错，**只有真机才暴露**。
  *
  * 脚本对每个变异：改源码 → 跑测试 → 期望**出现失败** → 立刻还原。
  * 锚点必须在文件里**恰好出现一次**，否则报 `ANCHOR-MISS` 退出 ——
@@ -41,8 +43,8 @@ const MUTATIONS = [
 	{
 		file: ENV,
 		name: "判据：用宽松判断放行（code 为 null 时也算退出码 0）",
-		anchor: "\tif (code !== 0) return { ok: false, reason: \"exit-code\", detail: stderr !== \"\" ? stderr : stdout };",
-		replacement: "\tif (code === null) return { ok: true, reason: \"ok\", detail: \"\" };\n\tif (code !== 0) return { ok: false, reason: \"exit-code\", detail: stderr !== \"\" ? stderr : stdout };",
+		anchor: '\tif (code !== 0) return { ok: false, reason: "exit-code", detail: stderr !== "" ? stderr : stdout };',
+		replacement: '\tif (code === null) return { ok: true, reason: "ok", detail: "" };\n\tif (code !== 0) return { ok: false, reason: "exit-code", detail: stderr !== "" ? stderr : stdout };',
 	},
 	{
 		file: ENV,
@@ -53,31 +55,19 @@ const MUTATIONS = [
 	{
 		file: ENV,
 		name: "未声明：把「没写 env」当成检测失败（拦下所有无 env 的专家）",
-		anchor: '\t\tif (normalized.declared !== true) {\n\t\t\treturn { ok: true, declared: false, cached: false, triedInstall: false, verdict: { ok: true, reason: "ok", detail: "" } };\n\t\t}',
-		replacement: '\t\tif (normalized.declared !== true) {\n\t\t\treturn { ok: false, declared: false, cached: false, triedInstall: false, verdict: { ok: false, reason: "exit-code", detail: "" } };\n\t\t}',
-	},
-	{
-		file: ENV,
-		name: "缓存：TTL 判据摘掉（缓存永不过期）",
-		anchor: "if (hit !== undefined && clock() - hit.at < ttlMs && hit.check === normalized.check) {",
-		replacement: "if (hit !== undefined && hit.check === normalized.check) {",
-	},
-	{
-		file: ENV,
-		name: "缓存：不再比对检测命令（改了命令仍用旧结论）",
-		anchor: "if (hit !== undefined && clock() - hit.at < ttlMs && hit.check === normalized.check) {",
-		replacement: "if (hit !== undefined && clock() - hit.at < ttlMs) {",
+		anchor: '\tif (normalized.declared !== true) {\n\t\treturn { ok: true, declared: false, triedInstall: false, verdict: { ok: true, reason: "ok", detail: "" } };\n\t}',
+		replacement: '\tif (normalized.declared !== true) {\n\t\treturn { ok: false, declared: false, triedInstall: false, verdict: { ok: false, reason: "exit-code", detail: "" } };\n\t}',
 	},
 	{
 		file: ENV,
 		name: "流程：安装后不重测（沿用安装前的失败结论）",
-		anchor: '\t\t\tverdict = classifyProbe(await execOne(normalized.check, normalized.timeoutMs));',
-		replacement: "\t\t\t// 变异：不重测",
+		anchor: '\t\tverdict = classifyProbe(await runOne(normalized.check, normalized.timeoutMs));',
+		replacement: "\t\t// 变异：不重测",
 	},
 	{
 		file: ENV,
 		name: "流程：没写 install 也尝试安装（不能替用户装东西）",
-		anchor: "if (verdict.ok !== true && normalized.install !== \"\") {",
+		anchor: 'if (verdict.ok !== true && normalized.install !== "") {',
 		replacement: "if (verdict.ok !== true) {",
 	},
 	{
@@ -88,15 +78,63 @@ const MUTATIONS = [
 	},
 	{
 		file: ENV,
-		name: "自省：probes 把缓存命中也算进去（到底跑没跑变得不可观测）",
-		anchor: "\t\tconst hit = cache.get(id);\n\t\tif (hit !== undefined && clock() - hit.at < ttlMs && hit.check === normalized.check) {",
-		replacement: "\t\tconst hit = cache.get(id);\n\t\tprobes += 1;\n\t\tif (hit !== undefined && clock() - hit.at < ttlMs && hit.check === normalized.check) {",
+		name: "流程：未通过时不记日志（排障时无从下手）",
+		anchor: '\tif (verdict.ok !== true) {\n\t\tlogger?.warn?.(`voice-assistant: 环境准备未通过 —— ${verdict.reason}：${verdict.detail}`);\n\t}\n',
+		replacement: "",
 	},
 	{
 		file: ENV,
 		name: "声明：超时值不夹取（用户写 1 毫秒就被照单接受）",
 		anchor: "\treturn Math.max(ENV_TIMEOUT_MIN_MS, Math.min(ENV_TIMEOUT_MAX_MS, Math.round(n)));",
 		replacement: "\treturn Math.round(n);",
+	},
+	{
+		file: ENV,
+		name: "声明：installTimeoutMs 不继承 timeoutMs（用户设的时限静默失效）",
+		anchor: "\t\tinstallTimeoutMs: clampMs(raw.installTimeoutMs, clampMs(raw.timeoutMs, ENV_TIMEOUT_DEFAULT_MS)),",
+		replacement: "\t\tinstallTimeoutMs: clampMs(raw.installTimeoutMs, ENV_TIMEOUT_DEFAULT_MS),",
+	},
+	{
+		file: ENV,
+		name: "回报命令：摘掉 --no-warnings（专家误把警告当成自己失败）",
+		anchor: '\tconst parts = [quoteIfNeeded(node), "--no-warnings", quoteIfNeeded(cli)];',
+		replacement: "\tconst parts = [quoteIfNeeded(node), quoteIfNeeded(cli)];",
+	},
+	{
+		file: ENV,
+		name: "回报命令：路径不加引号（含空格/中文路径会被 shell 断成两截）",
+		anchor: '\tif (/[\\s"\'&|<>()^]/.test(text)) return `"${text.replace(/"/g, \'\\\\"\')}"`;',
+		replacement: "\treturn text;",
+	},
+	{
+		file: ENV,
+		name: "回报命令：不传专家目录（自定义 expertDirs 部署下 prepare 读不到声明）",
+		anchor: '\tif (expertsDir !== "") parts.push("--experts-dir", quoteIfNeeded(expertsDir));\n',
+		replacement: "",
+	},
+	{
+		file: ENV,
+		name: "任务书：不给 prepare（专家退回手敲 set，漏复检的通道重开）",
+		anchor: '\t\tlines.push(`${cli} prepare --task ${quoteIfNeeded(taskId)}`);',
+		replacement: '\t\tlines.push(`${cli} set --task ${quoteIfNeeded(taskId)} --status env_ok`);',
+	},
+	{
+		file: ENV,
+		name: "任务书：没声明 env 时也拼一段（往提示词里塞空壳步骤）",
+		anchor: "\tif (spec.declared !== true) return \"\";\n\tconst taskId = String(params.taskId ?? \"\").trim();\n\tif (taskId === \"\") return \"\";",
+		replacement: "\tconst taskId = String(params.taskId ?? \"\").trim() || \"t-unknown\";",
+	},
+	{
+		file: ENV,
+		name: "自省：不标记 mode（排障时要靠猜才知道归属）",
+		anchor: '\treturn { mode: "expert", experts };',
+		replacement: "\treturn { experts };",
+	},
+	{
+		file: ENV,
+		name: "白名单：放行 host-only 状态（专家可替用户确认完成）",
+		anchor: "\treturn status === TASK_STATUS.ENV_OK || status === TASK_STATUS.ENV_FAILED || status === TASK_STATUS.RUNNING;",
+		replacement: "\treturn true;",
 	},
 ];
 

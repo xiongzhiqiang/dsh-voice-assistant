@@ -87,8 +87,8 @@ const MUTATIONS = [
 	{
 		file: CONTROLLER,
 		name: "资源：`dispose()` 漏清窗口计时器（Node 回归进程十分钟不退出）",
-		anchor: "\t\tclearTimeout(this.taskConfirmTimer);\n\t\tthis.taskConfirmTimer = null;\n\t\tthis.pendingTaskConfirm = null;\n\t\tthis.turnGate.dispose();",
-		replacement: "\t\tthis.turnGate.dispose();",
+		anchor: "\t\tclearTimeout(this.taskConfirmTimer);\n\t\tthis.taskConfirmTimer = null;\n\t\tthis.pendingTaskConfirm = null;\n\t\t// 需求变更：追加挂起的计时器同理。",
+		replacement: "\t\tthis.pendingTaskConfirm = null;\n\t\t// 需求变更：追加挂起的计时器同理。",
 	},
 	{
 		file: CONTROLLER,

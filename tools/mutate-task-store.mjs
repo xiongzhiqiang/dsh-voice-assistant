@@ -69,7 +69,7 @@ const MUTATIONS = [
 	{
 		file: STORE,
 		name: "唯一性/初始态：建任务不再校验初始状态",
-		anchor: '\t\tif (!TASK_INITIAL_STATUSES.includes(status)) {\n\t\t\t// 建任务只允许落在这两个初始态：环境检测先跑，见 task-status.js。\n\t\t\treturn { ok: false, reason: "illegal-initial-status" };\n\t\t}',
+		anchor: '\t\tif (!TASK_INITIAL_STATUSES.includes(status)) {\n\t\t\t// 建任务只允许落在初始态（`env_checking` / `env_ok`），见 task-status.js。\n\t\t\treturn { ok: false, reason: "illegal-initial-status" };\n\t\t}',
 		replacement: '',
 	},
 	{

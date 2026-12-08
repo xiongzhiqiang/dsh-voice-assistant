@@ -785,7 +785,80 @@ check("碎片判定不误伤真结论", condenseArtifacts("已生成报告，保
 			store.close();
 		}
 
-		// ③ 专家失败 → `run_failed`（需求 4 的「运行出错」），原因入库存档。
+		// ③ 需求变更：**声明了 env 的专家**落 `env_checking`（不是 `env_ok`），
+		//    且任务书里带上"该准备什么 + 怎么回报"。
+		//
+		// ## 为什么这条必须有（而不是"顺手多测一条"）
+		//
+		// 环境检测归专家之后，`env_checking` 是**唯一**诚实的起点：宿主并不知道
+		// 专家的环境好不好（它只知道用户写在 JSON 里的那条命令）。若这里仍落
+		// `env_ok`，用户在环境真正装好之前就会看到"环境准备好了" —— 而这是
+		// **静默的**：状态在动，只是动错了。同时，任务书若不注入，专家拿不到
+		// 回报命令，状态会永远停在 `env_checking`（界面上"正在准备环境"不动）。
+		{
+			const ctx = makeCtx();
+			const coder = makeAgent(ctx, "envstore");
+			const dir = mkdtempSync(join(tmpdir(), "xfv-deleg-env-"));
+			const store = createTaskStore({ file: join(dir, "tasks.db") });
+			const config = normalizeConfig({
+				routing: {
+					workers: [
+						{
+							id: "coder",
+							label: "阿码",
+							env: { check: "python -c 'import pysam'", install: "pip install pysam", timeoutMs: 9000 },
+						},
+					],
+					// 真实部署里 `index.js` 一定会补上专家目录（没配就补默认目录），
+					// 这里照真实形态配一个 —— 顺带验"配了就会传给 CLI"。
+					expertDirs: [join(dir, "experts")],
+				},
+			});
+			const hub = createDelegationHub(ctx, config, {
+				workers: [{ id: "coder", label: "阿码", agent: coder.agent }],
+				tasks: store,
+				nodePath: process.execPath,
+				cliPath: join(dir, "lib", "task-status-cli.mjs"),
+			});
+			const result = hub.submit("coder", "跑一遍比对");
+			const created = store.getTask(result.jobId);
+			check("声明了 env 的专家：派单当场落 env_checking（不是乐观的 env_ok）", created?.status, "env_checking");
+			check("派单返回值带上短码（播报要给用户念的）", Number(result.short ?? 0) > 0, true);
+
+			check("任务确实投进了专家", await waitFor(() => coder.state.calls.length > 0), true);
+			// 正文在 identified message 的 `content[0].text`（裸对象会让 worker
+			// resume 报 "lacks an identified message"，所以这里顺着真实形状取）。
+			const sent = String(coder.state.calls[0]?.content?.[0]?.text ?? "");
+			check("任务书注入到专家正文里", sent.includes("环境准备"), true);
+			check("任务书给出检测命令", sent.includes("import pysam"), true);
+			check("任务书给出回报命令（缺了它状态永远停在「环境检测中」）", sent.includes("prepare --task"), true);
+			check("任务书带上专家目录（否则 CLI 在自定义部署下读不到声明）", sent.includes("--experts-dir"), true);
+
+			// 收尾：专家干完 → `run_done`。
+			//
+			// 注意这里**不制造**"漏报 running"的补路场景：宿主在投递时会自己
+			// 推进 `running`（那是"已投递给专家"，与专家报的不冲突），所以
+			// 收尾时是从 `running` 直达 `run_done`，补路用不上。真正的补路
+			// 判据（`settleStatus` + `pathBetween`）由 `tests/task-store.test.mjs`
+			// 的四场景用例守着 —— 那里能把状态摆到任意位置再触发收尾。
+			coder.agent.finish(0, "比对做完了");
+			check(
+				"专家完成后推进到 run_done",
+				await waitFor(() => store.getTask(result.jobId)?.status === "run_done"),
+				true,
+			);
+			const done = store.getTask(result.jobId);
+			check("结果正文入库存档", String(done?.result).includes("比对做完了"), true);
+			check(
+				"流水完整记录环境态 → 运行态 → 完成态（含专家全程没报过状态的情形）",
+				store.timeline(result.jobId).map((row) => row.to),
+				["env_checking", "running", "run_done"],
+			);
+			hub.dispose();
+			store.close();
+		}
+
+		// ③b 专家失败 → `run_failed`（需求 4 的「运行出错」），原因入库存档。
 		{
 			const ctx = makeCtx();
 			const coder = makeAgent(ctx, "failstore");

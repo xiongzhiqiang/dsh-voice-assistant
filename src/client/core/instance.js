@@ -12,7 +12,7 @@
  * 会直接不渲染，不会访问到已释放的引擎。
  */
 
-import { asrStatus } from "./runtime.js";
+import { asrStatus, tasks as fetchTasks } from "./runtime.js";
 
 /** 当前控制器。 */
 let current = null;
@@ -400,6 +400,70 @@ export function setController(controller) {
 				confirmWindowMs: controller.config?.tasks?.confirmWindowMs ?? null,
 				/** 是否正在念旁白（追问本身走 `speakAside`，不关麦）。 */
 				asideSpeaking: controller.asideSpeaking === true,
+			}),
+			/**
+			 * V2.5 任务进度**现查**（需求 2 的排障入口）。
+			 *
+			 * ## 为什么这里必须是"动作"而不是纯读快照
+			 *
+			 * 需求 2 的进度**不走语音直答**（见 `runtime.js` 的 `tasks()` 注释：
+			 * 用户的"那个报表到哪了"走正常指令链路进根助手，靠
+			 * `registerTaskMemory` 注入的进度段回答）。所以"进度到底对不对"
+			 * 在**语音链路上不可直接观测** —— 只能看它进了上下文之后模型
+			 * 怎么答，而那是 LLM 的行为，探针断言不了。
+			 *
+			 * 这个入口把**宿主库里的真值**直接摊开，让探针能一步断言：
+			 *   - `counts` 与 `items` 的条数是否自洽；
+			 *   - 有没有卡在 `announced`（播报了但没人确认）的任务；
+			 *   - `speech` 是不是一句能直接念的话（空串 = 没有未了结任务，
+			 *     与"读库失败"必须区分得开 —— 后者会 503）。
+			 *
+			 * ⚠️ 名字避开 `ask` / `feed` / `submit` / `wake` 这些**动作钩子**
+			 * （见 `wakeInfo` 的长注释：曾因重名让 6 个脚本静默失效）。
+			 * `tasksInfo` 刻意与上面的 `tasks()`（纯读诊断）区分开。
+			 *
+			 * @returns `/tasks` 的原始响应；失败时返回 `{ ok:false, error }`。
+			 */
+			tasksInfo: async () => {
+				try {
+					return await fetchTasks();
+				} catch (error) {
+					return { ok: false, error: String(error?.message ?? error) };
+				}
+			},
+			/**
+			 * 需求变更：点名任务链路的自省（`pendingAppend` + 流水 + 直查）。
+			 *
+			 * ## 为什么必须有这条线
+			 *
+			 * 这条链路的失败方向**全是静默的** —— 用户说了"任务 7 追加：换成
+			 * hg38"，而宿主可能因为判据没认出来回了 `none`（那句话被当成普通
+			 * 指令派出去）、编号不存在、挂起了但没人点头、点头了但宿主拒绝
+			 * 重派。界面上**一种都区分不出来**（用户只知道自己说了一句话，
+			 * 然后什么也没发生）。
+			 *
+			 * `log` 是唯一能区分"没认出来"与"认出来了但没挂上"的证据。
+			 *
+			 * ## 名字避开既有钩子
+			 *
+			 * `tasks()` 已经存在（结果确认链路），所以这里叫 `taskRef()` ——
+			 * 同名会**静默覆盖**（本项目踩过：一次重名让 6 个脚本失效）。
+			 *
+			 * @returns `{ pending, log, configured }`。
+			 */
+			taskRef: () => ({
+				/** 正等用户点头的追加（`null` = 没有）。 */
+				pending: controller.appendView(),
+				/** 点名/追加流水（最多 20 条，见 `taskRefLog` 的注释）。 */
+				log: controller.taskRefLog.slice(),
+				/**
+				 * `tasks` 配置块到了没有。与 `workOrder().enabled` 同坑：
+				 * `enabled !== false` 在 `undefined` 时**也成立**，所以只读一个
+				 * 布尔量分不出"功能开着"与"配置根本没下发"。
+				 */
+				configured: controller.config?.tasks !== undefined && controller.config?.tasks !== null,
+				/** 追加核对窗口（毫秒）；null = 用了兜底值。 */
+				confirmWindowMs: controller.config?.tasks?.confirmWindowMs ?? null,
 			}),
 			/**
 			 * 识别流水（V2.4.4）：每段音频的字节数/耗时/原文/是否丢弃/是否命中。

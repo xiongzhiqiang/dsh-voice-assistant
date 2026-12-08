@@ -399,7 +399,79 @@ export async function taskAnnounce(id, speech = "") {
 }
 
 /**
+ * 需求变更：**点名一个任务**（"任务 7 怎么样了" / "给任务 7 追加：换成 hg38"）。
+ *
+ * ## 为什么客户端只发原话、不做任何解析
+ *
+ * 用户裁定的规则是「任务边界由用户指定」，而判定"这句在指哪个任务"要靠
+ * 词表与编号解析（`parseTaskRef`），**词表只能有一份**。客户端自己再认一遍
+ * "任务"两个字，就又多出一份判据 —— 漂移的后果是"客户端认为是查询、宿主
+ * 认为是追加"，两边对同一句话的处置不同（本项目反复吃过这个亏）。
+ *
+ * 所以客户端把**用户原话**整句发上去，宿主判定并回一句可直接念的话术。
+ *
+ * ## 三种 kind 的处置（调用方按它走）
+ *
+ * - `none`   → 不是点名，**继续走普通指令链路**（这轮不该被消费）；
+ * - `query`  → 念 `speech`，这一轮被消费（用户就是想听进度）；
+ * - `append` → 念 `speech`（核对句），等用户点头后再调 `taskAppend`。
+ *
+ * @param text - 用户原话。
+ * @returns `{ ok, kind, short, rest, matched, found?, accepted?, task?, speech? }`。
+ */
+export async function taskRef(text) {
+	const response = await request("/tasks/ref", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ text: String(text ?? "") }),
+	});
+	return response.json();
+}
+
+/**
+ * 需求变更：**确认之后真正追加**（同一 task id 补要求并重跑）。
+ *
+ * 与工单闸完全同构：`taskRef` 只做判定与念核对句（无副作用），本函数在
+ * 用户点头之后才落库并重派。合成一步的话，识别错的追加会**直接改掉**任务
+ * 正文并重跑 —— 用户还没来得及看见就走了。
+ *
+ * @param id - 任务 id（从 `taskRef` 的 `task.id` 取）。
+ * @param addition - 已切好的追加正文（`taskRef` 返回的 `rest`）。
+ * @returns `{ ok, id, short, task?, speech, error? }`。
+ */
+export async function taskAppend(id, addition) {
+	const response = await request(`/tasks/${encodeURIComponent(String(id))}/append`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ addition: String(addition ?? "") }),
+	});
+	return response.json();
+}
+
+/**
  * V2.5 进度汇总（需求 2）：未了结的任务 + 可直接念的 `speech`。
+ *
+ * ## ⚠️ 这个函数**目前没有调用方**（诚实记录，别误以为是死代码疏忽）
+ *
+ * 需求 2 的「便于告诉用户进度」**已经有出口，而且比这个更好**：
+ * 用户的"任务到哪了"是一句自然语言，走的是正常指令链路 →
+ * 根助手（小凤）。而宿主侧 `registerTaskMemory()` 已经把进度**主动
+ * 注入了它的上下文**（每次组装 prompt 现读任务库）。
+ *
+ * 为什么不让客户端规则匹配"进度"字样、直接念这个接口的 `speech`：
+ *   1. **判据会重复**：`renderProgressSpeech` 已经写在宿主，客户端再
+ *      按关键词拦一道，就又多出一份"什么算问进度"的判据（本项目反复
+ *      吃过判据漂移的亏）；
+ *   2. **问答被截断**：用户很少只问"进度"两个字 —— "刚才那个报表到哪了"
+ *      后面往往跟着"顺便把日期的口径改成上季度"。规则拦下来只会念一段
+ *      固定文案，**后半句直接丢掉**；
+ *   3. **语气对不上**：走 LLM 才能顺着他刚才那句话回答，而不是播报
+ *      一段模板。
+ *
+ * 留着它是为了**探针与排障**（真机上一步拿到"库里现在有几个任务、
+ * 卡在哪儿"），以及将来若要做"面板上的进度卡片"可直接复用它。
+ * 若哪天决定改成语音直答，**判据必须落在宿主**（同 `/tasks` 的纪律）。
+ *
  * @returns `{ ok, total, counts, items, speech }`。
  */
 export async function tasks() {

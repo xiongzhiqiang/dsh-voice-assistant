@@ -65,7 +65,7 @@ import { playChime, unlockAudio } from "./chime.js";
 import { createPlaybackLedger, createSeqWatermark, withinCatchup } from "./ledger.js";
 import {
 	polish, route, delegate, reports as fetchReports, interactions as fetchInteractions,
-	taskAnnounce, taskReply,
+	taskAnnounce, taskReply, taskRef, taskAppend,
 	listExperts, addExpert, removeExpert,
 	listSessions, createSession, switchSession, closeSession,
 	setSessionStatus, renameSession,
@@ -150,10 +150,19 @@ export class VoiceController {
 		 * 绝不能被判成点头」—— 前者要靠观察"宿主到底收没收到那次回调"，
 		 * 后者要靠观察"宿主回的 action 是什么"。两条都过不了 HTTP 替身。
 		 *
-		 * @param options.io - `{ taskAnnounce?, taskReply? }`。
+		 * @param options.io - `{ taskAnnounce?, taskReply?, taskRef?, taskAppend? }`。
 		 */
 		this.taskAnnounceFn = options.io?.taskAnnounce ?? taskAnnounce;
 		this.taskReplyFn = options.io?.taskReply ?? taskReply;
+		/**
+		 * 需求变更：点名任务的判定与追加（走宿主，判据只有一份）。
+		 *
+		 * 两个都必须可注入 —— 单测要能观察"到底有没有把用户原话送上去"
+		 * 以及"宿主回 `none` 时有没有继续走普通链路"。用 HTTP 替身测不了
+		 * 这两条（那正是"假绿"的典型形态）。
+		 */
+		this.taskRefFn = options.io?.taskRef ?? taskRef;
+		this.taskAppendFn = options.io?.taskAppend ?? taskAppend;
 
 		/**
 		 * 用户在 UI 里选的 ASR 偏好（`{ engine, language, manual }`）。
@@ -276,6 +285,27 @@ export class VoiceController {
 			 * 这个恰恰是靠屏幕才能想起。
 			 */
 			pendingTaskConfirm: null,
+			/**
+			 * 需求变更：正等用户点头的**追加**（没有则为 `null`）。
+			 *
+			 * ## 为什么单独一张、不复用工单闸或结果确认
+			 *
+			 * 三者的**判据完全不同**，混用一张会让"确认"指错东西：
+			 * - 工单闸：判"要不要派这单新的"（`classifyOrderReply`）；
+			 * - 结果确认：判"这个结果行不行"（`classifyTaskReply`）；
+			 * - 追加：判"这条补充要求对不对"（走 `classifyOrderReply` 同一套
+			 *   确认/取消词，但**动作**是改同一 id 的正文并重跑）。
+			 *
+			 * 合成一张的后果是用户说"确认"时，系统要在三种语义里猜一种 ——
+			 * 而猜错是**不可逆**的（追加会真的改掉任务正文并重跑）。
+			 *
+			 * ## 生命周期
+			 *
+			 * 与工单闸同档：**每个状态迁走时都丢掉**（进播报态会关麦、休眠
+			 * 等于助手哑了）。它比结果确认更紧，因为结果确认不拦任何东西，
+			 * 而这张挂起正等着用户的一句话。
+			 */
+			pendingAppend: null,
 		};
 
 		/**
@@ -677,6 +707,40 @@ export class VoiceController {
 		 *   - `error`：链路抛错（带 `message`）。
 		 */
 		this.taskConfirmLog = [];
+
+		/**
+		 * 需求变更：正等用户点头的**追加**（`{id,short,task,addition,speech,…}`）。
+		 *
+		 * ## 生命周期与工单闸同档（比结果确认紧）
+		 *
+		 * 结果确认不拦任何东西，所以它连休眠都不丢；而这张挂起**正等着用户的
+		 * 一句话**（"确认吗？"问了还没答）。助手一旦听不见（进播报态关麦、
+		 * 休眠、停用），这句话就永远等不到了 —— 必须丢掉，否则下次唤醒时
+		 * 一句"确认"会被错配到一条十几分钟前的追加上（工单闸当初踩过这个坑）。
+		 */
+		this.pendingAppend = null;
+		/** 追加核对窗口的计时器（到点**出声**作废，见 `armAppendTimer`）。 */
+		this.appendTimer = null;
+		/**
+		 * 点名/追加链路的流水（需求变更，只读诊断线，最多 20 条）。
+		 *
+		 * 与 `workOrderLog` 同一条理由：这条链路的失败方向**全是静默的** ——
+		 * 用户说了"任务 7 追加…"而宿主回了 `none`（判据没认出来）、认出来了
+		 * 但编号不存在、挂起了却没人点头、点头了但宿主拒绝重派。界面上
+		 * 一种都区分不出来（用户只知道自己说了一句话，然后什么也没发生）。
+		 *
+		 * 每条 `{ at, action, ... }`，`action` ∈
+		 *   - `query`：点名问进度（带 `short` / `found`）；
+		 *   - `append-asked`：念了核对句，挂起等确认（带 `short` / `addition`）；
+		 *   - `append-rejected`：拒绝（编号不存在 / 已完成）；
+		 *   - `append-incomplete`：宿主回的载荷缺 id 或正文（版本不匹配）；
+		 *   - `append-expired`：窗口到点作废；
+		 *   - `append-dropped`：被顶掉 / 状态迁走；
+		 *   - `unknown`：宿主回了没见过的 `kind`（版本不匹配）；
+		 *   - `submitted`：用户点头，追加已提交（带 `ok`）；
+		 *   - `error`：链路抛错。
+		 */
+		this.taskRefLog = [];
 
 		this.machine.subscribe((to, from, event) => this.onTransition(to, from, event));
 
@@ -1224,6 +1288,9 @@ export class VoiceController {
 			// V2.4.8：工单一并丢掉。睡着的助手不可能再等确认，留着的话
 			// 下次唤醒时"确认"会被拿去答一张十几分钟前的旧工单。
 			this.discardWorkOrder("dropped", "sleep");
+			// 需求变更：追加挂起同档丢掉（它正等着用户的一句话；睡着的助手
+			// 听不到，留着只会让下次唤醒时一句"确认"错配到一条旧追加上）。
+			this.dropPendingAppend("sleep");
 			this.echoGuard.reset();
 			this.patch({ partial: "", pending: "", pendingDueAt: null });
 			if (to !== from) this.chime("sleep");
@@ -1245,6 +1312,8 @@ export class VoiceController {
 			// 因为窗口本来就是给"走开再回来"用的）。`OFF` 是例外 ——
 			// 停用期间听不见任何回答，留着必然错配。
 			this.dropTaskConfirm("off");
+			// 需求变更：追加挂起与工单同档 —— 停用期间听不见任何回答。
+			this.dropPendingAppend("off");
 			this.engine.stop();
 			this.speaker.cancel();
 			this.patch({ pending: "", pendingDueAt: null });
@@ -1260,6 +1329,8 @@ export class VoiceController {
 			this.turnGate.reset();
 			// V2.4.8：工单同理 —— 停下等确认的助手不该留着上一轮的"确认"。
 			this.discardWorkOrder("dropped", "standby");
+			// 需求变更：追加挂起同档丢掉（见 `pendingAppend` 的注释）。
+			this.dropPendingAppend("standby");
 			this.patch({ partial: "", pending: "", pendingDueAt: null });
 			// 这里的 `from === SPEAKING` 在当前迁移表下**已不可达**
 			// （`SPEAKING` 的 `SPEAK_END` / `WAKE` 都指向 `ACTIVE`，见 `machine.js`）
@@ -1321,6 +1392,8 @@ export class VoiceController {
 			// 立刻作废工单并留一条流水，否则用户对着一个关麦的助手喊
 			// "确认"，什么也不会发生。
 			this.discardWorkOrder("dropped", "speaking");
+			// 需求变更：追加挂起同理 —— 麦克风要关了，那句"确认"永远等不到。
+			this.dropPendingAppend("speaking");
 			this.patch({ pending: "", pendingDueAt: null });
 			return;
 		}
@@ -1700,6 +1773,34 @@ export class VoiceController {
 		if (payload?.reason !== "silence") {
 			log(`本轮提交（${payload?.reason}，${text.length} 字）`);
 		}
+		// 需求变更：**点名任务**（"任务 7 怎么样了" / "给任务 7 追加：换成 hg38"）
+		// 排在**最前面**判定，理由与顺序有关：
+		//
+		// ## 为什么比工单闸还靠前
+		//
+		// 工单闸等着的是"这句是不是确认"（对助手刚念的工单表态），而点名的
+		// 那句话里**明确带着任务编号** —— 它自己就表达了意图，不依赖上下文。
+		// 若排在工单闸之后，用户说"任务 7 追加：换成 hg38"会被工单闸先拿去
+		// 当"对工单的回答"（它里面可能有"换"字，而工单闸的取消词表收着
+		// 改主意类说法）→ 工单被作废，而追加的意图丢了。
+		//
+		// ## 为什么排在结果确认之前
+		//
+		// 同理但更直接：结果确认的追问回的是"可以了/重做"，而点名句自带编号。
+		// 用户说"任务 7 呢"时若被确认闸拦走，会消费掉这一轮却没答他的问题。
+		//
+		// 三种去向（判据在宿主 `parseTaskRef`）：
+		//   - `none`   → 不是点名，**继续往下走**（很可能是普通指令）；
+		//   - `query`  → 念 `speech`，这一轮被消费（用户就是想听进度）；
+		//   - `append` → 念核对句，挂起等用户点头（不在这里写库/重派）。
+		if (await this.tryResolveTaskRef(text)) return;
+		// 需求变更：上一轮点名追加、还等着用户点头时，这一轮先当成对那句
+		// **核对句**的回答去判（确认 / 取消 / 未明确）。
+		//
+		// 排在点名判定之后：用户可能等不及就直接说"确认"（不带编号），
+		// 那也要能对上；但若他改口又说了一遍带编号的话，点名判定优先
+		// —— 那句自带的新意图比"对旧核对的回答"更明确。
+		if (await this.tryResolveAppendConfirm(text)) return;
 		// V2.4.8：有工单在等确认时，这一轮发言**先当成对工单的回答**去判
 		// （确认 / 取消 / 未明确）。放在最前面是因为工单朗读是助手刚刚说的
 		// **最后一句话**，用户接下来的话默认就是在回它。
@@ -2027,6 +2128,10 @@ export class VoiceController {
 		// 上一张还在等确认 → 用户改主意了，**静默**作废。出声会挡在用户
 		// 自己新指令的前面，而且那句"旧工单作废"还可能被识别成指令的一部分。
 		this.discardWorkOrder("superseded", "new-command");
+		// 需求变更：追加挂起同理丢掉 —— 它也在等一句返回，而用户此刻说的是
+		// 一件**新事**（新指令已走到派单前这一步）。留着它会让紧接着的那句
+		// "确认"歧义：既像在答新工单、又像在答旧追加。
+		this.dropPendingAppend("new-command");
 
 		const speech = this.orderSpeech(task, workerLabel);
 		const order = {
@@ -2182,9 +2287,97 @@ export class VoiceController {
 		return false;
 	}
 
+	/**
+	 * 需求变更：有**追加在等确认**时，这一轮先当成对它的回答去判。
+	 *
+	 * ## 判据复用 `classifyOrderReply`（而不是新写一套）
+	 *
+	 * 用户的回答形态与工单闸**完全同类**（"确认/可以/行" vs "算了/取消" vs
+	 * 别的）。再写一份词表必然漂移，而漂移的后果在这里尤其重：用户说了
+	 * "确认"而两份词表一处认一处不认，就会出现"客户端认为已确认、宿主没
+	 * 收到"这种两边对不上的状态。
+	 *
+	 * ## 三种去向，与工单闸**刻意不同的一处**
+	 *
+	 * | 判定 | 工单闸 | 追加（这里） |
+	 * |---|---|---|
+	 * | `confirm` | 派单，消费 | 提交追加（同 id 改正文并重跑），消费 |
+	 * | `cancel` | 作废 + 出声，消费 | 作废 + 出声，消费 |
+	 * | `unclear` | 作废 + **继续当新指令** | 同上（用户改主意最顺手） |
+	 *
+	 * `unclear` 的处理两边一致：作废并让这句话继续走正常链路 —— 用户可能
+	 * 压根在说别的事，把"没听懂"当成"确认"是不可逆的错误。
+	 *
+	 * @param text - 整轮发言原文。
+	 * @returns 是否已被这一轮消费。
+	 */
+	async tryResolveAppendConfirm(text) {
+		const pending = this.pendingAppend;
+		if (pending === null || pending === undefined) return false;
+		// 计时器可能被别的事挤掉了：补一次作废，别让僵尸挂起拦后面的指令。
+		if (Date.now() > (pending.createdAt ?? 0) + pending.windowMs) {
+			this.expirePendingAppend(pending);
+			return false;
+		}
+		const verdict = classifyOrderReply(text);
+		if (verdict.action === "confirm") {
+			await this.submitPendingAppend(pending);
+			return true;
+		}
+		if (verdict.action === "cancel") {
+			this.dropPendingAppend("cancelled");
+			void this.speakAside("好，那就不改了。");
+			return true;
+		}
+		this.dropPendingAppend(`unclear:${verdict.matched || "none"}`);
+		return false;
+	}
+
+	/**
+	 * 用户点头 → **真的提交追加**（同 id 改正文并重跑）。
+	 *
+	 * ## 为什么念的话术必须用宿主回的那句
+	 *
+	 * 与结果确认同一条纪律：**库里的状态与用户听到的话必须对得上**。
+	 * 客户端自己拼一句"好，改了"，而宿主那边可能因为"任务已完成"拒绝了 ——
+	 * 用户听到的是"改了"，台账里什么都没变。所以只念宿主回的 `speech`。
+	 *
+	 * ## 失败要如实说
+	 *
+	 * 追加提交失败（库里没这条、终态拒绝、重派没出去）时**不能沉默**：
+	 * 用户说过要求、也听到了自己的核对句被复述（那意味着"这单成立了"），
+	 * 此时静默 = 他以为改好了，而专家还在按老正文跑。
+	 *
+	 * @param pending - `pendingAppend` 对象。
+	 */
+	async submitPendingAppend(pending) {
+		clearTimeout(this.appendTimer);
+		this.appendTimer = null;
+		this.pendingAppend = null;
+		this.patch({ pendingAppend: null });
+		let payload;
+		try {
+			payload = await this.taskAppendFn(pending.id, pending.addition);
+		} catch (error) {
+			warn("追加提交失败", pending.id, error?.message ?? error);
+			this.recordTaskRef("error", { short: pending.short, message: String(error?.message ?? error) });
+			this.notice("这次追加没提交上去，请再说一次。", "warn");
+			return;
+		}
+		if (this.disposed) return;
+		this.recordTaskRef("submitted", { short: pending.short, ok: payload?.ok === true, error: payload?.error ?? "" });
+		const speech = String(payload?.speech ?? "").trim();
+		if (speech !== "") {
+			this.pushHistory("assistant", speech);
+			await this.speakAside(speech);
+			return;
+		}
+		// 宿主没给话术（老宿主/异常）：如实回一句，别让用户悬着。
+		if (payload?.ok !== true) this.notice("这次追加没提交上去，请再说一次。", "warn");
+	}
+
 	/** 用户确认 → 真的派单。 */
-	async confirmWorkOrder(order) {
-		clearTimeout(this.orderTimer);
+	async confirmWorkOrder(order) {		clearTimeout(this.orderTimer);
 		this.orderTimer = null;
 		order.state = "confirmed";
 		this.pendingWorkOrder = null;
@@ -3044,6 +3237,181 @@ export class VoiceController {
 		return false;
 	}
 
+	/** ── 需求变更：点名任务（查询 / 追加） ─────────────────────────── */
+
+	/**
+	 * 用户**点名了一个任务**时这一轮的处置（需求变更核心）。
+	 *
+	 * ## 为什么判定整个在宿主、客户端一点都不判
+	 *
+	 * 用户裁定的规则是「任务边界由用户指定」：只有明确说出编号才算指向某个
+	 * 既有任务。判定这件事要靠词表 + 编号解析（`parseTaskRef`），而**词表
+	 * 只能有一份** —— 客户端再写一份必然漂移（工单闸与结果确认都吃过亏）。
+	 * 所以客户端把**用户原话**整句发上去，宿主回 `kind` 与可直接念的话术。
+	 *
+	 * ## 三种 kind
+	 *
+	 * - `none`：不是点名 → **返回 `false`**，让这句话继续走正常链路
+	 *   （它很可能是普通指令，里面碰巧带了个"任务"字）；
+	 * - `query`：用户就是想听进度 → 念 `speech`，**消费这一轮**；
+	 * - `append`：要改内容 → 念核对话术（宿主给的 `speech`），挂起等确认，
+	 *   **消费这一轮**（用户接下来那句"确认"是回答它，不该被当成新指令）。
+	 *
+	 * ## 为什么念核对句用 `speakAside()`
+	 *
+	 * 与工单闸、结果确认追问同一条取舍：进 `SPEAKING` 会**关麦**，而这句
+	 * 问完之后紧接着就是用户的回答 —— 关麦等于自己把答案吞掉。`speakAside`
+	 * 是"停麦 → 念 → 静默后重开"，用户的回答能落进麦克风。
+	 *
+	 * @param text - 整轮发言原文。
+	 * @returns 是否已被这一轮消费（`true` 时调用方不得再当指令处理）。
+	 */
+	async tryResolveTaskRef(text) {
+		// 没启用任务台账时不问宿主 —— 那只会拿到 503，白花一次往返。
+		if (this.taskRefFn === undefined || this.taskRefFn === null) return false;
+		let payload;
+		try {
+			payload = await this.taskRefFn(text);
+		} catch (error) {
+			// 宿主不可用（老版本没这个端点、库没建起来）：**不做任何猜测**。
+			// 猜错的代价是双向的（同一件事裂成两条 / 两件事混在一起），
+			// 且都无法从界面上看出来，所以宁可当普通指令继续走。
+			warn("点名任务判定失败（当作普通指令继续）", error?.message ?? error);
+			return false;
+		}
+		if (this.disposed) return false;
+		const kind = String(payload?.kind ?? "none");
+		if (kind === "none") return false;
+
+		const speech = String(payload?.speech ?? "").trim();
+
+		if (kind === "query") {
+			this.recordTaskRef("query", { short: payload?.short, found: payload?.found === true });
+			if (speech !== "") await this.speakAside(speech);
+			return true;
+		}
+
+		if (kind === "append") {
+			// 找不到那个编号、或它已经完成并经用户确认 → 宿主给的是交代句，
+			// **不挂起**（没有可确认的动作），但这一轮要消费掉 —— 用户明确
+			// 点了个编号，不能话都不回就把它当普通指令派出去。
+			if (payload?.accepted !== true || speech === "") {
+				this.recordTaskRef("append-rejected", { short: payload?.short, reason: payload?.error ?? "not-found-or-closed" });
+				if (speech !== "") await this.speakAside(speech);
+				return true;
+			}
+			const task = payload?.task ?? null;
+			const id = String(task?.id ?? "").trim();
+			const addition = String(payload?.addition ?? "").trim();
+			// 缺 id 或正文 → 挂起也没意义（确认之后无从执行）。如实回一句，
+			// 不硬造一个待确认对象 —— 那种对象点完头会无声失败。
+			if (id === "" || addition === "") {
+				this.recordTaskRef("append-incomplete", { short: payload?.short, hasId: id !== "", hasAddition: addition !== "" });
+				if (speech !== "") await this.speakAside(speech);
+				return true;
+			}
+			// 顶掉上一张挂起（见 `pendingAppend` 的注释：一句"确认"不能结两件事）。
+			this.dropPendingAppend("superseded");
+			const windowMs = Number.isFinite(this.config.tasks?.confirmWindowMs)
+				? Math.max(1000, this.config.tasks.confirmWindowMs)
+				: TASK_CONFIRM_WINDOW_FALLBACK_MS;
+			this.pendingAppend = {
+				id,
+				short: Number(payload?.short ?? 0),
+				task: String(task?.task ?? ""),
+				addition,
+				speech,
+				createdAt: Date.now(),
+				windowMs,
+			};
+			this.patch({ pendingAppend: this.appendView() });
+			this.recordTaskRef("append-asked", { short: payload?.short, addition });
+			this.pushHistory("assistant", speech);
+			await this.speakAside(speech);
+			if (this.disposed) return;
+			// 念完才开始计时（同工单闸/结果确认：念 4 秒却按念前算，窗口就白短）。
+			const current = this.pendingAppend;
+			if (current !== null && current.id === id && current.addition === addition) this.armAppendTimer(current);
+			return true;
+		}
+
+		// 宿主回了没见过的 kind（版本不匹配）：**不消费**，让正常链路兜住。
+		this.recordTaskRef("unknown", { kind });
+		return false;
+	}
+
+	/**
+	 * 追加确认的窗口计时器。
+	 *
+	 * ## 为什么到点**出声**（与结果确认刻意不同）
+	 *
+	 * 结果确认超时是静默放弃 —— 它不拦任何东西，用户想说什么都行。
+	 * 追加不同：它拦着"这句话到底算不算要改任务"这个判断。用户说完
+	 * "任务 7 换成 hg38"、助手念了一遍核对、然后**什么都没发生** ——
+	 * 用户会以为改好了（他明明听到助手复述了一遍），而实际上没有任何东西
+	 * 被改。所以到点必须说一句"那张追加我先作废了，您再重说一遍"。
+	 *
+	 * @param pending - `pendingAppend` 对象。
+	 */
+	armAppendTimer(pending) {
+		clearTimeout(this.appendTimer);
+		const deadline = (pending.createdAt ?? Date.now()) + pending.windowMs;
+		const remaining = Math.max(1000, deadline - Date.now());
+		this.appendTimer = setTimeout(() => {
+			this.appendTimer = null;
+			if (this.pendingAppend !== pending) return;
+			// 用户此刻正在说话 → 他就是在回答这句核对，宽限一轮（同工单闸）。
+			if (this.turnGate.pending) {
+				this.armAppendTimer({ ...pending, createdAt: Date.now() });
+				return;
+			}
+			this.expirePendingAppend(pending);
+		}, remaining);
+	}
+
+	/** 追加确认超时 → 作废 + 出声交代（见 `armAppendTimer` 的取舍）。 */
+	expirePendingAppend(pending) {
+		clearTimeout(this.appendTimer);
+		this.appendTimer = null;
+		if (this.pendingAppend !== pending) return;
+		this.pendingAppend = null;
+		this.patch({ pendingAppend: null });
+		this.recordTaskRef("append-expired", { short: pending.short });
+		void this.speakAside("那张追加我先作废了，您再重说一遍就行。");
+	}
+
+	/** 丢掉挂起中的追加（不出声：用户要么正在说新话、要么已经离开）。 */
+	dropPendingAppend(reason) {
+		const pending = this.pendingAppend;
+		if (pending === null || pending === undefined) return;
+		clearTimeout(this.appendTimer);
+		this.appendTimer = null;
+		this.pendingAppend = null;
+		this.patch({ pendingAppend: null });
+		this.recordTaskRef("append-dropped", { short: pending.short, reason });
+	}
+
+	/** 追加挂起的对外只读投影（快照与诊断面共用）。 */
+	appendView() {
+		const pending = this.pendingAppend;
+		if (pending === null || pending === undefined) return null;
+		return {
+			id: pending.id,
+			short: pending.short,
+			task: pending.task,
+			addition: pending.addition,
+			speech: pending.speech,
+			createdAt: pending.createdAt,
+			deadline: (pending.createdAt ?? Date.now()) + pending.windowMs,
+		};
+	}
+
+	/** 记一条点名/追加流水（只读诊断线，有界 20 条）。 */
+	recordTaskRef(action, extra) {
+		this.taskRefLog.push({ at: Date.now(), action, ...(extra ?? {}) });
+		if (this.taskRefLog.length > 20) this.taskRefLog.shift();
+	}
+
 	/** ── 跨会话：列出 / 切换 / 新建（需求 ②） ───────────────────────── */
 
 	/**
@@ -3715,6 +4083,12 @@ export class VoiceController {
 		clearTimeout(this.taskConfirmTimer);
 		this.taskConfirmTimer = null;
 		this.pendingTaskConfirm = null;
+		// 需求变更：追加挂起的计时器同理。**每个新增定时器都必须在这里清掉**
+		// ——漏一个的后果是 `node --test` 的进程永远不退出（本轮回归卡死到
+		// 超时，输出还被缓冲吞掉，看起来像"测试跑了但没结果"）。这是踩过的坑。
+		clearTimeout(this.appendTimer);
+		this.appendTimer = null;
+		this.pendingAppend = null;
 		this.turnGate.dispose();
 		this.engine.stop();
 		this.speaker.cancel();

@@ -31,6 +31,7 @@ import {
 import {
 	TASK_STATUS,
 	TASK_STATUS_LABEL,
+	TASK_STATUS_SPEECH,
 	awaitsUser,
 	canTransition,
 	isBusy,
@@ -38,6 +39,7 @@ import {
 	isKnownStatus,
 	isTerminal,
 	nextStatuses,
+	pathBetween,
 	renderConfirmPrompt,
 	renderProgressSpeech,
 	renderReopenSpeech,
@@ -68,9 +70,10 @@ function tmpStoreWithClock(name, value) {
 
 // ─────────────────────────── 状态机（纯逻辑） ───────────────────────────
 
-test("状态机：七个状态一个不多一个不少（需求 4 的原文清单）", () => {
+test("状态机：八个状态一个不多一个不少（需求 4 的清单 + 需求变更新增 env_checking）", () => {
 	assert.deepEqual(Object.keys(TASK_STATUS).sort(), [
 		"ANNOUNCED",
+		"ENV_CHECKING",
 		"ENV_FAILED",
 		"ENV_OK",
 		"RUNNING",
@@ -79,6 +82,7 @@ test("状态机：七个状态一个不多一个不少（需求 4 的原文清�
 		"USER_CONFIRMED",
 	]);
 	// 标签必须与需求原文措辞一致（用户按这套词思考）。
+	assert.equal(TASK_STATUS_LABEL[TASK_STATUS.ENV_CHECKING], "环境检测中");
 	assert.equal(TASK_STATUS_LABEL[TASK_STATUS.ENV_OK], "环境检测通过");
 	assert.equal(TASK_STATUS_LABEL[TASK_STATUS.ENV_FAILED], "环境安装出错");
 	assert.equal(TASK_STATUS_LABEL[TASK_STATUS.RUNNING], "正在运行");
@@ -88,9 +92,26 @@ test("状态机：七个状态一个不多一个不少（需求 4 的原文清�
 	assert.equal(TASK_STATUS_LABEL[TASK_STATUS.USER_CONFIRMED], "用户确认完成");
 });
 
+test("状态机：env_checking 是「检测归专家」引入的诚实态（不是需求的第八条要求）", () => {
+	// 为什么必须有它：环境检测归专家之后，派单那一刻**还不知道**环境行不行。
+	// 一律落 env_ok 就是撒谎（用户问进度会听到"环境好了"，而专家可能正卡在
+	// 装依赖）；延后建库又会让用户在准备期间**完全查不到**这件事。
+	assert.equal(canTransition(TASK_STATUS.ENV_CHECKING, TASK_STATUS.ENV_OK), true);
+	assert.equal(canTransition(TASK_STATUS.ENV_CHECKING, TASK_STATUS.ENV_FAILED), true);
+	// 专家可能跳过环境上报直接开干 —— 这条边让任务不至于卡死。
+	assert.equal(canTransition(TASK_STATUS.ENV_CHECKING, TASK_STATUS.RUNNING), true);
+	// 它确实占着专家（正在装环境，腾不出手接下一单）。
+	assert.equal(isBusy(TASK_STATUS.ENV_CHECKING), true);
+	// 而且它不是失败态：用户在等，不是在决定重试。
+	assert.equal(isFailed(TASK_STATUS.ENV_CHECKING), false);
+	assert.equal(TASK_STATUS_LABEL[TASK_STATUS.ENV_CHECKING], "环境检测中");
+	assert.equal(TASK_STATUS_SPEECH[TASK_STATUS.ENV_CHECKING], "正在准备环境");
+});
+
 test("状态机：只有 user_confirmed 是终态（需求 3：用户确认才算真的完成）", () => {
 	assert.equal(isTerminal(TASK_STATUS.USER_CONFIRMED), true);
 	for (const status of [
+		TASK_STATUS.ENV_CHECKING,
 		TASK_STATUS.ENV_OK,
 		TASK_STATUS.ENV_FAILED,
 		TASK_STATUS.RUNNING,
@@ -120,11 +141,39 @@ test("状态机：非法迁移被拒绝（状态写乱会让进度播报全不�
 	assert.equal(isKnownStatus("done"), false);
 });
 
-test("状态机：建任务只允许落在两个初始态", () => {
+test("状态机：建任务只允许落在两个初始态（env_checking / env_ok）", () => {
+	assert.equal(transition(null, TASK_STATUS.ENV_CHECKING).ok, true);
 	assert.equal(transition(null, TASK_STATUS.ENV_OK).ok, true);
-	assert.equal(transition(null, TASK_STATUS.ENV_FAILED).ok, true);
+	// `env_failed` **不再是**合法起点：环境检测现在由专家在派单**之后**做，
+	// 建任务那一刻不可能已经知道"装不上"。
+	assert.equal(transition(null, TASK_STATUS.ENV_FAILED).reason, "illegal-initial-status");
 	assert.equal(transition(null, TASK_STATUS.RUNNING).reason, "illegal-initial-status");
 	assert.equal(transition("", TASK_STATUS.RUN_DONE).reason, "illegal-initial-status");
+});
+
+test("状态机：pathBetween 找补路（专家漏报中间态时的自愈判据）", () => {
+	// 需求变更后"专家漏报 running"是正常会发生的事：它报 env_ok 就直接开干。
+	// 此时收尾要写 run_done，而 env_ok → run_done 不是合法边 —— 直接写会被
+	// 如实拒绝，任务永远停在"环境准备好了"（**全程零报错**，最典型的静默失效）。
+	assert.deepEqual(pathBetween(TASK_STATUS.ENV_OK, TASK_STATUS.RUN_DONE), [TASK_STATUS.RUNNING]);
+	assert.deepEqual(pathBetween(TASK_STATUS.ENV_CHECKING, TASK_STATUS.RUN_DONE), [TASK_STATUS.RUNNING]);
+	// 补路结果**不含目标**（目标由调用方自己推进，它要带上 result 等字段；
+	// 若这里把目标也走一遍，随后那次写入会变成幂等重写、字段被静默丢掉）。
+	assert.deepEqual(pathBetween(TASK_STATUS.ENV_OK, TASK_STATUS.USER_CONFIRMED), [
+		TASK_STATUS.RUNNING,
+		TASK_STATUS.RUN_DONE,
+		TASK_STATUS.ANNOUNCED,
+	]);
+	// 已经是合法直达（不需要补）→ 空数组。
+	assert.deepEqual(pathBetween(TASK_STATUS.ENV_OK, TASK_STATUS.RUNNING), []);
+	assert.deepEqual(pathBetween(TASK_STATUS.RUN_DONE, TASK_STATUS.ANNOUNCED), []);
+	assert.deepEqual(pathBetween(TASK_STATUS.ENV_OK, TASK_STATUS.ENV_OK), []);
+	// 真不可达 → 空数组（调用方据此走"如实报错"，而不是硬推一个状态）。
+	assert.deepEqual(pathBetween(TASK_STATUS.RUN_DONE, TASK_STATUS.ENV_OK), []);
+	assert.deepEqual(pathBetween(TASK_STATUS.USER_CONFIRMED, TASK_STATUS.RUNNING), []);
+	// 未知状态不猜。
+	assert.deepEqual(pathBetween("nope", TASK_STATUS.RUNNING), []);
+	assert.deepEqual(pathBetween(TASK_STATUS.RUNNING, "nope"), []);
 });
 
 test("状态机：同状态不算迁移，且被标成幂等（供数据库层跳过流水）", () => {
@@ -506,15 +555,85 @@ test("DB：announced 后用户不满意 → 回 running 重做（需求 3 的回
 	}
 });
 
-test("DB 环境路：env_failed 后可重试（环境安装出错不是死局）", () => {
+test("DB 环境路：专家自己推进 env_checking → env_ok → running（需求变更的路）", () => {
 	const { store, dir } = tmpStore("env");
 	try {
-		const { task } = store.createTask({ workerId: "coder", task: "跑模型", status: TASK_STATUS.ENV_FAILED, detail: "缺 torch" });
+		// 声明了 env 的专家，建任务时落 `env_checking`（诚实：确实还没准备）。
+		const { task } = store.createTask({ workerId: "coder", task: "跑模型", status: TASK_STATUS.ENV_CHECKING });
 		const id = task.id;
+		assert.equal(store.getTask(id).statusLabel, "环境检测中");
+		// 专家（经 CLI 或接口）报 env_ok。
+		assert.equal(store.setStatus(id, TASK_STATUS.ENV_OK).ok, true);
+		// 专家报自己在跑。
+		assert.equal(store.setStatus(id, TASK_STATUS.RUNNING, { detail: "已投递给专家" }).ok, true);
+	} finally {
+		store.close();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("DB 环境路：env_failed 后可重试（环境安装出错不是死局）", () => {
+	const { store, dir } = tmpStore("envretry");
+	try {
+		// `env_failed` 不再是**建任务**时的合法起点（那是派单之后才知道的事），
+		// 所以要先把任务建在 `env_checking` 再让专家报失败。
+		const { task } = store.createTask({ workerId: "coder", task: "跑模型", status: TASK_STATUS.ENV_CHECKING });
+		const id = task.id;
+		assert.equal(store.setStatus(id, TASK_STATUS.ENV_FAILED, { detail: "缺 torch" }).ok, true);
 		assert.equal(store.getTask(id).statusLabel, "环境安装出错");
 		// 用户装好依赖后重试。
 		assert.equal(store.setStatus(id, TASK_STATUS.ENV_OK).ok, true);
 		assert.equal(store.setStatus(id, TASK_STATUS.RUNNING).ok, true);
+	} finally {
+		store.close();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("DB 收尾自愈：专家漏报 running 时，settleStatus 补路并保住 result", () => {
+	const { store, dir } = tmpStore("bridge");
+	try {
+		// 场景一：专家报了 env_ok 就直接开干（漏报 running），宿主收尾写 run_done。
+		// 直接 `setStatus` 会被如实拒绝（env_ok → run_done 不是合法边），
+		// 而那种拒绝**没有任何人看得见** —— 任务就永远停在"环境准备好了"。
+		const a = store.createTask({ workerId: "bio", task: "漏报", status: TASK_STATUS.ENV_OK }).task;
+		assert.equal(store.setStatus(a.id, TASK_STATUS.RUN_DONE).ok, false, "直达 run_done 必须被拒绝（前置断言）");
+		const settled = store.settleStatus(a.id, TASK_STATUS.RUN_DONE, { result: "干完了" });
+		assert.equal(settled.ok, true);
+		assert.deepEqual(settled.bridged, [TASK_STATUS.RUNNING], "补的是 running，而不是放宽迁移表");
+		assert.equal(settled.task.status, TASK_STATUS.RUN_DONE);
+		// ⚠️ 关键：附带字段不能被补路吞掉。若 pathBetween 把目标也算进补路，
+		// 目标那次写入会退化成"幂等重写"、`result` 静默丢失 —— 那正是
+		// "专家干完了、结果却是空的"这类事故的来源。
+		assert.equal(settled.task.result, "干完了", "补路不得吞掉 result");
+		// 补过的中间态要在流水里**看得见**（否则读流水的人会以为状态凭空跳过去）。
+		const timeline = store.timeline(a.id);
+		assert.deepEqual(timeline.map((e) => e.to), [
+			TASK_STATUS.ENV_OK,
+			TASK_STATUS.RUNNING,
+			TASK_STATUS.RUN_DONE,
+		]);
+		assert.match(timeline[1].detail, /补记/);
+
+		// 场景二：专家从头就没报（停在 env_checking）→ 同样能自愈收尾。
+		const b = store.createTask({ workerId: "bio", task: "全程没报", status: TASK_STATUS.ENV_CHECKING }).task;
+		const mb = store.settleStatus(b.id, TASK_STATUS.RUN_DONE, { result: "也干完了" });
+		assert.equal(mb.ok, true);
+		assert.equal(mb.task.status, TASK_STATUS.RUN_DONE);
+		assert.equal(mb.task.result, "也干完了");
+
+		// 场景三：正常路径（专家报了 running）→ **不该补**（补了说明判据反了）。
+		const c = store.createTask({ workerId: "bio", task: "正常", status: TASK_STATUS.ENV_OK }).task;
+		store.setStatus(c.id, TASK_STATUS.RUNNING);
+		const mc = store.settleStatus(c.id, TASK_STATUS.RUN_DONE, { result: "正常完成" });
+		assert.deepEqual(mc.bridged, [], "合法直达不该补路");
+		assert.equal(mc.task.result, "正常完成");
+
+		// 场景四：真不可达 → 如实失败，且**不把状态改坏**。
+		const md = store.settleStatus(c.id, TASK_STATUS.ENV_OK);
+		assert.equal(md.ok, false);
+		assert.equal(md.reason, "illegal-transition");
+		assert.equal(store.getTask(c.id).status, TASK_STATUS.RUN_DONE, "失败时不得留下半截状态");
 	} finally {
 		store.close();
 		fs.rmSync(dir, { recursive: true, force: true });

@@ -2431,6 +2431,349 @@ await (async () => {
 })();
 
 // ──────────────────────────────────────────────────────────────────────
+// 需求变更：**点名任务**（查询进度 / 追加命令）。
+//
+// 用户裁定的规则是「任务边界由用户指定」：只有明确说出编号才算指向某个既有
+// 任务。V2.3 曾让助手自己判断"这句是追加还是新任务"，判错代价极大且不可见，
+// 所以回滚；现在由用户的编号来划边界，从而不破坏幂等性。
+//
+// ## 这段接线断掉之后的症状（三段都不一样，且都是静默的）
+//
+// | 断了哪一段 | 用户看到的现象 |
+// |---|---|
+// | `tryResolveTaskRef` 没排在**最前** | "任务 7 追加：换成 hg38" 被工单闸/确认闸先拿去，追加意图丢失 |
+// | `append` 没挂起 `pendingAppend` | 助手复述了一遍核对句，然后**什么都没发生**（用户以为改了）|
+// | 用户说"确认"没接到 `tryResolveAppendConfirm` | 挂起僵尸化，直到窗口到期才出声作废 |
+// | `dispose()` 没清 `appendTimer` | 回归进程**不退出**（与结果确认同一个坑）|
+//
+// ## 为什么判据要放宿主（这里只测接线）
+//
+// "什么算点名"要靠词表 + 编号解析（`parseTaskRef`），词表只能有一份。
+// 客户端**一点都不判**，只发原话、只念宿主回的话术 —— 所以这里的替身
+// 直接返回宿主**真实形状**的载荷（`kind`/`speech`/`task`/`addition`）。
+await (async () => {
+	const { VoiceController } = await import("../src/client/core/controller.js");
+
+	/**
+	 * 造一个带点名/追加替身的控制器。
+	 *
+	 * `calls` 有序（`["ref", text]` / `["append", id, addition]` / `["speak", text]`）
+	 * —— 顺序本身就是断言对象。
+	 *
+	 * @param refReply - `taskRef` 替身返回值；给函数则按调用次数返回不同结果。
+	 * @param appendReply - `taskAppend` 替身返回值。
+	 */
+	const makeRefController = (refReply, appendReply = undefined) => {
+		const calls = [];
+		const spoken = [];
+		let refCount = 0;
+		const ctx = { get: () => undefined, on: () => () => {}, effect: () => () => {} };
+		const controller = new VoiceController({
+			ctx,
+			config: {
+				confirm: { enabled: true, timeoutMs: 20000, template: "", maxTaskChars: 60 },
+				tasks: { announce: true, confirmWindowMs: 600000 },
+				wake: { word: "小凤", aliases: [], inlineCommand: true, ackEnabled: false, ackText: "" },
+				asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
+				tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1" },
+				answers: { questionTimeoutMs: 60000, chime: false, repeatOnce: false },
+				turn: { silenceMs: 10000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false },
+				sleep: { idleTimeoutMs: 60000, keepWakeWord: false, chime: false },
+				ui: {},
+				agent: { enabled: false, sessionId: "", steer: false },
+				session: { mode: "dedicated" },
+				polish: { enabled: false, style: "", timeoutMs: 8000 },
+				routing: { enabled: true, workers: [{ id: "general", label: "小凤", sessionId: "" }], reportPollMs: 3000, delegate: async () => ({ ok: false, error: "stub" }) },
+				interactions: { enabled: false },
+			},
+			io: {
+				taskRef: async (text) => {
+					calls.push(["ref", text]);
+					refCount += 1;
+					if (typeof refReply === "function") return refReply(text, refCount);
+					return refReply ?? { ok: true, kind: "none", short: null, rest: "", matched: "" };
+				},
+				taskAppend: async (id, addition) => {
+					calls.push(["append", id, addition]);
+					// 允许传函数（按调用分派/抛错）或直接传返回值 —— 与 `taskRef`
+					// 替身同一条纪律：替身**按输入分派**，对任何输入返同一常量
+					// 会让"确认走到哪一步"这类断言变成假绿。
+					if (typeof appendReply === "function") return appendReply(id, addition);
+					return appendReply ?? { ok: true, speech: "好，我让它按新的要求重跑一遍。", task: { id } };
+				},
+			},
+		});
+		controller.speaker = {
+			speak: async (text) => { spoken.push(String(text)); calls.push(["speak", String(text)]); return { spoken: true, reason: "stub" }; },
+			cancel: () => {},
+		};
+		controller.notice = (text, level) => { calls.push(["notice", String(text), String(level ?? "")]); };
+		controller.session = {
+			mode: "dedicated", routerPinned: false,
+			ask: async () => true,
+			describe: () => ({ mode: "dedicated", label: "常驻助手", id: null }),
+			usingPersistent: () => false, dispose: () => {}, steer: async () => true,
+		};
+		controller.machine.state = STATES.ACTIVE;
+		return { controller, calls, spoken };
+	};
+
+	/** 造一轮提交载荷（模拟整轮说完）。 */
+	const turn = (text) => ({ text, reason: "silence" });
+
+	// ① `none`：不是点名 → **不消费**，继续走正常链路。
+	//
+	// 这条最容易被写成假绿：若 `none` 也返回 true，普通指令会被整句吞掉
+	// —— 助手对任何带"任务"字的话都不干活了，而它看起来"答了点什么"。
+	//
+	// 判据取"是否真的走到了派单"：路由替身指向一个真专家（非 general，
+	// `dispatchTarget` 才会调 `delegateFn`），并把工单闸关掉（否则会先出
+	// 工单等确认，那也算"消费了这一轮"，但不是这条要测的路径）。
+	{
+		const { controller, calls } = makeRefController({ ok: true, kind: "none", short: null, rest: "", matched: "" });
+		controller.config.confirm.enabled = false;
+		controller.config.routing.workers = [
+			{ id: "general", label: "小凤", sessionId: "" },
+			{ id: "coder", label: "阿码", sessionId: "" },
+		];
+		controller.routeFn = async () => ({ task: "帮我跑个比对", worker: "coder", via: "stub" });
+		let delegated = 0;
+		controller.delegateFn = async () => { delegated += 1; return { ok: true, jobId: "job-1", short: 1 }; };
+		await controller.handleTurnCommit(turn("帮我跑个比对"));
+		check("点名-none：问了宿主（判据不在客户端）", calls.some((row) => row[0] === "ref"), true);
+		check("点名-none：**不消费**这一轮 —— 普通指令继续派出去", delegated > 0, true);
+		controller.dispose();
+	}
+
+	// ② `query`：念宿主给的进度话术，消费这一轮（用户就是想听进度）。
+	{
+		const { controller, calls, spoken } = makeRefController({
+			ok: true, kind: "query", short: 7, found: true, matched: "任务7+怎么样了",
+			task: { id: "t-1", short: 7 }, speech: "任务7正在跑，还没出结果。",
+		});
+		let delegated = 0;
+		controller.delegate = async () => { delegated += 1; return { ok: true }; };
+		await controller.handleTurnCommit(turn("任务7怎么样了"));
+		check("点名-query：念了宿主给的进度话术", spoken.some((t) => t.includes("任务7正在跑")), true);
+		check("点名-query：消费这一轮（不派活）", delegated, 0);
+		check("点名-query：流水记了 query", controller.taskRefLog.some((row) => row.action === "query"), true);
+		controller.dispose();
+	}
+
+	// ③ `append`（宿主接受了）：念核对句 + 挂起等点头，**不在这里写库/重派**。
+	//
+	// 这条钉住"两步式"这个形状：若在这里直接 `taskAppend`，等于用户还没
+	// 核对就改了任务正文 —— 而 ASR 必然有字错，改错方向会白跑一轮。
+	{
+		const { controller, calls, spoken } = makeRefController({
+			ok: true, kind: "append", short: 9, matched: "任务9+追加", accepted: true,
+			task: { id: "t-9", short: 9, task: "整理报表", label: "阿码" },
+			addition: "换成 hg38",
+			speech: "任务9「整理报表」追加一句：换成 hg38。要这样改吗？",
+		});
+		await controller.handleTurnCommit(turn("任务9 追加：换成 hg38"));
+		check("点名-append：念了宿主的核对句", spoken.some((t) => t.includes("要这样改吗")), true);
+		check("点名-append：**没有**立刻写库（等用户点头）", calls.some((row) => row[0] === "append"), false);
+		const pending = controller.getSnapshot().pendingAppend;
+		check("点名-append：快照里挂着待确认的追加", pending !== null, true);
+		check("点名-append：挂起带上了任务 id（确认后才知道改哪条）", pending?.id, "t-9");
+		check("点名-append：挂起带上了追加正文", pending?.addition, "换成 hg38");
+		check("点名-append：窗口计时器已武装", controller.appendTimer !== null, true);
+		controller.dispose();
+	}
+
+	// ④ 用户点头 → **真的提交**，并念宿主回的确认话术（不是客户端自己编的）。
+	//
+	// ## 替身必须**按输入分派**（不能对所有输入返回同一常量）
+	//
+	// 第二轮那句"确认"**不含任务编号**，宿主对它的判定是 `none`（这是真实
+	// 行为：`parseTaskRef` 找不到编号就说不算点名）。若替身偷懒对所有输入
+	// 都返回 `append`，`tryResolveTaskRef` 会把这句"确认"再当成一次新的追加
+	// ——于是它永远走不到 `tryResolveAppendConfirm`，而测试却可能"看起来
+	// 通过"（挂起确实被重置了）。这正是假绿的第三种形态。
+	{
+		const appendReply = {
+			ok: true, kind: "append", short: 9, accepted: true,
+			task: { id: "t-9", short: 9, task: "整理报表", label: "阿码" },
+			addition: "换成 hg38",
+			speech: "任务9「整理报表」追加一句：换成 hg38。要这样改吗？",
+		};
+		const { controller, calls, spoken } = makeRefController((text) => {
+			// 带编号的原话 → append；"确认"这类回执 → none（交给追加确认闸）。
+			return text.includes("任务9") || text.includes("任务 9")
+				? appendReply
+				: { ok: true, kind: "none", short: null, rest: "", matched: "" };
+		});
+		await controller.handleTurnCommit(turn("任务9 追加：换成 hg38"));
+		await controller.handleTurnCommit(turn("确认"));
+		const submitted = calls.find((row) => row[0] === "append");
+		check("追加确认：点了头真的提交了", submitted !== undefined, true);
+		check("追加确认：提交的是那个任务 id", submitted?.[1], "t-9");
+		check("追加确认：提交的是那句追加正文", submitted?.[2], "换成 hg38");
+		check("追加确认：念的是宿主回的话术（与台账对得上）", spoken.some((t) => t.includes("按新的要求重跑")), true);
+		check("追加确认：挂起已清掉（不留下一次误确认）", controller.pendingAppend, null);
+		check("追加确认：计时器也清了（决定回归进程能不能退出）", controller.appendTimer, null);
+		check("追加确认：流水记了 submitted", controller.taskRefLog.some((row) => row.action === "submitted"), true);
+		controller.dispose();
+	}
+
+	// ⑤ 用户改主意 → 作废 + 出声交代，且**不提交**。
+	{
+		const appendReply = {
+			ok: true, kind: "append", short: 9, accepted: true,
+			task: { id: "t-9", short: 9, task: "整理报表", label: "阿码" },
+			addition: "换成 hg38",
+			speech: "任务9 追加一句：换成 hg38。要这样改吗？",
+		};
+		const { controller, calls, spoken } = makeRefController((text) => (
+			text.includes("任务9") ? appendReply : { ok: true, kind: "none", short: null, rest: "", matched: "" }
+		));
+		await controller.handleTurnCommit(turn("任务9 追加：换成 hg38"));
+		await controller.handleTurnCommit(turn("不用了"));
+		check("追加取消：没有提交", calls.some((row) => row[0] === "append"), false);
+		check("追加取消：出声交代了", spoken.some((t) => t.includes("那就不改了")), true);
+		check("追加取消：挂起清掉", controller.pendingAppend, null);
+		controller.dispose();
+	}
+
+	// ⑥ 终态任务 / 编号不存在：宿主给的是交代句 → 念出来但**不挂起**。
+	//
+	// 这条防"僵尸挂起"：若这里也挂上 pendingAppend，用户接下来无论说什么
+	// 都会被当成"对那个不存在的追加表的态"，而它根本没有可确认的动作。
+	{
+		const { controller, calls, spoken } = makeRefController({
+			ok: true, kind: "append", short: 3, found: true, accepted: false,
+			task: { id: "t-3", short: 3, status: "user_confirmed" },
+			speech: "任务3已经完成并经您确认了，重新起一件吧。",
+		});
+		await controller.handleTurnCommit(turn("任务3 追加：再来一版"));
+		check("追加被拒：念了交代句（用户点了编号，不能话都不回）", spoken.some((t) => t.includes("重新起一件")), true);
+		check("追加被拒：**不挂起**（没有可确认的动作）", controller.pendingAppend, null);
+		check("追加被拒：流水记了 append-rejected", controller.taskRefLog.some((row) => row.action === "append-rejected"), true);
+		controller.dispose();
+	}
+
+	// ⑥ 提交失败（库里没这条 / 重派没出去）→ **必须出声**，不能沉默。
+	//
+	// 症状：用户说过要求、也听到了自己的核对句被复述（那意味着"这单成立了"），
+	// 此时静默 = 他以为改好了，而专家还在按老正文跑。
+	{
+		const appendReply = {
+			ok: true, kind: "append", short: 9, accepted: true,
+			task: { id: "t-9", short: 9, task: "整理报表" }, addition: "换成 hg38", speech: "要这样改吗？",
+		};
+		const { controller, calls } = makeRefController(
+			(text) => (text.includes("任务9") ? appendReply : { ok: true, kind: "none", short: null, rest: "", matched: "" }),
+			() => { throw new Error("磁盘满了"); },
+		);
+		await controller.handleTurnCommit(turn("任务9 追加：换成 hg38"));
+		await controller.handleTurnCommit(turn("确认"));
+		check("追加失败：出声交代了（不能静默）", calls.some((row) => row[0] === "notice" && String(row[1]).includes("没提交上去")), true);
+		check("追加失败：流水记了 error（排障要看得见）", controller.taskRefLog.some((row) => row.action === "error"), true);
+		check("追加失败：挂起仍然清掉（不留僵尸）", controller.pendingAppend, null);
+		controller.dispose();
+	}
+
+	// ⑦ 用户说完追加、又直接说了**一件新事** → 旧挂起必须丢掉。
+	//
+	// 症状：留着它会让紧接着的那句"确认"歧义 —— 既像在答新工单、又像在答
+	// 旧追加。而用户心里是在答新工单，于是**旧追加被错误地提交了**。
+	//
+	// ## 丢掉它的实际是哪一处（读代码时容易找错）
+	//
+	// 新指令先经过 `tryResolveAppendConfirm`：它对"追加核对句"的判定是
+	// `unclear`（这句是件新事，不是在回应核对），而 `unclear` 分支自己会
+	// `dropPendingAppend("unclear:...")` 并返回 `false` 让新指令继续往下走。
+	//
+	// 也就是说**挂起在这里就已经丢了**，`askWorkOrder()` 开头那句
+	// `dropPendingAppend("new-command")` 在常规链路上到不了（它是防御性的，
+	// 见 `tools/mutate-task-ref.mjs` 里那段"已知不可达的保护"）。
+	// 所以这条断言测的是 `unclear` 分支 —— 它同样满足"新指令来临前挂起消失"
+	// 这个用户可观察的语义，且**是可被变异钉红的**。
+	{
+		const appendReply = {
+			ok: true, kind: "append", short: 9, accepted: true,
+			task: { id: "t-9", short: 9, task: "整理报表" }, addition: "换成 hg38", speech: "要这样改吗？",
+		};
+		const { controller, calls } = makeRefController((text) => (
+			text.includes("任务9") ? appendReply : { ok: true, kind: "none", short: null, rest: "", matched: "" }
+		));
+		// 工单闸开着（默认），新指令会走到 `askWorkOrder`。
+		controller.config.routing.workers = [
+			{ id: "general", label: "小凤", sessionId: "" },
+			{ id: "coder", label: "阿码", sessionId: "" },
+		];
+		controller.routeFn = async () => ({ task: "另一件事：跑个新比对", worker: "coder", via: "stub" });
+		await controller.handleTurnCommit(turn("任务9 追加：换成 hg38"));
+		check("新指令前：挂起在", controller.pendingAppend !== null, true);
+		await controller.handleTurnCommit(turn("帮我再跑一个新比对"));
+		check("新指令：旧追加挂起被丢掉（不让下一句「确认」歧义）", controller.pendingAppend, null);
+		check("新指令：没有误提交旧追加", calls.some((row) => row[0] === "append"), false);
+		check(
+			"新指令：真的被当成新指令处理了（出了工单，不是被旧挂起吃掉）",
+			controller.pendingWorkOrder !== null || controller.snapshot.routedWorker !== "",
+			true,
+		);
+		controller.dispose();
+	}
+
+	// ⑧ 宿主不可用（老版本没这个端点 / 库没建起来）→ **不猜**，当普通指令继续。
+	//
+	// 猜错的代价是双向的（同一件事裂成两条 / 两件事混在一起），且都无法从
+	// 界面上看出来 —— 所以宁可退回"当普通指令"。
+	{
+		const { controller } = makeRefController(() => { throw new Error("ECONNREFUSED"); });
+		controller.config.confirm.enabled = false;
+		controller.config.routing.workers = [
+			{ id: "general", label: "小凤", sessionId: "" },
+			{ id: "coder", label: "阿码", sessionId: "" },
+		];
+		controller.routeFn = async () => ({ task: "任务7 追加：换成 hg38", worker: "coder", via: "stub" });
+		let delegated = 0;
+		controller.delegateFn = async () => { delegated += 1; return { ok: true, jobId: "job-2", short: 2 }; };
+		await controller.handleTurnCommit(turn("任务7 追加：换成 hg38"));
+		check("点名链路失败：不消费这一轮（当普通指令继续）", delegated > 0, true);
+		check("点名链路失败：不留下挂起", controller.pendingAppend, null);
+		controller.dispose();
+	}
+
+	// ⑨ 【判序】点名判定必须排在**工单闸之前**。
+	//
+	// 症状：用户说"任务7 追加：换成 hg38"，把这句交给工单闸，它会发现里面
+	// 有"换"字（工单闸的取消词表收着改主意类说法）→ 工单被作废，而追加的
+	// 意图**丢了**。两边都不报错，用户只会发现"说了要改，它没改"。
+	{
+		const refCallsBefore = [];
+		const { controller, calls } = makeRefController((text) => {
+			refCallsBefore.push(text);
+			return { ok: true, kind: "append", short: 7, accepted: true, task: { id: "t-7", short: 7, task: "跑比对" }, addition: "换成 hg38", speech: "要这样改吗？" };
+		});
+		// 先造一张挂起的工单（模拟上一轮刚念完工单、正等用户确认）。
+		controller.pendingWorkOrder = {
+			task: "跑比对", worker: "小因", speech: "工单：跑比对，交给小因。", createdAt: Date.now(), windowMs: 20000,
+		};
+		await controller.handleTurnCommit(turn("任务7 追加：换成 hg38"));
+		check("判序：点名句先被点名闸接管（宿主收到了原话）", refCallsBefore.length > 0, true);
+		check("判序：工单没被这句误吞（工单仍挂着或已按点名处置，不是被取消）", controller.pendingAppend !== null, true);
+		check("判序：没有派出任何活", calls.some((row) => row[0] === "append"), false);
+		controller.dispose();
+	}
+
+	// ⑩ `dispose()` 必须清掉追加窗口计时器。
+	{
+		const { controller } = makeRefController({
+			ok: true, kind: "append", short: 9, accepted: true,
+			task: { id: "t-9", short: 9, task: "整理报表" }, addition: "换成 hg38", speech: "要这样改吗？",
+		});
+		await controller.handleTurnCommit(turn("任务9 追加：换成 hg38"));
+		check("追加：释放前计时器在跑", controller.appendTimer !== null, true);
+		controller.dispose();
+		check("追加：释放后计时器清掉了（决定回归进程能不能退出）", controller.appendTimer, null);
+		check("追加：释放后挂起也清掉了", controller.pendingAppend, null);
+	}
+})();
+
+// ──────────────────────────────────────────────────────────────────────
 // 【闸门】失败断言必须让进程**非零退出**。
 //
 // ## 为什么这条必须放在最后一个

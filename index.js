@@ -31,6 +31,8 @@
  * 没有 `webServer`（纯 CLI 场景）时**整段宿主职责跳过、插件照常加载**：
  * 客户端半此时会自检发现拿不到配置，退化为手动热键模式而不是崩溃。
  */
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { clientConfig, normalizeConfig } from "./lib/config.js";
 import { API_PREFIX, installApiRoutes } from "./lib/routes.js";
 import { installAvatarRoutes } from "./lib/avatars.js";
@@ -45,11 +47,29 @@ import { createSessionManager } from "./lib/session-manager.js";
 import { labelAgentSession, registerGlobalMemory, registerTaskMemory, ensureSessionNotArchived } from "./lib/identity.js";
 import { PLUGIN_VERSION } from "./lib/version.js";
 import { createLocalAsr } from "./lib/asr/runtime.js";
-import { createEnvChecker } from "./lib/env-check.js";
+import { describeEnvDeclarations } from "./lib/env-check.js";
 import { createTaskStore } from "./lib/task-store.js";
 
 /** 插件名（fiber 诊断与日志前缀）。 */
 export const name = "dsh-voice-assistant";
+
+/**
+ * 专家回报状态用的 CLI 绝对路径（`lib/task-status-cli.mjs`）。
+ *
+ * ## 为什么必须算成绝对路径，不能写相对路径
+ *
+ * 这条路径会被拼进**环境准备任务书**交给专家，而专家的工作目录是它自己的
+ * （可能是某个项目目录、也可能是别的地方）—— 相对路径 `lib/task-status-cli.mjs`
+ * 在专家那边几乎必然不存在。绝对路径才是"在哪里都能调起来"的形态。
+ *
+ * 从 `import.meta.url` 推：`index.js` 与 `lib/` 同根（见 task-store.js 的
+ * `PROJECT_ROOT`，同一套算法）。
+ *
+ * @returns CLI 的绝对路径。
+ */
+function taskStatusCliPath() {
+	return path.join(path.dirname(fileURLToPath(import.meta.url)), "lib", "task-status-cli.mjs");
+}
 
 /**
  * 软依赖：`webServer` 存在才装宿主职责。
@@ -115,13 +135,24 @@ export function apply(ctx, config = {}) {
 	ctx.effect(() => () => localAsr.dispose(), "voice-assistant: 内置识别服务生命周期");
 
 	/**
-	 * V2.5：环境检测器。派单前跑一遍专家自己声明的检测命令，
-	 * 决定该派单（`env_ok`）还是拦下并报 `env_failed`。
+	 * V2.5（需求变更）：环境准备**归专家**，宿主不再代跑检测。
 	 *
-	 * 只建对象、不跑任何命令 —— 检测是**懒执行**的（第一次派单才跑），
-	 * 所以不影响 DSH 启动耗时。结果带 TTL 缓存（见 env-check.js）。
+	 * ## 为什么这里什么都不建了
+	 *
+	 * 旧版在这里建一个 `envChecker`，供 `/delegate` 在派单前代跑专家声明的
+	 * 检测命令。用户裁定「环境检测/安装是专家在干活之前做的准备工作，
+	 * 由专家来填写和更新这个状态」之后，这套宿主闸整个去掉了：
+	 *
+	 * - 专家是 LLM agent，它自己知道**什么时候**该准备（可能接手任务后
+	 *   先看一眼数据规模再决定装什么）；
+	 * - 它也比宿主**更清楚缺什么**（`install` 写一条命令表达不完这份知识）；
+	 * - 失败时不再"派单被拦、用户啥也听不到"，而是落 `env_failed`，
+	 *   用户问进度能听到。
+	 *
+	 * 宿主现在只做两件事：派单时把**环境准备任务书**拼进正文（含回报命令，
+	 * 见 delegation.js），以及在 health 里如实报告"哪些专家声明了环境"
+	 * （`describeEnvDeclarations`，见下面的 health 段）。
 	 */
-	const envChecker = createEnvChecker({ logger: ctx.logger });
 
 	/**
 	 * V2.5：任务库（SQLite 持久化，需求 1）。
@@ -222,10 +253,19 @@ export function apply(ctx, config = {}) {
 		},
 		/**
 		 * V2.5 任务持久化：给了它之后每次派单都落库并全程推进状态
-		 * （`env_ok` → `running` → `run_done`/`run_failed`）。
+		 * （`env_checking`/`env_ok` → `running` → `run_done`/`run_failed`）。
 		 * 库建不起来时传 `null`，行为退回 V2.4 的纯内存。
 		 */
 		tasks: taskStore,
+		/**
+		 * 需求变更：环境准备任务书里要**带上专家回报状态的命令**。
+		 * 专家跑在沙箱里、不知道宿主的端口与文件路径，所以这两条路径由
+		 * 宿主给出（都是进程内的确定事实）：
+		 * - `nodePath`：当前 Node 可执行文件（`process.execPath`）；
+		 * - `cliPath`：`lib/task-status-cli.mjs` 的绝对路径。
+		 */
+		nodePath: process.execPath,
+		cliPath: taskStatusCliPath(),
 	});
 	ctx.effect(() => () => delegation.dispose(), "voice-assistant: 委托中枢生命周期");
 
@@ -343,10 +383,16 @@ export function apply(ctx, config = {}) {
 			/** V2.1 内置识别：静态自省（模型是否校验通过走 /asr/status，避免 health 里哈希几百 MB）。 */
 			asrLocal: localAsr.state(),
 			/**
-			 * V2.5 环境检测自省：有哪些专家声明了检测、各自结论如何、
-			 * 真实跑过几次（缓存命中不计数）。用户排障的第一现场。
+			 * V2.5（需求变更）环境自省：**哪些专家声明了环境、各自要准备什么**。
+			 *
+			 * 不再报"缓存命中了没有""跑过几次" —— 那些概念随宿主闸一起删掉了
+			 * （见 env-check.js）。现在真正有价值的排障信息是声明内容：用户
+			 * 说"某专家的环境老是装不上"时，第一件事就是确认它声明了什么。
+			 *
+			 * `mode: "expert"` 是显式标记，让人一眼看出环境检测**归专家**
+			 * （而不是从"没有某个字段"去推断）。
 			 */
-			envCheck: envChecker.state(),
+			envCheck: describeEnvDeclarations(normalized.routing.workers),
 			/**
 			 * V2.5 任务库自省：库文件、总条数、未了结条数。
 			 *
@@ -676,7 +722,7 @@ export function apply(ctx, config = {}) {
 		// 2) 本机 API。注册失败（前缀冲突）只告警：语音球仍能工作，
 		//    只是润色退化为规则清理、上游 ASR/TTS 不可用。
 		try {
-			const dispose = installApiRoutes(scope, normalized, state, delegation, interactions, expertManager, sessionManager, localAsr, envChecker, taskStore);
+			const dispose = installApiRoutes(scope, normalized, state, delegation, interactions, expertManager, sessionManager, localAsr, taskStore);
 			scope.effect(() => dispose, "voice-assistant: 本机 API");
 		} catch (error) {
 			scope.logger?.warn?.(`voice-assistant: API 路由注册失败，将退化为纯浏览器语音链路 —— ${error?.message ?? error}`);
