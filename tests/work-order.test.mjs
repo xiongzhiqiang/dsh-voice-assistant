@@ -21,10 +21,13 @@
 import {
 	CONFIRM_WORDS,
 	CANCEL_WORDS,
+	ROOT_WORKER_ID,
 	normalizeOrderReply,
 	classifyOrderReply,
 	renderOrderSpeech,
 	isOrderLive,
+	isExpertTarget,
+	requiresWorkOrder,
 	ORDER_EXPIRED_TEXT,
 	ORDER_CANCELLED_TEXT,
 } from "../src/client/core/work-order.js";
@@ -137,6 +140,52 @@ check("未明确：只说语气词", classifyOrderReply("嗯"), { action: "uncle
 	const dupCancel = normCancel.filter((word, index) => normCancel.indexOf(word) !== index);
 	check("确认表内无归一化重复的死条目", dupConfirm, []);
 	check("取消表内无归一化重复的死条目", dupCancel, []);
+}
+
+// ── 确认范围：**只对真专家**出工单（用户裁定收窄）────────────────────────
+//
+// V2.4.8 首版范围是「专家派单 + 根助手任务」，用户随后裁定收窄为**仅专家**。
+// 这一节是那条裁定的回归钉：若有人把 `general` / 空 target 又放回确认范围，
+// 这些断言立刻变红。
+//
+// ⚠️ 断言必须落在**判据函数**上，不能只断言"界面上没出现工单"——
+// 后者在"闸压根没生效"时也成立（假绿）。判据是唯一的真相源。
+{
+	check("范围：真专家要确认", requiresWorkOrder("file-expert", true), true);
+	check("范围：通用（general）**不**要确认", requiresWorkOrder("general", true), false);
+	check("范围：无路由（空 target）**不**要确认", requiresWorkOrder("", true), false);
+	check("范围：根助手保留 id 常量就是 general", ROOT_WORKER_ID, "general");
+
+	/**
+	 * **总开关与"是不是专家"是两个正交条件**，两者都要满足才出工单。
+	 * 关掉总开关时，**连专家也不再确认**（退回 V2.4.7 的直接派单）——
+	 * 这条与上面那组是不同方向，别只测一边。
+	 */
+	check("范围：关掉总开关后连专家也不确认", requiresWorkOrder("file-expert", false), false);
+	check("范围：关掉总开关后 general 也不确认", requiresWorkOrder("general", false), false);
+
+	/**
+	 * `enabled` 缺省视为**开**（与 `lib/config.js` 默认值一致）：调用方
+	 * 传 `undefined` 时不能因为漏传而静默关掉这道闸。
+	 */
+	check("范围：enabled 缺省按开处理", requiresWorkOrder("file-expert"), true);
+
+	/**
+	 * 目标可判定的边界：非字符串 / `null` 一律**不是**专家（不出工单）。
+	 * 理由：拿不到确定的目标时，`dispatchTarget()` 走的是"语音助手自己处理"
+	 * 那条路，不该拦一道确认。宁可少问，不可问错对象。
+	 */
+	check("范围：target 为 null 不算专家", isExpertTarget(null), false);
+	check("范围：target 为 undefined 不算专家", isExpertTarget(undefined), false);
+	check("范围：target 为数字不算专家", isExpertTarget(123), false);
+	check("范围：普通专家 id 算专家", isExpertTarget("genetic"), true);
+
+	/**
+	 * ⚠️ 与上面「general 不确认」配对的**负向对照**：若 `isExpertTarget`
+	 * 被写成 `return true`（把所有人都当专家），`general` 那条会红；
+	 * 若被写成只看非空（`return workerId !== ""`），`general` 那条也会红。
+	 * 也就是说这三条断言真的能区分开"只对专家"和"对所有目标"。
+	 */
 }
 
 // ── 渲染朗读文案 ──────────────────────────────────────────────────────

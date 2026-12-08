@@ -2015,24 +2015,44 @@ await (async () => {
 		controller.dispose();
 	}
 
-	// ⑦ 根助手路径（general）也要确认：用户裁定确认范围包含"根助手任务"。
+	// ⑦ 确认范围收窄：**通用 / 语音助手的任务不出工单，直接执行**。
 	//
-	// 根助手路径的**有副作用那一步**是 `session.ask(task)`（把任务写进根会话），
-	// 所以替身要盯的是 `asks`，不是 `delegated`（general 从不走委托）。
+	// 用户裁定：工单二次确认**只针对专家**。通用（`general`）与无路由
+	// （语音助手自己处理）没有"派错人"的风险，直接派单才对 —— 否则每句
+	// 闲聊式指令都要先念一遍工单、等 20 秒，助手会显得又慢又啰嗦。
+	//
+	// 通用路径的**有副作用那一步**是 `session.ask(task)`（写进常驻会话），
+	// 所以替身盯 `asks`；`delegated` 在 general 路径上永远为空（从不委托）。
 	//
 	// ⚠️ 这里的输入原先选成「帮我看看现在有哪些会话」—— 它会被
 	// `parseSessionCommand` 的 `session-list` 在**路由之前**拦下
-	// （`SESSION_LIST_RE` 里有"看看…会话"），压根走不到工单闸，断言必然红。
-	// 换成不含"会话"字样的普通指令。
+	// （`SESSION_LIST_RE` 里有"看看…会话"），压根走不到工单闸（换了输入）。
 	{
-		const { controller, asks, delegated } = makeOrderController({}, "general");
+		const { controller, asks, delegated, spoken } = makeOrderController({}, "general");
 		await controller.runCommand("帮我规划一下这周的学习安排");
-		check("根助手路径：确认前不写会话", asks, []);
-		check("根助手路径：也生成了工单", controller.getSnapshot().pendingWorkOrder !== null, true);
-		await controller.handleTurnCommit({ text: "好的", reason: "silence" });
-		check("根助手路径：确认后才写进会话", asks.length, 1);
-		check("根助手路径：确认后不再有工单", controller.getSnapshot().pendingWorkOrder, null);
-		check("根助手路径：从没走委托", delegated, []);
+		check("通用路径：**不**生成工单（用户裁定只对专家确认）", controller.getSnapshot().pendingWorkOrder, null);
+		check("通用路径：直接写进会话，不等确认", asks.length, 1);
+		check("通用路径：不念工单（零旁白）", spoken, []);
+		check("通用路径：流水里没有 asked", controller.workOrderLog.some((row) => row.action === "asked"), false);
+		check("通用路径：从没走委托", delegated, []);
+		controller.dispose();
+	}
+
+	// ⑦b 无路由（`workerId === ""`）同样**不出工单**。
+	//
+	// ⚠️ 这里有个**容易摆错的前提**，值得写下来：`route()` 返回
+	// `worker: ""` **不会**产生空 `workerId` —— `runCommand()` 会把它
+	// 回落成 `general`（`find(...) ?? find(general)`）。所以空 id 只可能来自
+	// **路由关闭**（`routing.enabled === false`）或路由**抛错**这两种情况。
+	// 首版这里传了 `workerId = ""` 给替身，结果被测的其实是 general 路径
+	// ——断言名与真实被测路径不符。现在改为真的关掉路由。
+	{
+		const { controller, asks, delegated } = makeOrderController();
+		controller.config = { ...controller.config, routing: { ...controller.config.routing, enabled: false } };
+		await controller.runCommand("帮我看看今天有什么安排");
+		check("无路由路径：**不**生成工单", controller.getSnapshot().pendingWorkOrder, null);
+		check("无路由路径：直接写进会话", asks.length, 1);
+		check("无路由路径：从没走委托", delegated, []);
 		controller.dispose();
 	}
 
