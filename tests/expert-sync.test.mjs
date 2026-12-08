@@ -105,16 +105,50 @@ check("默认目录以 voice-assistant/experts 结尾", defaultExpertDir().endsW
 		check("同内容重扫不报 changed（幂等）", idle.changed, []);
 	}
 
+	// ── V2.5：env 段必须逐层透传（这条是防两个**静默丢失点**）────────────
+	//
+	// `normalizeExpertInput`（写盘前）与 `normalizeWorkers`（建专家前）都是
+	// "只挑认识的字段拼新对象"的写法，漏挂新字段就会让它**无声消失**：
+	// 用户写了检测命令却从来不跑，且没有任何报错。所以这里要一路验到底。
+	{
+		const withEnv = {
+			...EXPERT("envx", "小环 · 环境"),
+			env: { check: "python -c 'import pysam'", install: ["pip install pysam"], timeoutMs: 9000 },
+		};
+		await manager.add(withEnv);
+		const onDisk = JSON.parse(readFileSync(join(dir, "envx.json"), "utf8"));
+		check("env 段落盘（写时校验不丢字段）", onDisk.env?.check, "python -c 'import pysam'");
+		check("install 数组落盘保持数组", Array.isArray(onDisk.env?.install), true);
+		check("timeoutMs 落盘", onDisk.env?.timeoutMs, 9000);
+		// 关键一格：花名册里也要带上 —— 路由层正是从 config.routing.workers
+		// 取 env 来跑检测的，这里丢了就等于检测永远不跑。
+		const inRoster = normalized.routing.workers.find((w) => w.id === "envx");
+		check("env 段进入花名册（建专家前不丢）", inRoster?.env?.check, "python -c 'import pysam'");
+		// 不合法/空的 env 不该污染定义文件。
+		await manager.add({ ...EXPERT("noenv", "小无 · 无环境"), env: { check: "   " } });
+		check("空 check 的 env 不落盘", JSON.parse(readFileSync(join(dir, "noenv.json"), "utf8")).env, undefined);
+		await manager.add({ ...EXPERT("strenv", "小字 · 字符串"), env: "echo ok" });
+		check("env 写成字符串视为未声明", JSON.parse(readFileSync(join(dir, "strenv.json"), "utf8")).env, undefined);
+		// 清场，免得影响后面的计数断言。
+		await manager.remove("envx");
+		await manager.remove("noenv");
+		await manager.remove("strenv");
+	}
+
 	// ③ 删除专家 → 必须删掉目录 JSON。
+	//
+	// 注意：前面 env 段的用例自己也 add/remove 过，`calls.*` 是**累积**记录。
+	// 所以下面断言"包含 chem 且 chem 只被记一次"，而不是全等 —— 全等会把
+	// 这些断言绑死在"前面没跑过别的用例"上，加一条用例就红（脆）。
 	const removed = await manager.remove("chem");
 	check("删除成功", removed.ok, true);
 	check("删除落盘为删文件", removed.mode, "file");
 	check("chem.json 已删", existsSync(join(dir, "chem.json")), false);
 	// ④ 运行时四处状态同步：花名册 / 委托中枢 / 会话注册表 / health 回调。
 	check("运行时花名册移除 chem", normalized.routing.workers.map((w) => w.id), ["general", "phys"]);
-	check("委托中枢注销该专家", calls.removeWorker, ["chem"]);
-	check("会话注册表清掉该专家", calls.sessionRemoved, ["chem"]);
-	check("health 回调收到移除通知", calls.removed, ["chem"]);
+	check("委托中枢注销该专家", calls.removeWorker.filter((x) => x === "chem").length, 1);
+	check("会话注册表清掉该专家", calls.sessionRemoved.filter((x) => x === "chem").length, 1);
+	check("health 回调收到移除通知", calls.removed.filter((x) => x === "chem").length, 1);
 	check("applyChanges 报 removed", removed.applied.removed, ["chem"]);
 
 	// 幂等：删一个不存在的 id 不会破坏当前花名册。

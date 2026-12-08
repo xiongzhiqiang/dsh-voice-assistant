@@ -42,9 +42,11 @@ import { createInteractionHub } from "./lib/interactions.js";
 import { createExpertManager, defaultExpertDir, expertDirFromConfig } from "./lib/expert-manager.js";
 import { createExpertSessionStore } from "./lib/expert-sessions.js";
 import { createSessionManager } from "./lib/session-manager.js";
-import { labelAgentSession, registerGlobalMemory, ensureSessionNotArchived } from "./lib/identity.js";
+import { labelAgentSession, registerGlobalMemory, registerTaskMemory, ensureSessionNotArchived } from "./lib/identity.js";
 import { PLUGIN_VERSION } from "./lib/version.js";
 import { createLocalAsr } from "./lib/asr/runtime.js";
+import { createEnvChecker } from "./lib/env-check.js";
+import { createTaskStore } from "./lib/task-store.js";
 
 /** 插件名（fiber 诊断与日志前缀）。 */
 export const name = "dsh-voice-assistant";
@@ -113,6 +115,54 @@ export function apply(ctx, config = {}) {
 	ctx.effect(() => () => localAsr.dispose(), "voice-assistant: 内置识别服务生命周期");
 
 	/**
+	 * V2.5：环境检测器。派单前跑一遍专家自己声明的检测命令，
+	 * 决定该派单（`env_ok`）还是拦下并报 `env_failed`。
+	 *
+	 * 只建对象、不跑任何命令 —— 检测是**懒执行**的（第一次派单才跑），
+	 * 所以不影响 DSH 启动耗时。结果带 TTL 缓存（见 env-check.js）。
+	 */
+	const envChecker = createEnvChecker({ logger: ctx.logger });
+
+	/**
+	 * V2.5：任务库（SQLite 持久化，需求 1）。
+	 *
+	 * ## 为什么建在这里、失败怎么办
+	 *
+	 * 任务库是**增强**：它让"任务跑到哪一步了"能跨重启追溯（需求 2），
+	 * 但语音助手的核心链路（听懂 → 派单 → 汇报）不依赖它。所以建库失败
+	 * （磁盘满、`node:sqlite` 不可用、文件被占）**绝不能**让整个插件挂掉 ——
+	 * 那会把"记录能力缺失"升级成"助手完全不能用"。
+	 *
+	 * 兜底为 `null`：`delegation` 与 `routes` 都已按"tasks 为 null 时行为
+	 * 与 V2.4 完全一致"来接（见 delegation.js 的 `tasks` 选项注释）。
+	 *
+	 * ## 为什么不用 `.catch()` 吞掉
+	 *
+	 * 库建不起来必须**在日志里说清楚**（含文件路径），否则用户只会发现
+	 * "问进度助手说不知道"，而根因（比如目录只读）无从查起。
+	 */
+	let taskStore = null;
+	try {
+		taskStore = createTaskStore({ logger: ctx.logger });
+		ctx.logger?.info?.(`voice-assistant: 任务库已打开（${taskStore.file}）`);
+	} catch (error) {
+		ctx.logger?.warn?.(
+			`voice-assistant: 任务库打开失败，任务不做持久化（其余功能不受影响）—— ${String(error?.message ?? error)}`,
+		);
+		taskStore = null;
+	}
+	ctx.effect(
+		() => () => {
+			try {
+				taskStore?.close?.();
+			} catch {
+				// 已关闭。
+			}
+		},
+		"voice-assistant: 任务库生命周期",
+	);
+
+	/**
 	 * 专家技能目录（需求①）：一次性扫盘，把"专家会做什么"查清楚。
 	 *
 	 * 扫盘失败（技能目录读不到）不让插件挂掉：`loadSkillCatalog` 内部对每个
@@ -170,6 +220,12 @@ export function apply(ctx, config = {}) {
 		onDigest: (workerId, entry) => {
 			if (sessionManager) sessionManager.appendDigest(workerId, entry);
 		},
+		/**
+		 * V2.5 任务持久化：给了它之后每次派单都落库并全程推进状态
+		 * （`env_ok` → `running` → `run_done`/`run_failed`）。
+		 * 库建不起来时传 `null`，行为退回 V2.4 的纯内存。
+		 */
+		tasks: taskStore,
 	});
 	ctx.effect(() => () => delegation.dispose(), "voice-assistant: 委托中枢生命周期");
 
@@ -182,6 +238,16 @@ export function apply(ctx, config = {}) {
 	let agentError = "";
 	/** 全局记忆是否已注册（health 可见）。 */
 	let memoryActive = false;
+	/**
+	 * 任务进度段是否已注册（V2.5 需求 2，health 可见）。
+	 *
+	 * 与 `memoryActive` 分开记：这两段可以由不同原因失效（前者是配置没开，
+	 * 后者常见的是任务库没建起来）。合成一个布尔值后，用户看到"记忆没生效"
+	 * 就无从判断该去改配置还是去修磁盘权限。
+	 */
+	let taskMemoryActive = false;
+	/** 任务进度段没生效的原因（health 可见；生效时为空串）。 */
+	let taskMemoryReason = "";
 	/** 常驻会话的标注是否已写入（health 可见）。 */
 	let labeled = false;
 	/**
@@ -276,6 +342,18 @@ export function apply(ctx, config = {}) {
 			sessions: sessionStore ? summarizeSessions(sessionStore.list()) : {},
 			/** V2.1 内置识别：静态自省（模型是否校验通过走 /asr/status，避免 health 里哈希几百 MB）。 */
 			asrLocal: localAsr.state(),
+			/**
+			 * V2.5 环境检测自省：有哪些专家声明了检测、各自结论如何、
+			 * 真实跑过几次（缓存命中不计数）。用户排障的第一现场。
+			 */
+			envCheck: envChecker.state(),
+			/**
+			 * V2.5 任务库自省：库文件、总条数、未了结条数。
+			 *
+			 * `null` 表示**没建起来**（磁盘/权限问题）—— 与"建起来了但库里空"
+			 * 是两回事，health 必须能分辨：前者要修环境，后者只是还没派过活。
+			 */
+			tasks: taskStore === null ? null : taskStore.state(),
 			capabilities: {
 				polishAvailable: typeof llm?.stream === "function" && polishModel !== "",
 				polishModel,
@@ -284,6 +362,8 @@ export function apply(ctx, config = {}) {
 				ttsHttpReady: normalized.tts.http.baseURL !== "",
 				agentAvailable: agentRef !== null,
 				memoryActive,
+				/** V2.5 需求 2：任务进度段是否进了助手上下文（`false` 时看 reason）。 */
+				taskMemory: { active: taskMemoryActive, reason: taskMemoryReason },
 			},
 			sleep: { idleTimeoutMs: normalized.sleep.idleTimeoutMs, keepWakeWord: normalized.sleep.keepWakeWord },
 			wake: { word: normalized.wake.word, aliases: normalized.wake.aliases },
@@ -362,6 +442,28 @@ export function apply(ctx, config = {}) {
 			ctx.logger?.warn?.(
 				"voice-assistant: memory.global 已开启但未生效 —— 要么 memory.text 为空，要么 systemPrompt 服务不可用",
 			);
+		}
+	}
+
+	// 0.1) 任务进度段（V2.5 需求 2）：让助手**自己知道**每件活在哪个状态上。
+	//
+	//      为什么不复用 `/tasks` 接口：根助手的 preset 是 `none`（V2.4.5 刻意
+	//      收窄），它没有文件/命令工具，也就没有发 HTTP 的能力。用户问
+	//      「我那个活跑到哪了」，助手要答得上来，进度就必须**已经在它的上下文里**。
+	//
+	//      注册在同一个根 ctx（理由同上一段）。段文本是**函数**形式，每次组装
+	//      系统提示时现读库 —— 任务状态每分钟都可能变，静态文本必然过期。
+	{
+		const taskMemory = registerTaskMemory(ctx, normalized, { taskStore });
+		taskMemoryActive = taskMemory.active;
+		taskMemoryReason = taskMemory.reason ?? "";
+		if (taskMemory.active) {
+			ctx.logger?.info?.("voice-assistant: 任务进度段已注册（每次组装现读任务库）");
+		} else if (taskMemory.reason === "store-unavailable") {
+			// 库没建起来时**不报警**：这跟"磁盘只读"是同一个原因，上面已经
+			// 用一条 warn 说清楚了路径与错误。重复报只会让日志更难读。
+		} else if (taskMemory.reason !== "disabled") {
+			ctx.logger?.warn?.(`voice-assistant: 任务进度段未注册 —— ${taskMemory.reason}`);
 		}
 	}
 
@@ -574,7 +676,7 @@ export function apply(ctx, config = {}) {
 		// 2) 本机 API。注册失败（前缀冲突）只告警：语音球仍能工作，
 		//    只是润色退化为规则清理、上游 ASR/TTS 不可用。
 		try {
-			const dispose = installApiRoutes(scope, normalized, state, delegation, interactions, expertManager, sessionManager, localAsr);
+			const dispose = installApiRoutes(scope, normalized, state, delegation, interactions, expertManager, sessionManager, localAsr, envChecker, taskStore);
 			scope.effect(() => dispose, "voice-assistant: 本机 API");
 		} catch (error) {
 			scope.logger?.warn?.(`voice-assistant: API 路由注册失败，将退化为纯浏览器语音链路 —— ${error?.message ?? error}`);

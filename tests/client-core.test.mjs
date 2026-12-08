@@ -2103,3 +2103,356 @@ await (async () => {
 		controller.dispose();
 	}
 })();
+
+// ──────────────────────────────────────────────────────────────────────
+// V2.5 结果确认链路的**接线**回归（需求 3）。
+//
+// 需求原文：「任务完成播报结果汇总，把结果播报也做成一个状态。播报完结果，
+// 需要追问用户是否确认结果完成。用户确认完成和专家完成结果是两种不同的
+// 任务状态」。
+//
+// ## 这条回归必须钉住什么
+//
+// 判据（"什么算点头"）在 `lib/task-status.js` 的 `classifyTaskReply`，
+// 由 `tests/task-store.test.mjs` 穷举。这里只管**接线**，而且是三段独立的
+// 接线，每一段断掉的症状都**不一样**、也**都是静默的**：
+//
+// | 断了哪一段 | 用户看到的现象 |
+// |---|---|
+// | 念完汇报没回调 `announce` | 任务永远停在 `run_done`，从不追问确认 |
+// | 回调了但代号判据写错 | 同上（宿主已到 `announced`，客户端却当没发生）|
+// | 用户说「可以了」没接到判据 | 追问白问了，任务永远停在 `announced` |
+//
+// ## 为什么必须有 `io` 构造缝
+//
+// `announce` / `reply` 的真实实现是 HTTP（`runtime.js`）。用 HTTP 替身测，
+// 只能证明"发出了请求"，证明不了"念完**之后**才发"、"追问**在**结果之后
+// 念"、"判不清**不**消费这一轮" —— 这三条全是本次需求的核心语义。
+// 所以替身直接落在两个函数上，并按调用**顺序**记账。
+await (async () => {
+	const { VoiceController } = await import("../src/client/core/controller.js");
+
+	/**
+	 * 造一个带结果确认替身的控制器。
+	 *
+	 * `calls` 是一个**有序**数组（`[["announce", id], ["speak", text], ...]`）
+	 * —— 顺序本身就是断言对象："先念结果、再追问"这条需求只能靠顺序验证。
+	 *
+	 * @param announceReply - `announce` 替身的返回值（默认"第一次播报"）。
+	 * @param replyReply - `reply` 替身的返回值（默认"判不清"）。
+	 * @param tasksConfig - 覆盖 `config.tasks`（如关掉追问）。
+	 */
+	const makeTaskController = (announceReply = undefined, replyReply = undefined, tasksConfig = {}) => {
+		const calls = [];
+		const spoken = [];
+		const ctx = { get: () => undefined, on: () => () => {}, effect: () => () => {} };
+		const controller = new VoiceController({
+			ctx,
+			config: {
+				confirm: { enabled: true, timeoutMs: 20000, template: "", maxTaskChars: 60 },
+				tasks: { announce: true, confirmWindowMs: 600000, ...tasksConfig },
+				wake: { word: "小凤", aliases: [], inlineCommand: true, ackEnabled: false, ackText: "" },
+				asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
+				tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1" },
+				answers: { questionTimeoutMs: 60000, chime: false, repeatOnce: false },
+				turn: { silenceMs: 10000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false },
+				sleep: { idleTimeoutMs: 60000, keepWakeWord: false, chime: false },
+				ui: {},
+				agent: { enabled: false, sessionId: "", steer: false },
+				session: { mode: "dedicated" },
+				polish: { enabled: false, style: "", timeoutMs: 8000 },
+				routing: { enabled: true, workers: [{ id: "general", label: "小凤", sessionId: "" }], reportPollMs: 3000 },
+				interactions: { enabled: false },
+			},
+			io: {
+				// 只记账、不改状态 —— "客户端有没有在正确时机调它"就是要测的东西。
+				taskAnnounce: async (id, speech) => {
+					calls.push(["announce", id, speech]);
+					return announceReply ?? { ok: true, first: true, speech: "阿码那件事做完了，您看结果对吗？", task: { label: "阿码", task: "整理报表" } };
+				},
+				taskReply: async (id, text) => {
+					calls.push(["reply", id, text]);
+					return replyReply ?? { ok: true, action: "unclear", matched: "", speech: "那我先留着，您什么时候方便再说。" };
+				},
+			},
+		});
+		controller.speaker = {
+			speak: async (text) => { spoken.push(String(text)); calls.push(["speak", String(text)]); return { spoken: true, reason: "stub" }; },
+			cancel: () => {},
+		};
+		controller.notice = () => {};
+		controller.session = {
+			mode: "dedicated", routerPinned: false,
+			ask: async () => true,
+			describe: () => ({ mode: "dedicated", label: "常驻助手", id: null }),
+			usingPersistent: () => false, dispose: () => {}, steer: async () => true,
+		};
+		controller.machine.state = STATES.ACTIVE;
+		// 播报路径必须能走通：把汇报直接推进队列（`kind:"report"` 才会被 announce）。
+		controller.ledger.claim({ kind: "report", key: "job-1" });
+		controller.interactionQueue.push({
+			kind: "report", key: "job-1", label: "阿码", speech: "阿码回报：报表已经整理完了。",
+		});
+		return { controller, calls, spoken };
+	};
+
+	// ① 核心：念完汇报 → 回调 announce → **接念**宿主的追问 → 进入等确认。
+	//
+	// 这一块同时钉住三件事，缺一不可：
+	//   - 顺序（`speak(汇报)` 必须排在 `announce` **之前**：状态叫"播报完成"）；
+	//   - 追问真的被念出来（不是只写进快照）；
+	//   - `pendingTaskConfirm` 挂上了（否则用户说"可以了"没人接）。
+	{
+		const { controller, calls, spoken } = makeTaskController();
+		await controller.drainInteractions();
+		const reportIdx = calls.findIndex((row) => row[0] === "speak" && row[1].includes("报表"));
+		const announceIdx = calls.findIndex((row) => row[0] === "announce");
+		check("结果确认：汇报**先念**、再回调 announce（顺序即语义）", reportIdx >= 0 && announceIdx > reportIdx, true);
+		check("结果确认：回调带上了 jobId", calls.find((row) => row[0] === "announce")?.[1], "job-1");
+		check("结果确认：追问被真的念出来", spoken.some((t) => t.includes("您看结果对吗")), true);
+		check("结果确认：快照里挂着待确认结果", controller.getSnapshot().pendingTaskConfirm !== null, true);
+		check("结果确认：流水记了 announced", controller.taskConfirmLog.some((row) => row.action === "announced"), true);
+		check("结果确认：窗口计时器已武装（到点静默放弃）", controller.taskConfirmTimer !== null, true);
+		controller.dispose();
+	}
+
+	// ② 【本块最容易踩的坑】念完汇报那一步**跨过一次状态迁移**，代号必须重取。
+	//
+	// `SPEAK_END` 让状态 `speaking → active`，而 `onTransition` 每次迁移都
+	// `generation += 1`。若 `announceTaskResult` 沿用念之前的代号，它开头的
+	// `generation !== this.generation` **每一轮都成立** → 直接 return。
+	//
+	// 症状：宿主那半边**完全正常**（任务真的被推到 `announced`），但追问一句
+	// 都不念、`pendingTaskConfirm` 永远是 null。只看数据库查不出来 ——
+	// 唯一的证据就是"流水里有 announced（这里没有，因为压根没走到）"。
+	//
+	// 所以这条断言写的是 `pendingTaskConfirm !== null`：它是"代号判据没被
+	// 状态迁移误杀"的直接证据。首版就挂在这一条上。
+	{
+		const { controller } = makeTaskController();
+		const before = controller.generation;
+		await controller.drainInteractions();
+		check("结果确认：播报期间确实发生过状态迁移（代号变了）", controller.generation > before, true);
+		check(
+			"结果确认：跨过状态迁移后仍接住了追问（代号误杀会让这条红）",
+			controller.getSnapshot().pendingTaskConfirm !== null,
+			true,
+		);
+		controller.dispose();
+	}
+
+	// ③ 幂等：`announce` 回 `first:false`（重复播报）时**不得**再追问一遍。
+	//
+	// 客户端轮询/重试都可能重复调到同一条汇报。此时宿主会说"不是第一次"，
+	// 若客户端照旧追问，用户会被问第二遍同样的问题。
+	{
+		const { controller, spoken } = makeTaskController({ ok: true, first: false, speech: "" });
+		await controller.drainInteractions();
+		check("结果确认：重复播报不追问", spoken.some((t) => t.includes("您看结果对吗")), false);
+		check("结果确认：没挂上待确认（重复的那次不算）", controller.getSnapshot().pendingTaskConfirm, null);
+		check("结果确认：流水记了 dup", controller.taskConfirmLog.some((row) => row.action === "dup"), true);
+		controller.dispose();
+	}
+
+	// ④ 关掉追问 = 退回 V2.4.7：结果照念，但不回调、不追问。
+	{
+		const { controller, calls } = makeTaskController(undefined, undefined, { announce: false });
+		await controller.drainInteractions();
+		check("结果确认：关掉后不回调 announce", calls.some((row) => row[0] === "announce"), false);
+		check("结果确认：关掉后不挂待确认", controller.getSnapshot().pendingTaskConfirm, null);
+		controller.dispose();
+	}
+
+	// ⑤ 点头：`accept` → 等确认清掉 + 念宿主回的那句话。
+	//
+	// ⚠️ 断言的是**宿主回的那句**，不是客户端自己拼的：措辞统一在宿主
+	// （同 `/reports` 的纪律），否则"库里记的"和"用户听到的"会失去对应关系。
+	{
+		const { controller, spoken } = makeTaskController(
+			undefined,
+			{ ok: true, action: "accept", matched: "可以了", speech: "好，这件事就算完成了。", task: { label: "阿码" } },
+		);
+		await controller.drainInteractions();
+		const consumed = await controller.tryResolveTaskConfirm("可以了");
+		check("结果确认：点头被这一轮消费（不再当指令）", consumed, true);
+		check("结果确认：快照里的待确认清掉了", controller.getSnapshot().pendingTaskConfirm, null);
+		check("结果确认：念了宿主回的收尾话", spoken.at(-1), "好，这件事就算完成了。");
+		check("结果确认：流水记了 accepted", controller.taskConfirmLog.at(-1)?.action, "accepted");
+		controller.dispose();
+	}
+
+	// ⑥ 不满意：`reopen` → 清掉待确认 + 念宿主回执（**不**自己判断"重做/重试"）。
+	{
+		const { controller, spoken } = makeTaskController(
+			undefined,
+			{ ok: true, action: "reopen", matched: "不行", speech: "行，我让它再改一版。", task: { label: "阿码" } },
+		);
+		await controller.drainInteractions();
+		const consumed = await controller.tryResolveTaskConfirm("不行，重做");
+		check("结果确认：打回被消费", consumed, true);
+		check("结果确认：打回后待确认清掉了（不留僵尸）", controller.getSnapshot().pendingTaskConfirm, null);
+		check("结果确认：念了打回回执", spoken.at(-1), "行，我让它再改一版。");
+		check("结果确认：流水记了 reopened", controller.taskConfirmLog.at(-1)?.action, "reopened");
+		controller.dispose();
+	}
+
+	// ⑦ 【刻意的不对称】`unclear` **不消费**这一轮，也不动状态。
+	//
+	// 与工单闸正好相反（那里 `unclear` = 当作新指令 + 作废旧工单）。理由：
+	// 工单判不清时用户多半在改主意，让他改口最顺手；而结果确认判不清时，
+	// 用户那句话**很可能压根不是说给助手听的**（在问别的事、在跟别人讲话）
+	// —— 当作"对结果的态度"去处理会既答错事、又动状态。
+	//
+	// 这条断言是关键：若有人"顺手统一"成 `return true`，用户随口一句
+	// "今天几号" 就会被追问吃掉，永远发不出去。
+	{
+		const { controller } = makeTaskController(undefined, { ok: true, action: "unclear", matched: "" });
+		await controller.drainInteractions();
+		const idx = controller.taskConfirmLog.length;
+		const consumed = await controller.tryResolveTaskConfirm("今天几号");
+		check("结果确认：判不清**不消费**这一轮（让正常链路兜住）", consumed, false);
+		check("结果确认：判不清时待确认仍挂着（没被吞掉）", controller.getSnapshot().pendingTaskConfirm !== null, true);
+		check("结果确认：判不清记了 unclear（含 matched 便于排障）", controller.taskConfirmLog.slice(idx).some((row) => row.action === "unclear"), true);
+		controller.dispose();
+	}
+
+	// ⑧ 宿主不可用（`reply` 抛错）→ **不猜测**、不消费、状态不动。
+	//
+	// 猜错的代价是"把没做完的事记成用户已确认"，而 `user_confirmed` 是
+	// **没有出口的终态** —— 错一次就永久结掉了。所以这里宁可什么都不做。
+	{
+		const { controller } = makeTaskController();
+		controller.taskReplyFn = async () => { throw new Error("ECONNREFUSED"); };
+		await controller.drainInteractions();
+		const consumed = await controller.tryResolveTaskConfirm("可以了");
+		check("结果确认：宿主不可用时不消费", consumed, false);
+		check("结果确认：宿主不可用时不猜状态（待确认仍挂着）", controller.getSnapshot().pendingTaskConfirm !== null, true);
+		check("结果确认：流水记了 error（带 message）", controller.taskConfirmLog.some((row) => row.action === "error"), true);
+		controller.dispose();
+	}
+
+	// ⑨ 窗口过期：到点**静默放弃**（不出声催），且之后不再消费。
+	//
+	// 与工单超时相反：工单超时会出声说明（它拦着用户接下来的指令，不交代
+	// 会让用户以为助手没听见）；结果确认不拦任何东西，出声催反而打扰。
+	{
+		const { controller, spoken } = makeTaskController();
+		await controller.drainInteractions();
+		const pending = controller.pendingTaskConfirm;
+		clearTimeout(controller.taskConfirmTimer);
+		controller.taskConfirmTimer = null;
+		controller.expireTaskConfirm(pending);
+		check("结果确认：过期后待确认清空", controller.getSnapshot().pendingTaskConfirm, null);
+		check("结果确认：过期记了 expired", controller.taskConfirmLog.at(-1)?.action, "expired");
+		check("结果确认：过期**不出声**（只念过汇报与追问）", spoken.length, 2);
+		check("结果确认：过期后再说话不被消费", await controller.tryResolveTaskConfirm("可以了"), false);
+		controller.dispose();
+	}
+
+	// ⑩ 生命周期：**休眠不丢、待机不丢，只有停用语音才丢**。
+	//
+	// 这是与工单闸**刻意不同**的一处（工单在四处迁移上都丢）。理由：
+	// `sleep.idleTimeoutMs` 默认只有 60s，而结果的确认窗口默认 10 分钟 ——
+	// 若休眠就丢，那个 10 分钟窗口**根本兑现不了**，用户走开一次就再也
+	// 确认不了。不丢也不会漏：过期由窗口计时器管，它不受休眠影响。
+	//
+	// 本条同时是"别照抄工单那份处置"的回归钉。
+	{
+		const { controller } = makeTaskController();
+		await controller.drainInteractions();
+		controller.machine.state = STATES.ACTIVE;
+		controller.sleep();
+		check("结果确认：休眠**不**丢（10 分钟窗口要能跨过 60s 休眠）", controller.getSnapshot().pendingTaskConfirm !== null, true);
+		check("结果确认：休眠没记 dropped", controller.taskConfirmLog.some((row) => row.action === "dropped"), false);
+		check("结果确认：休眠后窗口计时器仍在跑（过期判据没退化）", controller.taskConfirmTimer !== null, true);
+		controller.dispose();
+	}
+
+	// ⑩b 停用语音（`OFF`）是唯一的例外：助手哑了、听不见回答，留着必然错配。
+	{
+		const { controller } = makeTaskController();
+		await controller.drainInteractions();
+		controller.machine.state = STATES.ACTIVE;
+		controller.stop();
+		check("结果确认：停用语音时丢掉（唯一该丢的迁移）", controller.getSnapshot().pendingTaskConfirm, null);
+		check("结果确认：停用记了 dropped", controller.taskConfirmLog.some((row) => row.action === "dropped"), true);
+		controller.dispose();
+	}
+
+	// ⑪ 新结果顶掉旧的（一句"可以了"不能结两件事）。
+	//
+	// `user_confirmed` 没有出口，错一次就把一件其实没做完的事永久结掉了。
+	// 旧任务留在 `announced`（诚实：它确实只走到"播报完"），用户还能问进度。
+	{
+		const { controller } = makeTaskController();
+		await controller.drainInteractions();
+		const firstId = controller.pendingTaskConfirm?.id;
+		// 第二条结果播报（另一个 jobId）。
+		controller.ledger.claim({ kind: "report", key: "job-2" });
+		controller.interactionQueue.push({ kind: "report", key: "job-2", label: "阿码", speech: "第二件事也完了。" });
+		await controller.drainInteractions();
+		check("结果确认：新结果顶掉了旧待确认", controller.getSnapshot().pendingTaskConfirm?.id !== firstId, true);
+		check("结果确认：只留一张（后面的）", controller.getSnapshot().pendingTaskConfirm?.id, "job-2");
+		check("结果确认：流水记了 superseded", controller.taskConfirmLog.some((row) => row.action === "superseded"), true);
+		controller.dispose();
+	}
+
+	// ⑫ 【真实入口】`handleTurnCommit` 里这一轮**先当成对追问的回答**去判。
+	//
+	// 前十一块都是直接调 `tryResolveTaskConfirm` —— 只证明"模块是对的"，
+	// 证明不了"它真的被接上了"。本项目栽过一次同类（`TurnGate` 没被
+	// `handleFinal` 调用，类单测照样全绿），所以这条必须走真实入口。
+	{
+		const { controller, calls } = makeTaskController(
+			undefined,
+			{ ok: true, action: "accept", matched: "可以了", speech: "好，这件事就算完成了。" },
+		);
+		await controller.drainInteractions();
+		await controller.handleTurnCommit({ text: "可以了", reason: "silence" });
+		check("结果确认：真实入口把这句话送去了判据", calls.some((row) => row[0] === "reply" && row[2] === "可以了"), true);
+		check("结果确认：真实入口下点头同样被消费", controller.getSnapshot().pendingTaskConfirm, null);
+		controller.dispose();
+	}
+
+	// ⑬ `dispose()` 必须清掉窗口计时器（否则 Node 回归进程**不退出**）。
+	//
+	// 这个计时器默认 10 分钟 —— 比工单那个 20 秒重得多：每个用真
+	// `VoiceController` 的用例都会留下一个十分钟后才醒的定时器，
+	// `node --test` 只能靠超时杀进程，输出还可能被缓冲吞掉
+	// （表现为"测试跑了但没结果"，极难归因到这行漏清）。
+	{
+		const { controller } = makeTaskController();
+		await controller.drainInteractions();
+		check("结果确认：释放前计时器在跑", controller.taskConfirmTimer !== null, true);
+		controller.dispose();
+		check("结果确认：释放后计时器清掉了（决定回归进程能不能退出）", controller.taskConfirmTimer, null);
+		check("结果确认：释放后待确认也清掉了", controller.pendingTaskConfirm, null);
+	}
+})();
+
+// ──────────────────────────────────────────────────────────────────────
+// 【闸门】失败断言必须让进程**非零退出**。
+//
+// ## 为什么这条必须放在最后一个
+//
+// `check()` 只把失败推进 `failures` 数组、打印一行 `FAIL`，**从不影响退出码**。
+// 也就是说：整个客户端回归套件此前**永远退出 0** —— 断言红了、`node --test`
+// 照样报 `pass 1 / fail 0`，`npm test` 照样继续跑后面的文件。这是本项目最
+// 危险的一种假绿：**测试写了、跑了、红了、没人知道**。
+//
+// 这条是被一次负向对照逼出来的：`tools/mutate-task-confirm.mjs` 连着 9 条
+// 变异报"改完仍然全绿"，逐个手工核对才发现变异**其实生效了**、断言**其实
+// 红了** —— 只是退出码没跟着变，脚本据此判成"没抓住"。换句话说，如果没有
+// 那次对照，这个洞会一直藏着，并且会顺手废掉后面每一条新增断言。
+//
+// 放在文件末尾：`check()` 是同文件里的普通函数调用（不是 `node:test` 的用例），
+// 断言是**顶层顺序执行**的，因此这里读到的 `failures` 已经是全部结果。
+if (failures.length > 0) {
+	console.error(`\n客户端回归有 ${failures.length} 条断言失败：`);
+	for (const row of failures) {
+		console.error(`  ✗ ${row.name} → ${JSON.stringify(row.actual)} / 期望 ${JSON.stringify(row.expected)}`);
+	}
+	process.exitCode = 1;
+} else {
+	console.log("\n客户端回归全部通过 ✓");
+}

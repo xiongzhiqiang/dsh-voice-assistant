@@ -39,6 +39,12 @@ const FALLBACK = {
 	 * 派单有副作用，"多问一句"永远比"派错一次"便宜。
 	 */
 	confirm: { enabled: true, timeoutMs: 20000, template: "", maxTaskChars: 60 },
+	/**
+	 * V2.5 任务持久化（需求 3）。默认与 `lib/config.js` 对齐（念完追问、
+	 * 窗口 10 分钟）。宿主缺失时也**保持追问** —— 追问是结果闭环的必要一步，
+	 * 少了它任务会永远停在"专家跑完"这个中间态上。
+	 */
+	tasks: { announce: true, confirmWindowMs: 600000 },
 	ui: { position: "bottom-right", accent: "#2f6bff", showTranscript: true },
 	capabilities: { polishAvailable: false, asrHttpReady: false, ttsHttpReady: false, agentAvailable: false },
 };
@@ -92,6 +98,18 @@ export function readConfig() {
 			 * 真机探针正是靠"时限读到 null"抓到它的。
 			 */
 			confirm: { ...base.confirm, ...(injected.confirm ?? {}) },
+			/**
+			 * V2.5 任务持久化（需求 3）。
+			 *
+			 * ⚠️ 与上面 `confirm` 同一条纪律：**每加一个顶层配置块都要在这里
+			 * 挂一行**。漏挂的症状同样是"看着正常、参数静默失效" ——
+			 * `tasks.announce` 读成 `undefined`，而判据若写成
+			 * `!== false` 就碰巧成立，追问照发；但 `confirmWindowMs` 读成
+			 * `undefined`，确认窗口退化成代码里的兜底常量，用户改的配置
+			 * **一点作用都没有**。诊断面 `__xfvDebug.tasks().configured`
+			 * 专堵这条假绿。
+			 */
+			tasks: { ...base.tasks, ...(injected.tasks ?? {}) },
 			ui: { ...base.ui, ...(injected.ui ?? {}) },
 			capabilities: { ...base.capabilities, ...(injected.capabilities ?? {}) },
 		},
@@ -331,6 +349,61 @@ export async function reports(after) {
 export async function interactions(after) {
 	const query = after === undefined || after === null ? "" : `?after=${encodeURIComponent(String(after))}`;
 	const response = await request(`/interactions${query}`, { method: "GET" });
+	return response.json();
+}
+
+/**
+ * V2.5 结果确认（需求 3）：把用户对**已播报结果**的原话交给宿主判定。
+ *
+ * ## 为什么把原话发上去、不由客户端判
+ *
+ * 「这句是确认完成，还是不满意要重做」的词表必须**只有一处**
+ * （`lib/task-status.js` 的 `classifyTaskReply`）。客户端再写一份必然漂移，
+ * 而漂移的后果是"界面上说已确认、库里还停在待播报"，两边永远对不上。
+ * 与工单闸同一条纪律：**判据在宿主、措辞在宿主，客户端只发原话、只念返回的话**。
+ *
+ * @param id - 任务 id（汇报里带的 `jobId`）。
+ * @param text - 用户原话。
+ * @returns `{ ok, action, matched, reason?, task?, speech }`。
+ */
+export async function taskReply(id, text) {
+	const response = await request(`/tasks/${encodeURIComponent(String(id))}/reply`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ text: String(text ?? "") }),
+	});
+	return response.json();
+}
+
+/**
+ * V2.5 结果确认（需求 3）：告诉宿主「结果已经真的念出来了」。
+ *
+ * 「结果播报完成」是需求 4 里的一个**独立状态**，而宿主不知道浏览器何时
+ * 念完 —— 所以由客户端在播报返回后回调它。宿主据此 `run_done` → `announced`
+ * 并回一句**追问**（"可以确认完成吗？"），客户端接着念。
+ *
+ * 幂等：已经播报过时宿主返回 `first:false` 且 `speech` 为空，
+ * 不会把同一条汇报重播一遍（客户端轮询/重试都可能重复调用）。
+ *
+ * @param id - 任务 id。
+ * @param speech - 客户端实际念出的文案（入库存档，排障"到底念了什么"）。
+ * @returns `{ ok, first, task?, speech }`。
+ */
+export async function taskAnnounce(id, speech = "") {
+	const response = await request(`/tasks/${encodeURIComponent(String(id))}/announce`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ speech: String(speech ?? "") }),
+	});
+	return response.json();
+}
+
+/**
+ * V2.5 进度汇总（需求 2）：未了结的任务 + 可直接念的 `speech`。
+ * @returns `{ ok, total, counts, items, speech }`。
+ */
+export async function tasks() {
+	const response = await request("/tasks", { method: "GET" });
 	return response.json();
 }
 

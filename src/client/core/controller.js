@@ -65,6 +65,7 @@ import { playChime, unlockAudio } from "./chime.js";
 import { createPlaybackLedger, createSeqWatermark, withinCatchup } from "./ledger.js";
 import {
 	polish, route, delegate, reports as fetchReports, interactions as fetchInteractions,
+	taskAnnounce, taskReply,
 	listExperts, addExpert, removeExpert,
 	listSessions, createSession, switchSession, closeSession,
 	setSessionStatus, renameSession,
@@ -90,6 +91,15 @@ import {
 
 /** 通知在界面上停留的时长（毫秒）。 */
 const NOTICE_TTL_MS = 4200;
+
+/**
+ * 结果确认窗口的兜底时长（毫秒，10 分钟）。
+ *
+ * 只有 `config.tasks.confirmWindowMs` 整块缺失时才用它（例如宿主太老、
+ * 或浏览器里手工搓了一个 config）。**不是**"默认值"—— 默认值在
+ * `lib/config.js` 里，这里只是"连配置都没有"时的最后一道防线。
+ */
+const TASK_CONFIRM_WINDOW_FALLBACK_MS = 600000;
 
 /** 语音历史保留条数（HUD 只显示最近几条）。 */
 const HISTORY_LIMIT = 4;
@@ -132,6 +142,18 @@ export class VoiceController {
 		 */
 		this.routeFn = options.io?.route ?? route;
 		this.delegateFn = options.io?.delegate ?? delegate;
+		/**
+		 * V2.5 结果确认的两个 IO 缝。
+		 *
+		 * 与 `routeFn` / `delegateFn` 同一条理由，而且更必要：这条链路的
+		 * 核心断言是「**念完汇报之后**才置 `announced`」与「用户的否定
+		 * 绝不能被判成点头」—— 前者要靠观察"宿主到底收没收到那次回调"，
+		 * 后者要靠观察"宿主回的 action 是什么"。两条都过不了 HTTP 替身。
+		 *
+		 * @param options.io - `{ taskAnnounce?, taskReply? }`。
+		 */
+		this.taskAnnounceFn = options.io?.taskAnnounce ?? taskAnnounce;
+		this.taskReplyFn = options.io?.taskReply ?? taskReply;
 
 		/**
 		 * 用户在 UI 里选的 ASR 偏好（`{ engine, language, manual }`）。
@@ -242,6 +264,18 @@ export class VoiceController {
 		 * 用户就只能靠耳朵听一遍，听漏一个字就核不出来。
 		 */
 			pendingWorkOrder: null,
+			/**
+			 * V2.5 正等用户确认的**任务结果**（没有则为 `null`）。
+			 *
+			 * 形状 `{ id, label, task, speech, deadline }`。
+			 *
+			 * 为什么入快照：界面上必须看得到"它刚才报的是哪件事、还在等谁点头"。
+			 * 确认窗口长（10 分钟），用户中途很可能去干别的了 —— 回来时
+			 * 面板上还留着那行字，他才知道"哦，还有一个在等我确认"。
+			 * 这与工单（20 秒、就在嘴边）的取舍不同：那个来不及看屏幕，
+			 * 这个恰恰是靠屏幕才能想起。
+			 */
+			pendingTaskConfirm: null,
 		};
 
 		/**
@@ -566,6 +600,83 @@ export class VoiceController {
 		 * 分开存是为了不污染唤醒应答那条诊断流水的语义。
 		 */
 		this.asideSpeaking = false;
+
+		/**
+		 * 正在等用户确认的**任务结果**（V2.5 需求 3）。`null` = 没有在等。
+		 *
+		 * 形状 `{ id, label, task, speech, createdAt, windowMs }`。
+		 *
+		 * ## 与 `pendingWorkOrder` 是两件完全不同的事
+		 *
+		 * | | 工单闸（V2.4.8） | 结果确认（V2.5） |
+		 * |---|---|---|
+		 * | 问的是 | 「**要不要**把这个活派出去」 | 「这个活**干得对不对**」 |
+		 * | 同意后的后果 | 派单（有副作用，但可再取消/重做） | `user_confirmed`（**终态**） |
+		 * | 时限 | 20 秒（短，就在嘴边） | 10 分钟（长，用户可能走开再回来） |
+		 *
+		 * 所以两者各自计时、各自判据，绝不复用一张表 —— 混在一起会让
+		 * "20 秒"和"10 分钟"互相打架，而两边都直接对着不可逆动作。
+		 *
+		 * ## 为什么只留一张（后面的顶掉前面的）
+		 *
+		 * 与工单闸同一条理由，但更硬：用户嘴里只有**一句**"可以了"，
+		 * 而它可能对应两件已播报的结果（两个专家几乎同时跑完）。一对多
+		 * 去确认必然错一个，而 `user_confirmed` 是**没有出口的终态** ——
+		 * 错一次就把一件其实没做完的事永久结掉了。
+		 *
+		 * 所以新结果播报时**静默顶掉**旧的那张：旧任务留在 `announced`
+		 * （这是诚实的 —— 它确实只走到"播报完"），用户还能问进度看到它。
+		 *
+	 * ## 已知边界（诚实记录）
+	 *
+	 * 顶掉之后，用户**没有办法再用语音确认那条旧结果**（语音里没有
+	 * "确认第二个"这种说法）。这是刻意接受的代价：宁可让他再问一次
+	 * 进度、或者干脆不确认，也不能让一句含糊的"可以了"结掉两件事。
+	 *
+	 * ## 生命周期规则（与工单闸**刻意不同**，别照抄那份处置）
+	 *
+	 * 工单在**每一个**状态迁走时都被丢掉（`sleep`/`off`/`standby`/
+	 * `speaking` 四处），结果确认**只在 `OFF` 时丢**。
+	 *
+	 * 为什么不能照抄：工单拦着"下一句指令"，它的答案必须在**几秒内**
+	 * 到达才有意义（20 秒窗口）；而结果确认**不拦任何东西** ——
+	 * 用户完全可以听完播报先去干别的，几分钟后回来再说"可以了"。
+	 * 而 `sleep.idleTimeoutMs` 默认只有 60 秒：若在休眠时丢掉，
+	 * 那个 `confirmWindowMs`（默认 10 分钟）就**根本兑现不了**，
+	 * 实际有效期永远被压到 60 秒，用户走开一次就再也确认不了。
+	 *
+	 * 不丢也不会漏：休眠态麦克风本来就是开着的（`keepWakeWord` 默认
+	 * 开），用户喊一声"小凤"就能接着说；而**过期这件事交给窗口本身**
+	 * —— `armTaskConfirmTimer` 一直在跑（休眠只清 `idleTimer`/
+	 * `echoTimer`，不动这个），`tryResolveTaskConfirm` 里还会再核一次
+	 * 时限。所以"睡了一觉的旧确认"活不过 `confirmWindowMs`。
+	 *
+	 * 唯一真丢的情形是 `OFF`（用户停用了语音）：助手已经哑了、听不见
+	 * 任何回答，留着只会在下次启用时把一句"可以了"错配到一条旧结果上。
+	 */
+	this.pendingTaskConfirm = null;
+		/** 结果确认窗口的计时器（到点静默放弃，不催用户）。 */
+		this.taskConfirmTimer = null;
+		/**
+		 * 结果确认链路的流水（V2.5，只读诊断线，最多 20 条）。
+		 *
+		 * 与 `workOrderLog` 同一条理由：这条链路的失败方向**全是静默的**
+		 * —— 汇报念了却没追问（`announce` 没接上）、追问了但用户的话
+		 * 没被认出来（判据把"可以了"判成 unclear）、认出来了但宿主拒绝
+		 * （状态不允许）、或者 `announce` 直接 404（老宿主）。界面文字
+		 * 一种都区分不出来。
+		 *
+		 * 每条 `{ at, action, id, ... }`，`action` ∈
+		 *   - `announced`：结果已播报，宿主回了一句追问（带 `speech`）；
+		 *   - `accepted`：用户确认完成（落到 `user_confirmed`）；
+		 *   - `reopened`：用户不满意，宿主已重新派单；
+		 *   - `unclear`：没认出表态，**不消费这一轮**，继续等；
+		 *   - `superseded`：被新播报的结果顶掉；
+		 *   - `expired`：窗口到点，静默放弃；
+		 *   - `dropped`：状态迁走 / 停用语音；
+		 *   - `error`：链路抛错（带 `message`）。
+		 */
+		this.taskConfirmLog = [];
 
 		this.machine.subscribe((to, from, event) => this.onTransition(to, from, event));
 
@@ -1126,9 +1237,14 @@ export class VoiceController {
 			this.echoTimer = null;
 			this.turnGate.reset();
 			this.echoGuard.reset();
-			// V2.4.8：停用语音时工单一起丢 —— 助手已经哑了，留着只会
+			// V2.4.8：工单一起丢 —— 助手已经哑了，留着只会
 			// 在下次启用时把一句"确认"错配到一张旧工单上。
 			this.discardWorkOrder("dropped", "off");
+			// V2.5：结果确认是**唯一**跟它一起丢的状态迁移（理由见
+			// `pendingTaskConfirm` 的"生命周期规则"：休眠不丢、待机不丢，
+			// 因为窗口本来就是给"走开再回来"用的）。`OFF` 是例外 ——
+			// 停用期间听不见任何回答，留着必然错配。
+			this.dropTaskConfirm("off");
 			this.engine.stop();
 			this.speaker.cancel();
 			this.patch({ pending: "", pendingDueAt: null });
@@ -1271,6 +1387,19 @@ export class VoiceController {
 			}, Math.max(this.config.sleep.idleTimeoutMs, need));
 			return;
 		}
+
+		// 注意：**结果确认（V2.5）刻意不在这里抬休眠下限**。
+		//
+		// 工单要抬，是因为休眠会把它丢掉（`onTransition` 里 `sleep` →
+		// `discardWorkOrder`），抬＝救它。结果确认休眠**不丢**（见
+		// `pendingTaskConfirm` 的"生命周期规则"），所以没必要抬。反过来说
+		// 若在这里也加一条同款分支：用户听完播报就走开了，助手会为了一个
+		// `confirmWindowMs`（默认 10 分钟）**一直不睡**、界面一直亮着"正在听"
+		// —— 把一件"完全可以慢慢来"的事做成了对用户的打扰。
+		//
+		// 唯一要保证的是**过期判据别退化**：`taskConfirmTimer` 不受休眠影响
+		// （休眠只清 `idleTimer`/`echoTimer`），`tryResolveTaskConfirm` 里
+		// 还会对比对一次时限，所以睡着的确认照样会按时失效。
 
 		// 已攒下内容：等门槛提交，休眠要排在它后面。
 		if (this.turnGate.pending) {
@@ -1581,6 +1710,17 @@ export class VoiceController {
 		//   - `unclear` → **当作新指令**：作废旧工单，让这句话继续走正常链路
 		//     （用户裁定"没听清就是改主意了"，这样用户想改口最顺手）。
 		if (await this.tryResolveWorkOrder(text)) return;
+		// V2.5 需求 3：正等结果确认时，这一轮**先当成对那句追问的回答**去判。
+		//
+		// 为什么排在工单之后、提问之前：工单闸更紧（20 秒窗口、且它拦着
+		// "派不派"这个不可逆动作），而结果确认的追问**是助手刚刚说的最后
+		// 一句话**，紧接着的回答默认就是在回它 —— 比可能已经挂了几分钟的
+		// 提问更"新鲜"。
+		//
+		// 与工单闸的关键差别：这里 `unclear` **返回 `false`**，让这句话继续
+		// 走正常链路（用户可能压根是在问别的事）。判据与取向见
+		// `tryResolveTaskConfirm` 的注释。
+		if (await this.tryResolveTaskConfirm(text)) return;
 		// 有未答问题时，这一轮发言**先当成回答**去匹配。
 		//
 		// 放在这里而不是 `handleFinal`：回答也是一个"整轮发言"，同样要
@@ -2635,12 +2775,273 @@ export class VoiceController {
 				if (generation !== this.generation) break; // 期间被打断/休眠。
 				this.machine.send(EVENTS.SPEAK_END);
 				this.patch({ partial: "" });
+				// V2.5 需求 3：**这条真的念完了** → 告诉宿主、接念追问。
+				//
+				// 位置刻意放在 `SPEAK_END` 之后而不是 `speak()` 之前：
+				// 「结果播报完成」这个状态的定义就是"已经出声"，而
+				// `speak()` 可能被 cancel（用户打断）、也可能自己失败。
+				// 提前上报会把"没念出来"记成"念完了"，之后那个任务就
+				// 永远停在 `announced` 等一个用户根本没听到的确认。
+				//
+				// ⚠️ **必须重取代号**（不要把上面那个 `generation` 传下去）。
+				// `onTransition` 每迁一次都 `generation += 1`，而上面那行
+				// `SPEAK_END`（`speaking → active`）**正好就是一次迁移** ——
+				// 沿用旧代号会让 `announceTaskResult` 开头的
+				// `generation !== this.generation` 判据**每一轮都成立**、
+				// 直接 return。症状极难查：任务真的被推到 `announced` 了
+				// （宿主那半边完全正常），但追问一句都不念、`pendingTaskConfirm`
+				// 永远是 null —— 用户只听到结果，永远等不到那句"确认吗"。
+				// 这里踩过一次，所以代号在**跨过状态迁移之后**重新取。
+				const afterSpeak = this.generation;
+				await this.announceTaskResult(entry, afterSpeak);
+				if (afterSpeak !== this.generation) break;
 				// 两条之间留一小段静默，避免连读糊成一句。
 				await new Promise((resolve) => setTimeout(resolve, 400));
 			}
 		} finally {
 			this.interactionDraining = false;
 		}
+	}
+
+	/** ── V2.5 结果确认（需求 3）：播报完成 → 追问 → 用户点头 ────────── */
+
+	/**
+	 * 一条汇报**真的念完之后**：告诉宿主 + 接念追问，并进入"等确认"。
+	 *
+	 * ## 为什么这一步必须存在（而不是宿主自己知道）
+	 *
+	 * 需求 4 把「结果播报完成」列为一个**独立状态**。而"有没有出声"这件事
+	 * 只有浏览器知道 —— 宿主发完汇报就再也收不到任何信号。所以由客户端
+	 * 在播报返回后回调 `/tasks/<id>/announce`，宿主才把 `run_done` 推到
+	 * `announced` 并回一句追问。
+	 *
+	 * ## 只对汇报做，不对审批/提问做
+	 *
+	 * 审批与提问的任务 id 是调用 id（`callId`），在任务库**没有对应的行**。
+	 * 对它们发 announce 只会拿到 404，白花一次往返。
+	 *
+	 * @param entry - 互动条目（`kind` / `key` / `jobId` / `label` / `task`）。
+	 * @param generation - 调用时的代号（期间被打断/休眠就放弃后续步骤）。
+	 */
+	async announceTaskResult(entry, generation) {
+		if (String(entry?.kind ?? "") !== "report") return;
+		// 关掉追问 = 退回 V2.4.7：结果照念，但没有确认闭环。
+		if (this.config.tasks?.announce === false) return;
+		const id = String(entry?.key ?? entry?.jobId ?? "").trim();
+		if (id === "") return;
+		const speech = String(entry?.speech ?? "").trim();
+
+		let payload;
+		try {
+			payload = await this.taskAnnounceFn(id, speech);
+		} catch (error) {
+			// 老宿主没有这个端点（404）、或 `taskStore` 没建起来（503）。
+			// **不是用户要处理的事**：结果已经念出来了，追问这一步缺失
+			// 只是少了一个闭环，不该弹错误提示打断他。
+			warn("结果播报上报失败（本次不追问确认）", id, error?.message ?? error);
+			this.recordTaskConfirm("error", { id, message: String(error?.message ?? error) });
+			return;
+		}
+		if (this.disposed || generation !== this.generation) return;
+
+		// 幂等：已经播报过时 `first:false` 且 `speech` 为空。
+		// 客户端轮询/重试都可能重复调到同一条汇报 —— 此时**绝不能**再追问一遍。
+		if (payload?.first !== true) {
+			this.recordTaskConfirm("dup", { id, reason: String(payload?.reason ?? "not-first") });
+			return;
+		}
+
+		const prompt = String(payload?.speech ?? "").trim();
+		const task = payload?.task ?? null;
+		// 顶掉上一张（见 `pendingTaskConfirm` 的长注释：一句"可以了"不能结两件事）。
+		this.supersedeTaskConfirm("new-report");
+		const windowMs = Number.isFinite(this.config.tasks?.confirmWindowMs)
+			? Math.max(1000, this.config.tasks.confirmWindowMs)
+			: TASK_CONFIRM_WINDOW_FALLBACK_MS;
+		this.pendingTaskConfirm = {
+			id,
+			label: String(task?.label ?? entry?.label ?? ""),
+			task: String(task?.task ?? entry?.task ?? ""),
+			speech: prompt,
+			createdAt: Date.now(),
+			windowMs,
+		};
+		this.patch({ pendingTaskConfirm: this.taskConfirmView() });
+		this.recordTaskConfirm("announced", { id, speech: prompt });
+
+		// 追问本身**不能进 `SPEAKING`**（同工单朗读那条取舍）：进播报态会关麦，
+		// 而这句问完之后紧接着就是用户的"可以了"—— 关麦等于把答案吞掉。
+		// 走 `speakAside()`：停麦 → 念 → 700ms 静默后重开。
+		this.pushHistory("assistant", prompt);
+		await this.speakAside(prompt);
+		if (this.disposed || generation !== this.generation) return;
+		// 念完才开始计时（同工单闸：念 5 秒却按念前开始算，窗口就白短 5 秒）。
+		const current = this.pendingTaskConfirm;
+		if (current !== null && current.id === id) this.armTaskConfirmTimer(current);
+	}
+
+	/**
+	 * 武装/重置结果确认的窗口计时器。
+	 *
+	 * ## 为什么到点是**静默放弃**而不是出声催
+	 *
+	 * 工单超时会说一句「那张工单我先作废了」—— 因为它拦着用户接下来的指令，
+	 * 不交代会让用户以为助手没听见。结果确认完全不同：它**不拦任何东西**，
+	 * 用户想说什么都可以直接说。窗口过了就过了，任务留在 `announced`
+	 * （诚实状态：结果确实报过了、只是用户没点头）。
+	 *
+	 * 出声催反而有害：用户可能已经出门了，回来听到一句"那个结果您确认吗"
+	 * 只会莫名其妙。
+	 *
+	 * @param pending - `pendingTaskConfirm` 对象。
+	 */
+	armTaskConfirmTimer(pending) {
+		clearTimeout(this.taskConfirmTimer);
+		const deadline = (pending.createdAt ?? Date.now()) + pending.windowMs;
+		const remaining = Math.max(1000, deadline - Date.now());
+		this.taskConfirmTimer = setTimeout(() => {
+			this.taskConfirmTimer = null;
+			if (this.pendingTaskConfirm !== pending) return;
+			// 用户此刻正在说话（有攒着没提交的片段）→ 他就是在回答这句追问，
+			// 只是慢半步。宽限一轮：否则"窗口最后一秒开口、下一句才提交"
+			// 会被判过期，而那句"可以了"随后还会被当成普通指令发给助手。
+			if (this.turnGate.pending) {
+				this.armTaskConfirmTimer({ ...pending, createdAt: Date.now() });
+				return;
+			}
+			this.expireTaskConfirm(pending);
+		}, remaining);
+	}
+
+	/** 窗口到点：静默放弃（见 `armTaskConfirmTimer` 的注释）。 */
+	expireTaskConfirm(pending) {
+		clearTimeout(this.taskConfirmTimer);
+		this.taskConfirmTimer = null;
+		if (this.pendingTaskConfirm !== pending) return;
+		this.pendingTaskConfirm = null;
+		this.patch({ pendingTaskConfirm: null });
+		this.recordTaskConfirm("expired", { id: pending.id });
+	}
+
+	/** 丢掉当前等待中的结果确认（不出声）。 */
+	dropTaskConfirm(reason) {
+		const pending = this.pendingTaskConfirm;
+		if (pending === null || pending === undefined) return;
+		clearTimeout(this.taskConfirmTimer);
+		this.taskConfirmTimer = null;
+		this.pendingTaskConfirm = null;
+		this.patch({ pendingTaskConfirm: null });
+		this.recordTaskConfirm("dropped", { id: pending.id, reason });
+	}
+
+	/** 被新一轮播报结果顶掉（不出声，理由见 `pendingTaskConfirm` 的注释）。 */
+	supersedeTaskConfirm(reason) {
+		const pending = this.pendingTaskConfirm;
+		if (pending === null || pending === undefined) return;
+		clearTimeout(this.taskConfirmTimer);
+		this.taskConfirmTimer = null;
+		this.pendingTaskConfirm = null;
+		this.patch({ pendingTaskConfirm: null });
+		this.recordTaskConfirm("superseded", { id: pending.id, reason });
+	}
+
+	/** 结果确认的对外只读投影（快照与诊断面共用，避免两处形状漂移）。 */
+	taskConfirmView() {
+		const pending = this.pendingTaskConfirm;
+		if (pending === null || pending === undefined) return null;
+		return {
+			id: pending.id,
+			label: pending.label,
+			task: pending.task,
+			speech: pending.speech,
+			createdAt: pending.createdAt,
+			windowMs: pending.windowMs,
+			deadline: (pending.createdAt ?? Date.now()) + pending.windowMs,
+		};
+	}
+
+	/** 记一条结果确认流水（只读诊断线，有界 20 条）。 */
+	recordTaskConfirm(action, extra) {
+		this.taskConfirmLog.push({ at: Date.now(), action, ...(extra ?? {}) });
+		if (this.taskConfirmLog.length > 20) this.taskConfirmLog.shift();
+	}
+
+	/**
+	 * V2.5：这一轮是不是对**已播报结果**的回应。
+	 *
+	 * ## 与工单闸的判序不同（这是刻意的不对称）
+	 *
+	 * 工单闸里 `unclear` 的处置是"**当作新指令**、作废旧工单"；这里
+	 * 恰恰相反：`unclear` 要**返回 `false`**，让这句话继续走正常链路。
+	 *
+	 * 理由：两者的失败代价方向相反。
+	 *   - 工单闸判不清 → 用户多半是改主意了，让他改口最顺手；
+	 *   - 结果确认判不清 → 用户那句话**很可能根本不是对这条结果说的**
+     *     （他在问别的事、在跟别人讲话）。当作"对结果的态度"去处理
+	 *     会既答错事、又动状态。所以判不清就**什么都不做**，让正常
+	 *     链路照常走 —— 这与 `announced` 状态"不推进"是同一条取向。
+	 *
+	 * 判据本身在**宿主**（`lib/task-status.js` 的 `classifyTaskReply`）：
+	 * 客户端只把原话发上去，拿到 `action` 再决定怎么念。
+	 *
+	 * @param text - 整轮发言原文。
+	 * @returns 是否已被这一轮消费（`true` 时调用方不得再当指令处理）。
+	 */
+	async tryResolveTaskConfirm(text) {
+		const pending = this.pendingTaskConfirm;
+		if (pending === null || pending === undefined) return false;
+		// 窗口已过（计时器可能被别的事挤掉了）：补一次作废，别让僵尸确认拦后面的指令。
+		if (Date.now() > (pending.createdAt ?? 0) + pending.windowMs) {
+			this.expireTaskConfirm(pending);
+			return false;
+		}
+
+		let payload;
+		try {
+			payload = await this.taskReplyFn(pending.id, text);
+		} catch (error) {
+			// 判据在宿主、这里只负责念 —— 宿主不可用时**不做任何猜测**
+			// （猜错的代价是"把没做完的事记成用户已确认"，那是终态）。
+			warn("结果确认判定失败（当作普通指令继续）", pending.id, error?.message ?? error);
+			this.recordTaskConfirm("error", { id: pending.id, message: String(error?.message ?? error) });
+			return false;
+		}
+		if (this.disposed) return false;
+		const action = String(payload?.action ?? "unclear");
+
+		if (action === "unclear") {
+			// 见方法注释：不消费这一轮，也不动状态。
+			this.recordTaskConfirm("unclear", { id: pending.id, matched: String(payload?.matched ?? "") });
+			return false;
+		}
+
+		if (action === "accept") {
+			clearTimeout(this.taskConfirmTimer);
+			this.taskConfirmTimer = null;
+			this.pendingTaskConfirm = null;
+			this.patch({ pendingTaskConfirm: null });
+			this.recordTaskConfirm("accepted", { id: pending.id, ok: payload?.ok === true, reason: payload?.reason ?? "" });
+			// 宿主回的是**已经写好**的收尾话（"好，XX 那边就算完成了"）。
+			// 客户端拼一句自己的会让"库里记的"和"用户听到的"失去对应关系。
+			const speech = String(payload?.speech ?? "").trim();
+			if (speech !== "") await this.speakAside(speech);
+			return true;
+		}
+
+		if (action === "reopen") {
+			clearTimeout(this.taskConfirmTimer);
+			this.taskConfirmTimer = null;
+			this.pendingTaskConfirm = null;
+			this.patch({ pendingTaskConfirm: null });
+			this.recordTaskConfirm("reopened", { id: pending.id, ok: payload?.ok === true, error: payload?.error ?? "" });
+			const speech = String(payload?.speech ?? "").trim();
+			if (speech !== "") await this.speakAside(speech);
+			return true;
+		}
+
+		// 宿主回了没见过的 action（版本不匹配）：**不消费**，让正常链路兜住。
+		this.recordTaskConfirm("unknown", { id: pending.id, action });
+		return false;
 	}
 
 	/** ── 跨会话：列出 / 切换 / 新建（需求 ②） ───────────────────────── */
@@ -3306,6 +3707,14 @@ export class VoiceController {
 		// 对着一个已经释放的控制器读状态、发通知。
 		clearTimeout(this.orderTimer);
 		this.orderTimer = null;
+		// V2.5：结果确认的窗口计时器同理，而且窗口长达 10 分钟 ——
+		// 漏清的后果比工单那一个更重：`node --test` 跑客户端回归时，
+		// 每个用真 `VoiceController` 的用例都会留下一个十分钟后才醒的
+		// 定时器，`node --test` 的进程退出**永远等不到**（表现为整轮
+		// 回归卡死到超时，输出还被缓冲吞掉，看起来像"测试跑了但没结果"）。
+		clearTimeout(this.taskConfirmTimer);
+		this.taskConfirmTimer = null;
+		this.pendingTaskConfirm = null;
 		this.turnGate.dispose();
 		this.engine.stop();
 		this.speaker.cancel();

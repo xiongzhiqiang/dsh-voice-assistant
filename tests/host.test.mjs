@@ -7,6 +7,7 @@ import { parseRouteOutput } from "../lib/router.js";
 import { mountAgentPreset, composeAgentScope } from "../lib/agent.js";
 import { createReportQueue, deterministicSummary, formatReportSpeech, parseReportAfter, condenseArtifacts, countArtifacts, hasPaths, redactPaths } from "../lib/report.js";
 import { createDelegationHub } from "../lib/delegation.js";
+import { createTaskStore } from "../lib/task-store.js";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -714,6 +715,146 @@ check("碎片判定不误伤真结论", condenseArtifacts("已生成报告，保
 		check("超时原因如实说出", String(report?.reason).includes("未完成"), true);
 		check("超时后不再占用在途任务", hub.state().activeJobs.length, 0);
 		hub.dispose();
+	}
+
+	// ── V2.5：派单落库 + 状态全程推进（需求 1/2/4）────────────────────
+	//
+	// 这一组要抓的是**静默失效**：记录写不进去、状态卡在中间态，界面上
+	// 完全看不出来（用户只会发现"问进度助手说不知道"）。所以每条断言都
+	// 直接问"库里现在是什么"，而不是只看 submit 的返回值。
+	{
+		// ① 不给 tasks 时行为**完全不变**：jobId 仍是旧的进程内序号形状。
+		//    这条是兼容性护栏 —— 既有探针与冒烟脚本都在读 jobId。
+		{
+			const ctx = makeCtx();
+			const { agent } = makeAgent(ctx, "no-store");
+			const hub = createDelegationHub(ctx, normalizeConfig({}), {
+				workers: [{ id: "coder", label: "阿码", agent }],
+			});
+			const result = hub.submit("coder", "写个脚本");
+			check("没给任务库时仍可派单（兼容 V2.4）", result.ok, true);
+			check("没给任务库时 jobId 保持旧形状", /^job-\d+-coder$/.test(String(result.jobId)), true);
+			hub.dispose();
+		}
+
+		// ② 给了 tasks 就落库：派单当场是 `env_ok`，投进专家后转 `running`，
+		//    专家完成后转 `run_done`，并且结果真的进了库字段。
+		{
+			const ctx = makeCtx();
+			const coder = makeAgent(ctx, "stored");
+			const dir = mkdtempSync(join(tmpdir(), "xfv-deleg-"));
+			const store = createTaskStore({ file: join(dir, "tasks.db") });
+			const hub = createDelegationHub(ctx, normalizeConfig({}), {
+				workers: [{ id: "coder", label: "阿码", agent: coder.agent }],
+				tasks: store,
+			});
+			const result = hub.submit("coder", "写个 hello 脚本");
+			check("派单成功", result.ok, true);
+			// 关键：jobId 换成库生成的**全局唯一** id（旧的是进程内序号，
+			// 重启后重号 —— 一旦落库就是主键冲突或张冠李戴）。
+			check("jobId 用库生成的全局唯一 id", /^t-/.test(String(result.jobId)), true);
+			const created = store.getTask(result.jobId);
+			check("派单当场落库（不是等任务结束才记）", created !== null, true);
+			check("初始状态落 env_ok（环境检测已通过）", created?.status, "env_ok");
+			check("落库带上专家展示名", created?.label, "阿码");
+			check("落库带上任务原文", created?.task, "写个 hello 脚本");
+
+			check("任务确实投进了专家", await waitFor(() => coder.state.calls.length > 0), true);
+			check(
+				"投递后推进到 running",
+				await waitFor(() => store.getTask(result.jobId)?.status === "running"),
+				true,
+			);
+			// 专家回报结果 → run_done。
+			coder.agent.finish(0, "写好了，文件在工作目录下");
+			check(
+				"专家完成后推进到 run_done",
+				await waitFor(() => store.getTask(result.jobId)?.status === "run_done"),
+				true,
+			);
+			const done = store.getTask(result.jobId);
+			check("结果正文入库存档", String(done?.result).includes("在工作目录下"), true);
+			// 流水必须留下**完整**的迁移轨迹（原子性/时序的对外证据）。
+			check(
+				"流水完整记录三段迁移",
+				store.timeline(result.jobId).map((row) => row.to),
+				["env_ok", "running", "run_done"],
+			);
+			check("run_done 不是终态（还要播报 + 用户确认）", store.isOpen(result.jobId), true);
+			hub.dispose();
+			store.close();
+		}
+
+		// ③ 专家失败 → `run_failed`（需求 4 的「运行出错」），原因入库存档。
+		{
+			const ctx = makeCtx();
+			const coder = makeAgent(ctx, "failstore");
+			const dir = mkdtempSync(join(tmpdir(), "xfv-deleg-"));
+			const store = createTaskStore({ file: join(dir, "tasks.db") });
+			const hub = createDelegationHub(ctx, normalizeConfig({}), {
+				workers: [{ id: "coder", label: "阿码", agent: coder.agent }],
+				tasks: store,
+			});
+			const result = hub.submit("coder", "干一件会失败的事");
+			await waitFor(() => store.getTask(result.jobId)?.status === "running");
+			// 只起轮、不产文字 → 委托层判为"没有产生文字结果"。
+			coder.agent.finish(0, "");
+			check(
+				"专家没产出时推进到 run_failed",
+				await waitFor(() => store.getTask(result.jobId)?.status === "run_failed"),
+				true,
+			);
+			check("失败原因入库存档", String(store.getTask(result.jobId)?.reason ?? "").length > 0, true);
+			check("失败态仍可重跑（不是终态）", store.isOpen(result.jobId), true);
+			hub.dispose();
+			store.close();
+		}
+
+		// ④ **落库失败绝不能拦派单**：记录是追踪能力，任务本身才是用户要的。
+		//    把"一次磁盘写失败"升级成"任务发不出去"是本末倒置。
+		{
+			const ctx = makeCtx();
+			const coder = makeAgent(ctx, "badstore");
+			const broken = {
+				createTask() { throw new Error("磁盘满了"); },
+				setStatus() { throw new Error("磁盘满了"); },
+			};
+			const hub = createDelegationHub(ctx, normalizeConfig({}), {
+				workers: [{ id: "coder", label: "阿码", agent: coder.agent }],
+				tasks: broken,
+			});
+			const result = hub.submit("coder", "照样要派出去");
+			check("任务库抛错也照样派单", result.ok, true);
+			check("落库失败时 jobId 退回可用形状（不出现 undefined）", /^job-\d+-coder$/.test(String(result.jobId)), true);
+			check("任务真的投进了专家", await waitFor(() => coder.state.calls.length > 0), true);
+			coder.agent.finish(0, "干完了");
+			check("落库全挂也不影响汇报", await waitFor(() => hub.queue.size === 1), true);
+			hub.dispose();
+		}
+
+		// ⑤ 库**拒绝**写入（返回 ok:false 而不是抛错）时也要留可见结论，
+		//    且不能让 jobId 变成空串 —— 那样的任务在后续 setStatus 里全查不到。
+		{
+			const ctx = makeCtx();
+			const coder = makeAgent(ctx, "rejectstore");
+			const rejecting = {
+				createTask: () => ({ ok: false, reason: "insert-failed", task: null }),
+				setStatus: () => ({ ok: false, reason: "not-found" }),
+			};
+			const hub = createDelegationHub(ctx, normalizeConfig({}), {
+				workers: [{ id: "coder", label: "阿码", agent: coder.agent }],
+				tasks: rejecting,
+			});
+			const result = hub.submit("coder", "库不认这个任务");
+			check("库拒写时仍派单", result.ok, true);
+			check("库拒写时 jobId 仍非空", String(result.jobId).length > 0, true);
+			// 必须等任务真的投出去 —— `finish()` 是按序号找 idle resolver 的，
+			// 投递之前调用它等于对空号发信号（本轮会静默不做任何事）。
+			check("库拒写时任务照旧投递", await waitFor(() => coder.state.calls.length > 0), true);
+			coder.agent.finish(0, "还是干完了");
+			check("库拒写时汇报照旧", await waitFor(() => hub.queue.size === 1), true);
+			hub.dispose();
+		}
 	}
 }
 

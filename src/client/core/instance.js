@@ -359,6 +359,49 @@ export function setController(controller) {
 				asideSpeaking: controller.asideSpeaking === true,
 			}),
 			/**
+			 * V2.5 结果确认诊断面（真机断言"播报完到底有没有追问、认没认出来"）。
+			 *
+			 * ## 为什么必须有
+			 *
+			 * 与 `workOrder()` 同一条理由，但这条链路的**每一环都在浏览器**
+			 * 而终点在宿主数据库 —— 断在哪一环，只看界面完全分不出：
+			 *   - 流水为空            → 汇报压根没走 `drainInteractions`
+			 *                           （或 `kind` 不是 `report`、或
+			 *                           `tasks.announce=false`）；
+			 *   - 只有 `dup`          → `announce` 到了但宿主说"不是第一次"
+			 *                           （重复播报 —— 说明另一处也在调）；
+			 *   - 只有 `announced`    → 追问念了，用户没答 / 答了没被认出；
+			 *   - `unclear`           → 判据没认出那句表态（看 `matched`）；
+			 *   - `expired`           → 10 分钟窗口过了（也许根本没人在）；
+			 *   - `dropped`           → 状态迁走把它清了；
+			 *   - `error`             → `announce`/`reply` 抛错（带 `message`）。
+			 *
+			 * ⚠️ 名字避开 `ask` / `feed` / `submit` / `wake` 这些**动作钩子**
+			 * （见 `wakeInfo` 的长注释：曾因重名让 6 个脚本静默失效）。
+			 */
+			tasks: () => ({
+				pending: controller.taskConfirmView(),
+				log: controller.taskConfirmLog.slice(),
+				/**
+				 * 追问开关（配置整块缺失时 `!== false` **也成立** → 假绿）。
+				 * 与 `workOrder().enabled` 同坑，所以下面配一条 `configured`。
+				 */
+				announce: controller.config?.tasks?.announce !== false,
+				/**
+				 * `tasks` 配置块**是不是真的到了客户端**。
+				 *
+				 * `readConfig()` 的白名单每加一个顶层配置块都要挂一行；
+				 * 漏挂时客户端拿到 `undefined`，而 `announce !== false`
+				 * 在 `undefined` 时**也成立** —— "追问开着"碰巧对、功能
+				 * 看着正常，但 `confirmWindowMs` 静默退回 10 分钟兜底值。
+				 * 这条专堵那个假绿（V2.4.8 的 `confirm.configured` 同款）。
+				 */
+				configured: controller.config?.tasks !== undefined && controller.config?.tasks !== null,
+				confirmWindowMs: controller.config?.tasks?.confirmWindowMs ?? null,
+				/** 是否正在念旁白（追问本身走 `speakAside`，不关麦）。 */
+				asideSpeaking: controller.asideSpeaking === true,
+			}),
+			/**
 			 * 识别流水（V2.4.4）：每段音频的字节数/耗时/原文/是否丢弃/是否命中。
 			 *
 			 * 为什么必须有：待机态不显示识别结果，"唤不醒"在界面上永远只有
