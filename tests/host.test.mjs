@@ -47,7 +47,10 @@ check("默认常听唤醒词", empty.sleep.keepWakeWord, true);
 check("引擎大小写归一", messy.asr.engine, "http");
 check("语速上界夹取", messy.tts.rate, 2);
 check("风格非法兜底", messy.polish.style, "clean");
-check("润色超时上界", messy.polish.timeoutMs, 30000);
+check("润色超时上界（V2.6 由 30000 收到 15000）", messy.polish.timeoutMs, 15000);
+// V2.6 需求「缩减润色时间」的落点：默认值本身也收了（8000 → 5000）。
+// ⚠️ 这是**天花板不是耗时** —— 真机实测往返 0.3–0.9s，调小只在模型挂住时生效。
+check("润色超时默认 5 秒（V2.6，实测往返 0.3–0.9s）", normalizeConfig({}).polish.timeoutMs, 5000);
 check("会话模式兜底（默认常驻）", messy.session.mode, "persistent");
 check("强调色非法兜底", messy.ui.accent, "#2f6bff");
 check("位置非法兜底", messy.ui.position, "bottom-right");
@@ -88,13 +91,15 @@ check(
 
 // ── 轮次判据的归一化 ──────────────────────────────────────────────────
 //
-// 这两个值决定"什么时候算用户说完了一轮"，是整个需求的核心旋钮。
-// 归一化必须守住三条：默认 3 秒、越界夹取、以及**硬上限不得小于静音阈值**
-// （否则静音判据永远轮不到，语义就反了 —— 用户会在说话中途被反复提交）。
+// 这几个值决定"什么时候算用户说完了一轮"，是整个需求的核心旋钮。
+// 归一化必须守住三条：默认 500ms（V2.6 双工）、越界夹取、以及
+// **硬上限不得小于静音阈值**（否则静音判据永远轮不到，语义就反了
+// —— 用户会在说话中途被反复提交）。
 const turnDefault = normalizeConfig({}).turn;
-check("完成判据默认 3 秒", turnDefault.silenceMs, 3000);
+check("完成判据默认 500ms（V2.6 双工）", turnDefault.silenceMs, 500);
 check("回声抑制默认开", turnDefault.echoGuard, true);
-check("思考中插话默认关", turnDefault.steerWhileThinking, false);
+check("思考中开麦默认开（V2.6 全双工）", turnDefault.steerWhileThinking, true);
+check("播报期开麦默认开（V2.6 文本级打断）", turnDefault.barge, true);
 check("单轮硬上限默认 5 分钟", turnDefault.maxTurnMs, 300000);
 
 const turnTight = normalizeConfig({ turn: { silenceMs: "30000", maxTurnMs: 40000 } }).turn;
@@ -102,7 +107,7 @@ check("静音阈值可用字符串配置", turnTight.silenceMs, 30000);
 check("硬上限大于静音阈值时原样保留", turnTight.maxTurnMs, 40000);
 
 const turnClampLow = normalizeConfig({ turn: { silenceMs: 10 } }).turn;
-check("静音阈值下界夹取（太短会打断用户）", turnClampLow.silenceMs, 3000);
+check("静音阈值下界夹取（V2.6 下界已降到 0.5 秒）", turnClampLow.silenceMs, 500);
 const turnClampHigh = normalizeConfig({ turn: { silenceMs: 99999999 } }).turn;
 check("静音阈值上界夹取（太长等于永不提交）", turnClampHigh.silenceMs, 600000);
 
@@ -111,18 +116,27 @@ const turnInverted = normalizeConfig({ turn: { silenceMs: 60000, maxTurnMs: 1000
 check("硬上限低于静音阈值时被抬高", turnInverted.maxTurnMs, 65000);
 check("抬高的硬上限确实大于静音阈值", turnInverted.maxTurnMs > turnInverted.silenceMs, true);
 
-const turnNonBool = normalizeConfig({ turn: { echoGuard: "false", steerWhileThinking: "true" } }).turn;
+const turnNonBool = normalizeConfig({ turn: { echoGuard: "false", steerWhileThinking: "false" } }).turn;
 check("字符串 false 不算假（只认真布尔）", turnNonBool.echoGuard, true);
-check("字符串 true 不算真", turnNonBool.steerWhileThinking, false);
+// V2.6 起 `steerWhileThinking` 默认**真**，所以字符串 "false" 也必须落到默认 `true`
+// —— 这才是"只认真布尔"的真正判据（若实现改成"字符串也认"，这里会红）。
+check("字符串 false 不算假：开麦仍取默认真", turnNonBool.steerWhileThinking, true);
+const turnNonBoolBarge = normalizeConfig({ turn: { barge: "false" } }).turn;
+check("字符串 false 不算假：barge 仍取默认真", turnNonBoolBarge.barge, true);
 
-const turnOff = normalizeConfig({ turn: { echoGuard: false, steerWhileThinking: true } }).turn;
+const turnOff = normalizeConfig({ turn: { echoGuard: false, steerWhileThinking: false, barge: false } }).turn;
 check("回声抑制可显式关闭", turnOff.echoGuard, false);
-check("思考中插话可显式打开", turnOff.steerWhileThinking, true);
+check("思考中开麦可显式关闭（退回旧半双工）", turnOff.steerWhileThinking, false);
+check("播报期开麦可显式关闭（退回旧的播报即关麦）", turnOff.barge, false);
 
 // 下发到浏览器的白名单必须带上轮次配置，否则客户端只能用内置默认。
 const clientTurn = clientConfig(normalizeConfig({ turn: { silenceMs: 20000 } })).turn;
 check("下发配置包含轮次判据", clientTurn.silenceMs, 20000);
 check("下发配置包含回声开关", clientTurn.echoGuard, true);
+// 铁律 3：白名单漏挂一行 → `enabled !== false` 在 undefined 时**也成立**，
+// 功能"看着正常"但开关静默失效。这两个开关必须真的下到客户端。
+check("下发配置包含思考期开麦开关", clientTurn.steerWhileThinking, true);
+check("下发配置包含播报期开麦开关", clientTurn.barge, true);
 check("下发配置包含硬上限", clientTurn.maxTurnMs, 300000);
 
 // ── V2.4.7 唤醒应答（喊到唤醒词后出声回一句）──────────────────────────
@@ -404,7 +418,9 @@ check("委托超时默认 5 分钟", routingDefault.routing.jobTimeoutMs, 300000
 // 需求③连带：路由降级会把临床/生医/科研指令落到小凤身上（它按设计不聊这类
 // 话题），用户听到的是一句职责说明而不是真执行。冷启动首调实测约 6.0s，
 // 所以默认超时必须**明显高于**它，留出余量。
-check("路由超时默认 10 秒（留出冷启动余量）", routingDefault.routing.timeoutMs, 10000);
+// V2.6 由 10s 收到 8s（而不是需求里提的 6s）：8s 相对冷启动 6s 仍有 33% 余量，
+// 6s 等于把"冷启动被当超时"这个已修过的缺陷原样搬回来。上限仍是 15s。
+check("路由超时默认 8 秒（V2.6；冷启动实测约 6.0s，留 33% 余量）", routingDefault.routing.timeoutMs, 8000);
 check("路由超时受上限夹取", normalizeConfig({ routing: { timeoutMs: 999999 } }).routing.timeoutMs, 15000);
 check("路由超时受下限夹取", normalizeConfig({ routing: { timeoutMs: 1 } }).routing.timeoutMs, 2000);
 check("委托超时下界夹取", normalizeConfig({ routing: { jobTimeoutMs: 100 } }).routing.jobTimeoutMs, 30000);

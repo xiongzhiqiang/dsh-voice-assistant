@@ -64,6 +64,13 @@ export const TRANSITIONS = {
 		// 回答落地：`handleTurnEnd` 走的就是这条（先 AGENT_MESSAGE 再播报）。
 		// 漏了这格，播报期间会一直显示「思考中」，播完的 speak-end 更无处可去。
 		[EVENTS.AGENT_MESSAGE]: STATES.SPEAKING,
+		// V2.6：思考期开口打断 —— 丢弃这一轮思考，把这句新话当作新一轮。
+		// 与 `SPEAKING` 的 `INTERRUPT` 同款：落到「正在听」，让新话进正常轮次门槛。
+		//
+		// ⚠️ 只有 `agent.steer` 为**假**时才走这条（判据在 controller 的
+		// THINKING 分支）。`steer=true` 时语音是"插话纠偏"，注入当前 turn、
+		// **不**丢弃思考，因此不发这个事件 —— 否则会把正在跑的任务白杀掉。
+		[EVENTS.INTERRUPT]: STATES.ACTIVE,
 		[EVENTS.ERROR]: STATES.ACTIVE,
 		[EVENTS.WAKE]: STATES.ACTIVE,
 		[EVENTS.STOP]: STATES.OFF,
@@ -81,6 +88,9 @@ export const TRANSITIONS = {
 		[EVENTS.WAKE]: STATES.ACTIVE,
 		[EVENTS.SLEEP]: STATES.SLEEPING,
 		[EVENTS.STOP]: STATES.OFF,
+		// 用户抢话打断播报（V2.6）：落到「正在听」，让这句话进正常轮次门槛。
+		// 与手动 `WAKE` 分开命名，流水里能分清是"听出用户插话"还是"点了球"。
+		[EVENTS.INTERRUPT]: STATES.ACTIVE,
 		// 播报被新的 agent 消息打断：立刻改念新的（后到者优先）。
 		[EVENTS.AGENT_MESSAGE]: STATES.SPEAKING,
 	},

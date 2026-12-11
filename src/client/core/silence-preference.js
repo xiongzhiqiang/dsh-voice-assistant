@@ -10,19 +10,28 @@
  * ## 三态语义（关键）
  *
  *   - `null`（没存过 / 选了「跟随配置」）→ 用宿下发的值（`cordis.patch.yml`）；
- *   - `3000 | 5000 | 8000 | 10000` → 用户明确选过，覆盖宿主值。
+ *   - `500 | 1000 | 2000 | 3000 | 5000` → 用户明确选过，覆盖宿主值。
  *
  * 如果只存一个数字、读不到就返回默认，用户在面板里选了「跟随配置」后一刷新
  * 就会被默认值顶回去 —— 和 V2.4.2 那个「开关关不掉」是同一类 bug。
  *
- * 选项限定为几个常用档位而不是任意数字：宿主侧本来就把 `silenceMs` 夹在
- * 3s–10min，界面给自由输入框只会制造「填 1 秒到底生不生效」的疑问。
+ * ## 档位为什么这么设（V2.6 重排）
+ *
+ * 宿主夹取下界已降到 500ms（配合全双工打断：截了半句用户可以接着说，
+ * 不必重说一遍）。所以档位下探到 500ms 与 1s 两档 —— 双工模式下它们是
+ * 可用的（快速提交的代价被"能接着说"吸收了）。
+ *
+ * 但**不能只留小档**：环境嘈杂、或用户表达习惯带长停顿（想词 2–5 秒）时，
+ * 小档会频繁截断。2s / 3s / 5s 三档保留给这些场景，3s 仍是"稳"的默认手感。
+ *
+ * 选项限定为几个常用档位而不是任意数字：界面给自由输入框只会制造
+ * 「填 1 秒到底生不生效」的疑问。
  */
 /** localStorage key（与 `xfv:v1:` 同族）。 */
 export const SILENCE_PREFERENCE_KEY = "xfv:v1:stop-silence-ms";
 
 /** 面板可选档位（毫秒），升序。最小档与宿主夹取下界一致。 */
-export const STOP_DURATION_OPTIONS = [3000, 5000, 8000, 10000];
+export const STOP_DURATION_OPTIONS = [500, 1000, 2000, 3000, 5000];
 
 /** 「跟随配置」在 `<select>` 里的哨兵值（0 不在合法档位里）。 */
 export const FOLLOW_CONFIG = 0;
@@ -84,11 +93,26 @@ export function writeSilencePreference(value, store) {
 	return next;
 }
 
+/**
+ * 档位显示名：毫秒 → 人类可读的秒数。
+ *
+ * 500ms 必须显示成「0.5 秒」而不是 `Math.round(500/1000)` = 0 —— 那会
+ * 渲染出「静音 0 秒」这种自相矛盾的标签（用户以为填错了）。所以整秒
+ * 走整数、非整秒保留一位小数。
+ *
+ * @param ms - 毫秒数。
+ * @returns 秒数文本。
+ */
+export function formatSeconds(ms) {
+	const seconds = ms / 1000;
+	return Number.isInteger(seconds) ? String(seconds) : seconds.toFixed(1);
+}
+
 /** 面板选项（含「跟随配置」一项，供 UI 直接渲染）。 */
 export function stopDurationOptions(effectiveMs) {
-	const base = Number.isFinite(effectiveMs) ? Math.round(effectiveMs / 1000) : 3;
+	const base = Number.isFinite(effectiveMs) && effectiveMs > 0 ? formatSeconds(effectiveMs) : "0.5";
 	return [
 		{ value: String(FOLLOW_CONFIG), label: `跟随配置（${base} 秒）` },
-		...STOP_DURATION_OPTIONS.map((ms) => ({ value: String(ms), label: `静音 ${ms / 1000} 秒` })),
+		...STOP_DURATION_OPTIONS.map((ms) => ({ value: String(ms), label: `静音 ${formatSeconds(ms)} 秒` })),
 	];
 }

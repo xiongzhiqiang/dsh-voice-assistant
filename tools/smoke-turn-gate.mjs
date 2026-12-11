@@ -43,6 +43,33 @@ const SERVE_INFO = join(HERE, "_dsh-serve.json");
 /** 给假麦克风喂的静音文件（见上方 fake-audio-capture 注释）。 */
 const SILENT_WAV = join(HERE, "_silence-60s.wav");
 
+/**
+ * 从**仓库模板** `cordis.patch.yml` 里取 `turn.silenceMs`。
+ *
+ * 为什么不钉死一个常数：钉死的话每次调阈值都要改这个哨兵，而哨兵本身
+ * 没在验证任何判据（"值等于 3000"不说明链路通）。改成与模板比对，守的
+ * 才是真东西：**宿主下发的 turn 块与用户能改的那份配置一致**（即"改了生效"）。
+ *
+ * 实机 profile 配置（`~/.dsh/profiles/web/cordis.patch.yml`）不重复这些
+ * 插件参数（它只管 DSH 自身的 patch），插件参数来自仓库模板 —— 所以读模板。
+ *
+ * 只做极简正则抽取，不引 YAML 库：这里只关心一个标量，且脚本要能在
+ * 无依赖环境下跑。
+ *
+ * @returns `{ turn?: { silenceMs?: number } }`；读不到时返回空对象。
+ */
+function readExpectedTurnConfig() {
+	try {
+		const template = readFileSync(join(HERE, "..", "cordis.patch.yml"), "utf8");
+		const hit = /silenceMs:\s*(\d+)/.exec(template);
+		if (hit === null) return {};
+		return { turn: { silenceMs: Number(hit[1]) } };
+	} catch {
+		return {}; // 模板缺失不该让整套冒烟红，下面会如实报"配置读不到"。
+	}
+}
+const EXPECTED = readExpectedTurnConfig();
+
 const failures = [];
 const results = [];
 /**
@@ -234,10 +261,18 @@ check("钩子暴露 echo 诊断线", bootInfo.hasEcho === "function", bootInfo.h
 // 这一条是本脚本的核心：宿主半必须把 turn 块下发下来。
 // 没下发的话客户端只能用内置默认，用户改 cordis.patch.yml 会"改了不生效"。
 check("首帧下发了 turn 配置", bootInfo.turnCfg !== null && typeof bootInfo.turnCfg === "object", JSON.stringify(bootInfo.turnCfg));
-check("完成判据是 3 秒", bootInfo.turnCfg?.silenceMs === 3000, String(bootInfo.turnCfg?.silenceMs));
+// V2.6：静音下界降到 500ms（全双工打断的配套）。这里**不钉死具体数值** ——
+// 钉死的话每次调阈值都要改这个哨兵，而哨兵本身没在验证任何判据。改成问
+// "宿主下发的值是否与你自己读到的配置一致"，这才是真正要守的东西。
+const EXPECTED_SILENCE = EXPECTED.turn?.silenceMs;
 check(
-	"完成判据在合理区间（明显大于引擎切段、又不至于干等）",
-	bootInfo.turnCfg?.silenceMs > 1000 && bootInfo.turnCfg?.silenceMs <= 30000,
+	"完成判据与配置一致（不再是代码里写死的另一个数）",
+	Number.isFinite(EXPECTED_SILENCE) && bootInfo.turnCfg?.silenceMs === EXPECTED_SILENCE,
+	`下发 ${bootInfo.turnCfg?.silenceMs} / 配置 ${EXPECTED_SILENCE}`,
+);
+check(
+	"完成判据在合理区间（不小于下界、又至于干等）",
+	bootInfo.turnCfg?.silenceMs >= 500 && bootInfo.turnCfg?.silenceMs <= 30000,
 	String(bootInfo.turnCfg?.silenceMs),
 );
 check("回声抑制默认开启", bootInfo.turnCfg?.echoGuard === true, String(bootInfo.turnCfg?.echoGuard));
@@ -263,25 +298,41 @@ check("唤醒后进入正在听", armedInfo.status === "active", `${toActive} / 
 
 // ── 1. 需求一：静音不满阈值绝不提交 ──────────────────────────────────
 //
-// 连送三个片段（模拟"说到一半停一下又说"），其间只等几秒。
+// 连送三个片段（模拟"说到一半停一下又说"），其间只等很短。
 // 断言：一次都没提交（prompts 为空），片段全部攒在门槛里。
-// 注意每次间隔必须**明显小于** silenceMs（默认 3s），否则脚本自己会把
-// 门槛提前触发 —— 那样测出来的是"正常提交"，不是"沉住气不提交"。
+//
+// ## ⚠️ 为什么先显式切到 3 秒档（V2.6 修复）
+//
+// 本节要测的是"**沉住气不提交**"，而片段之间的等待必须明显小于阈值。
+// V2.6 把默认阈值降到 **500ms**（全双工配套）之后，本脚本原来那几个
+// `sleep(1000/1200)` **反而大于阈值** —— 片段一到就自动提交，于是这一节
+// 全部断言变红，看起来像"功能坏了"，实际是**脚本的时序假设失效了**。
+//
+// 修法有两层：① 走**真实用户层入口** `setStopDuration()` 显式切到 3 秒档
+// （它写的是面板偏好，与用户手动调档完全同一条路径，不是测试后门）；
+// ② 间隔**按实际生效的阈值算**（取阈值的 1/4，留足余量），不再写死
+// `1000/1200`。这样无论默认阈值以后怎么调，本节测的始终是同一件事。
+const GATE_PROBE_MS = 3000;
+const switched = await evaluate(`__xfvDebug.setStopDuration(${GATE_PROBE_MS})`);
+check("可切换到 3 秒档（用于测「沉住气不提交」）", switched === GATE_PROBE_MS, String(switched));
+// 间隔取阈值的 1/4：既明显小于阈值，又给三段送出的 HTTP 往返留余量。
+const fragmentGapMs = Math.max(120, Math.floor(GATE_PROBE_MS / 4));
+
 const beforePrompts = (await evaluate(`JSON.stringify(globalThis.__xfvDebug?.prompts?.() ?? [])`)) ?? "[]";
 await evaluate(`(async () => {
 	await __xfvDebug.feed("请介绍一下");
 	return "ok";
 })()`, true);
-await sleep(1000); // 明显小于 silenceMs（3s）
+await sleep(fragmentGapMs);
 await evaluate(`(async () => { await __xfvDebug.feed("你自己能"); return "ok"; })()`, true);
-await sleep(1000);
+await sleep(fragmentGapMs);
 await evaluate(`(async () => { await __xfvDebug.feed("做哪些事"); return "ok"; })()`, true);
-await sleep(1200); // 留足余量给随后的检查与手动提交，别让门槛自己先提交
+await sleep(fragmentGapMs); // 留余量给随后的检查与手动提交，别让门槛自己先提交
 
 const gateState = JSON.parse((await evaluate(`JSON.stringify(globalThis.__xfvDebug?.turn?.() ?? null)`)) ?? "null");
 check("片段被攒成整轮", gateState?.text === "请介绍一下你自己能做哪些事", JSON.stringify(gateState));
 check("静音未满不提交（commits=0）", gateState?.commits === 0, String(gateState?.commits));
-check("倒计时已武装（dueInMs 在 0..silenceMs）", typeof gateState?.dueInMs === "number" && gateState.dueInMs > 0 && gateState.dueInMs <= bootInfo.turnCfg.silenceMs, String(gateState?.dueInMs));
+check("倒计时已武装（dueInMs 在 0..silenceMs）", typeof gateState?.dueInMs === "number" && gateState.dueInMs > 0 && gateState.dueInMs <= GATE_PROBE_MS, String(gateState?.dueInMs));
 
 const midPrompts = (await evaluate(`JSON.stringify(globalThis.__xfvDebug?.prompts?.() ?? [])`)) ?? "[]";
 check("静音期间没有向模型提交", JSON.parse(midPrompts).length === JSON.parse(beforePrompts).length, `before=${JSON.parse(beforePrompts).length} now=${JSON.parse(midPrompts).length}`);

@@ -7,10 +7,110 @@
 一个 DSH bundle 插件：宿主半（配置 / 润色 / 路由 / worker 专家 / **专家技能** /
 **委托中枢** / **互动中枢** / 语音代理）+ 客户端半（浮层 / 状态机 / 唤醒 / 播报）。
 
-版本：`2.4.9`（V2.4.9 = 把 V2.4.8 工单确认闸的**确认范围收窄为仅真专家**：通用 `general` 与无路由 —— 助手自己处理 —— 这两条路径**直接执行、不出工单**，因为它们没有"派错人"的风险，而专家派单不可挽回；范围判据抽成纯函数 `requiresWorkOrder(workerId, enabled)`，与总开关 `confirm.enabled` **正交**（关总开关 = 连专家也不再确认）。**这是需求变更而非缺陷修复**，按项目纪律补打补丁标签；V2.4.8 = 新增「**工单确认闸**」：意图识别出结果之后、任务分发之前，先把识别结果整理成一张**工单**（"我理解的任务是：…，准备交给XX。确认吗？"）念回给用户，**语音二次确认**之后才真正派单（范围见 V2.4.9；本版首版做的是"专家 + 根助手"两条路径）。判据集中在纯函数模块 `core/work-order.js`（`classifyOrderReply` / `renderOrderSpeech` / `isOrderLive` / `requiresWorkOrder`），由待机唤醒分支、`handleFinal`、`handleTurnCommit` **三条入口共用**（判据散在三处必然漂移，V2.4.1 吃过这个亏）。取向**保守**：只有明确听到确认类词才派；**混合成分一律取消**；「我不确认」这类否定句必须落 `unclear`（靠**成分分解**而非子串包含守住）。未明确时按用户裁定**当作新指令、作废旧工单**；**20 秒**未答即超时作废（`confirm.timeoutMs`，夹取 5–60s；`confirm.enabled` 是**总开关**，关掉后连专家也不再确认）。关键取舍：念工单**不进 `SPEAKING`** —— 一进播报态就会关麦，而工单念完紧接着就是用户那句「确认」，关麦等于把答案吞掉；改用 `speakAside()` 做**局部**引擎控制（停麦 → 念 → 复用既有 `armEchoGuard()` 静默 700ms 后重开）。**实现中修掉三个真缺陷**：① 首版判据只做"归一化后整串相等"，真机口语（「好的，确认」「确认一下」「算了，不用了」「我确认」）**全部落 `unclear`** → 用户认真答了却不派单；根因之一是归一化**把词表词自己也剥坏了**（`算了` → `算`），改为"助词只在**成分边界**跳过"；② `dispose()` 漏清 `orderTimer`（回归进程不退出）；③ `readConfig()` 的合并白名单漏了 `confirm` —— 宿主下发了却被客户端静默丢弃，各项参数全读不到，而开关判据 `undefined !== false` 让"闸开着"碰巧成立、**缺陷被假绿掩盖**（已加 `__xfvDebug.workOrder().configured` 堵掉）；V2.4.7 = 修「**喊了唤醒词，只在界面打字「我在，请说」、不出声**」：唤醒应答自从 V1.0 起**只调 `notice()` 打文字、从不调 `speaker.speak()`**，属能力缺失而非回归；本版把应答真正接到播报器，并补上**去重**（3 秒内同一句唤醒只应答一次）、**抢话打断**（用户抢先开口就把没念完的应答掐掉）、**回声登记**（应答文本进 `echoGuard`，避免被当成用户回声丢弃）、`wake.ackEnabled` 开关与 `wake.ackText` 自定义文案。关键取舍：应答**不进 `SPEAKING`**——一旦进「播报中」就会关麦，而唤醒短档只需 300ms 静音即收尾，「小凤，帮我打开…」会被切成两段、后半句落进应答期被吞掉；改用文本级回声守卫 + 声学回声消除两道既有防线挡住自回声；V2.4.6 = 修「**没有声音也一直在转录**」：客户端出站闸 + 宿主侧双层门控（信号 + 文本）堵住噪音幻觉；V2.4.5 = 两项收口：① 停止时长从 5 秒减到 **3 秒**，设置面板新增「停止时长」可即时切 3/5/8/10 秒或「跟随配置」（三态持久化）；② **助手职责固定**为理解问题 / 语义识别 / 分配任务 / 了解进度 / 汇总结果，`DEFAULT_PERSONA` 写明禁令，`agent.rootPreset=none` 让根 agent 真的没有文件/命令工具，专家仍用 `standard`。V2.4.4 = 修「浏览器识别能唤醒、本地 SenseVoice 唤不醒」：**换引擎时没有重新下发唤醒短档**，新引擎退回常规档（2000 字节下限）把「小凤」短片段静默丢掉；同时把唤醒片段钉成 `zh`（避免短片段语言自动检测判错）、起音降到 1 帧（少丢半个字）、丢掉片段不再静默、新增「唤醒自检」按钮与识别流水；V2.4.3 = 修「喊小凤仍唤不醒」的**第四层**：宿主 SenseVoice worker 不再对客户端已切好的短片段二次 VAD 切句，改为短音频整段直推 decode，VAD 零段还有兜底；V2.4.2 = 修客户端三层：短唤醒词不再被 VAD 丢弃、繁体/同音写法能命中、休眠真能喊醒；V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
+版本：`2.6.0`（**V2.6 = 双工重设计**：听与说并行，思考和播报期间都保持开麦，用户随时可打断并重新回复。三条需求 → ① 全双工：`turn.steerWhileThinking` / `turn.barge` 均默认开，播报态抢话 `speaking + interrupt → active`（话头存入 `thread-memory.js`，说「继续」可接上），思考态打断按 `agent.steer` 分两档（**真 = 注入不丢弃**，**假 = 丢弃该思考 + 新话作为新一轮重提**）；② 缩减延迟：静音提交阈值 3s→**500ms**（面板档位改 0.5/1/2/3/5），`polish.timeoutMs` 8000→**5000**、`POLISH_MAX` 30000→**15000**、`routing.timeoutMs` 10000→**8000**（**未降到需求里的 6s**：路由冷启动实测约 6.0s，8s 相对它有 33% 余量）；③ 话头可续、思考可丢：新增**丢弃代数闸**（`discardedTurns` 按 turn 号精确匹配 + 无号时 5 秒兜底，在 `handleTurnEnd` 任何副作用之前拦截）—— `cancelTurn()` 只"叫停"不"丢弃"，被丢弃那轮的 `turn/end` 不补 patch、不播报、不记回声、不迁状态机；`generation` 承担不了这个职责（比对点在副作用之后）。**关键发现：超时是"天花板"不是"耗时"**，真机实测 `/polish` 往返 0.3–0.9s、`/route` 1.0–1.5s，调小超时只在模型挂住时生效、不会让正常调用变快；**感知延迟 ≈ 1.2s 不是 0.5s**（引擎 VAD 常规档仍要静音 700ms 才切出片段，本次只改提交阈值、未动 VAD）；V2.4.9 = 把 V2.4.8 工单确认闸的**确认范围收窄为仅真专家**：通用 `general` 与无路由 —— 助手自己处理 —— 这两条路径**直接执行、不出工单**，因为它们没有"派错人"的风险，而专家派单不可挽回；范围判据抽成纯函数 `requiresWorkOrder(workerId, enabled)`，与总开关 `confirm.enabled` **正交**（关总开关 = 连专家也不再确认）。**这是需求变更而非缺陷修复**，按项目纪律补打补丁标签；V2.4.8 = 新增「**工单确认闸**」：意图识别出结果之后、任务分发之前，先把识别结果整理成一张**工单**（"我理解的任务是：…，准备交给XX。确认吗？"）念回给用户，**语音二次确认**之后才真正派单（范围见 V2.4.9；本版首版做的是"专家 + 根助手"两条路径）。判据集中在纯函数模块 `core/work-order.js`（`classifyOrderReply` / `renderOrderSpeech` / `isOrderLive` / `requiresWorkOrder`），由待机唤醒分支、`handleFinal`、`handleTurnCommit` **三条入口共用**（判据散在三处必然漂移，V2.4.1 吃过这个亏）。取向**保守**：只有明确听到确认类词才派；**混合成分一律取消**；「我不确认」这类否定句必须落 `unclear`（靠**成分分解**而非子串包含守住）。未明确时按用户裁定**当作新指令、作废旧工单**；**20 秒**未答即超时作废（`confirm.timeoutMs`，夹取 5–60s；`confirm.enabled` 是**总开关**，关掉后连专家也不再确认）。关键取舍：念工单**不进 `SPEAKING`** —— 一进播报态就会关麦，而工单念完紧接着就是用户那句「确认」，关麦等于把答案吞掉；改用 `speakAside()` 做**局部**引擎控制（停麦 → 念 → 复用既有 `armEchoGuard()` 静默 700ms 后重开）。**实现中修掉三个真缺陷**：① 首版判据只做"归一化后整串相等"，真机口语（「好的，确认」「确认一下」「算了，不用了」「我确认」）**全部落 `unclear`** → 用户认真答了却不派单；根因之一是归一化**把词表词自己也剥坏了**（`算了` → `算`），改为"助词只在**成分边界**跳过"；② `dispose()` 漏清 `orderTimer`（回归进程不退出）；③ `readConfig()` 的合并白名单漏了 `confirm` —— 宿主下发了却被客户端静默丢弃，各项参数全读不到，而开关判据 `undefined !== false` 让"闸开着"碰巧成立、**缺陷被假绿掩盖**（已加 `__xfvDebug.workOrder().configured` 堵掉）；V2.4.7 = 修「**喊了唤醒词，只在界面打字「我在，请说」、不出声**」：唤醒应答自从 V1.0 起**只调 `notice()` 打文字、从不调 `speaker.speak()`**，属能力缺失而非回归；本版把应答真正接到播报器，并补上**去重**（3 秒内同一句唤醒只应答一次）、**抢话打断**（用户抢先开口就把没念完的应答掐掉）、**回声登记**（应答文本进 `echoGuard`，避免被当成用户回声丢弃）、`wake.ackEnabled` 开关与 `wake.ackText` 自定义文案。关键取舍：应答**不进 `SPEAKING`**——一旦进「播报中」就会关麦，而唤醒短档只需 300ms 静音即收尾，「小凤，帮我打开…」会被切成两段、后半句落进应答期被吞掉；改用文本级回声守卫 + 声学回声消除两道既有防线挡住自回声；V2.4.6 = 修「**没有声音也一直在转录**」：客户端出站闸 + 宿主侧双层门控（信号 + 文本）堵住噪音幻觉；V2.4.5 = 两项收口：① 停止时长从 5 秒减到 **3 秒**，设置面板新增「停止时长」可即时切 3/5/8/10 秒或「跟随配置」（三态持久化；**V2.6 已改为 0.5/1/2/3/5 秒、默认 500ms**）；② **助手职责固定**为理解问题 / 语义识别 / 分配任务 / 了解进度 / 汇总结果，`DEFAULT_PERSONA` 写明禁令，`agent.rootPreset=none` 让根 agent 真的没有文件/命令工具，专家仍用 `standard`。V2.4.4 = 修「浏览器识别能唤醒、本地 SenseVoice 唤不醒」：**换引擎时没有重新下发唤醒短档**，新引擎退回常规档（2000 字节下限）把「小凤」短片段静默丢掉；同时把唤醒片段钉成 `zh`（避免短片段语言自动检测判错）、起音降到 1 帧（少丢半个字）、丢掉片段不再静默、新增「唤醒自检」按钮与识别流水；V2.4.3 = 修「喊小凤仍唤不醒」的**第四层**：宿主 SenseVoice worker 不再对客户端已切好的短片段二次 VAD 切句，改为短音频整段直推 decode，VAD 零段还有兜底；V2.4.2 = 修客户端三层：短唤醒词不再被 VAD 丢弃、繁体/同音写法能命中、休眠真能喊醒；V2.4.1 = 修 V2.4 引入的语音状态命令解析失效 + 改专家定义不再静默；V2.4 = 会话状态机 + 按任务名命名 + 面板防溢出 + 桌宠放大；V2.2 = 专家系统以 `~/.dsh/voice-assistant/experts/*.json` 为唯一真相源，增删改实时同步运行时；V2.1 = 识别后端完全内置，不再依赖 `voice-input-bundle` / `dsh-ears` 安装）。
 
 > **新用户请先看 [INSTALL.md](./INSTALL.md)** —— 独立的安装与使用说明（前置要求、
 > 安装、配置、语音/专家/会话命令、验证、卸载、识别后端）。本 README 偏设计原理与历史踩坑。
+
+## V2.6：双工重设计（听与说并行）
+
+用户需求：「听和说双工工作，接收语音、转文本润色链路和思考、播报链路平行处理。
+在思考和说的时候也可以接收语音，接收到语音打断思考和播报，重新回复用户。
+缩减润色和思考时间，并且缩减跟随配置静音停顿时间（3S 缩减到 500ms）。
+话头打断可以续接，思考打断就丢弃该思考。」
+
+三条经用户确认的分叉：① 静音 500ms **只改提交阈值**（不动 VAD）；② 思考中被打断
+那句新话 → **丢弃该思考 + 新话作为新一轮重新提交**；③ 思考期开麦 → **默认开，
+但保留 steer 优先**（`agent.steer` 开时走"注入不丢弃"）。
+
+### 需求① 全双工：思考和播报期间都开麦
+
+| 状态 | 旧行为 | V2.6 行为 | 旋钮 |
+|---|---|---|---|
+| `thinking` | 关麦（怕环境人声被注入长任务 turn） | **默认开麦** | `turn.steerWhileThinking: true` |
+| `speaking` | 关麦（怕 TTS 回声形成自问自答） | **默认开麦**，说话即打断 | `turn.barge: true` |
+
+`machine.js` 新增 `EVENTS.INTERRUPT`（与手动 `WAKE` 分开，便于排障）：
+- `[STATES.SPEAKING][EVENTS.INTERRUPT] = STATES.ACTIVE` —— 播报期抢话，**话头存入
+  `core/thread-memory.js`**（按 `sessionId` 存「完整回答 + 已念前缀」，24h TTL，读一次即清），
+  之后说「继续/接着说」时把断点作为 **context** 传给 `/polish`、由宿主放进**系统提示**
+  （绝不混进用户原话），由 LLM 重组续话，**不自动重播剩余文本**；
+- `[STATES.THINKING][EVENTS.INTERRUPT] = STATES.ACTIVE` —— 思考期打断即丢弃，落到「正在听」。
+
+**判据必须同源**：控制引擎开关的 `listen-policy.js` 的 `steer` 入参与 controller 的
+`thinkListeningEnabled()` 必须一致，否则会出现"**麦开了、分支没接**"的静默丢弃。
+
+**回声怎么挡**（没有声学 AEC）：通用 4 字双向包含（`echo.js`）+ 播报期 2 字短闸 +
+进播报后 `BARGE_ARM_MS`（500ms）才武装打断。三层都在文本层，环境回声明显时可把
+`turn.barge` 设为 `false` 退回旧半双工。
+
+### 需求② 缩减延迟：改的是三个值，不是三件事
+
+| 旋钮 | 旧 | 新 | 依据 |
+|---|---|---|---|
+| `turn.silenceMs`（提交阈值） | 3000 | **500** | 双工补上后，"截半句"的代价从"必须重说"降级成"接着说即可"，延迟收益第一次超过截断代价。面板档位同步改 0.5/1/2/3/5 秒 |
+| `polish.timeoutMs` | 8000 | **5000** | 真机实测往返 **0.3–0.9s**（首调 0.86s），留 5.5 倍余量 |
+| `POLISH_MAX`（上界） | 30000 | **15000** | 同上，上界也明显过宽 |
+| `routing.timeoutMs` | 10000 | **8000** | 路由真机实测往返 **1.0–1.5s**，但**冷启动首调约 6.0s** —— 所以**没有**降到需求里提的 6s，8s 相对 6s 仍有 33% 余量 |
+
+> **⚠️ 关键认知：超时是"天花板"，不是"耗时"。** 这几个值只在模型**挂住**时生效，
+> 调小**不会**让正常调用变快，只会把"慢但会成功"的那次变成降级（润色退规则清理、
+> 路由落 `general`）。所以"缩减思考时间"**不能靠调小超时**——本次真正的延迟收益
+> 来自 `silenceMs` 与双工打断，超时收拢只是顺带清理明显过宽的值。
+
+> **⚠️ 感知延迟 ≈ 1.2s，不是 0.5s。** 识别引擎的 VAD 常规档还要静音 700ms 才切出片段，
+> 片段到达前 `TurnGate` 的计时**根本不开始**；网页识别另有 `UTTERANCE_SETTLE_MS`（900ms）
+> 切段。本次**只改提交阈值、未动 VAD**（那是识别精度的代价，需单独评估）。
+
+### 需求③ 话头可续、思考可丢：丢弃代数闸
+
+`cancelTurn()` 只做到"**叫停**"，做不到"**丢**" —— 被取消那轮的 `turn/end` 仍会被宿主
+吐出来，照样走完 patch / 播报 / 记回声 / 迁状态机。所以在 `handleTurnEnd` 的**任何副作用
+之前**加一道闸：
+
+```js
+const turnId = payload?.turn;
+const hasTurnId = turnId !== null && turnId !== undefined;
+if (hasTurnId) {
+  this.discardPending = false;
+  if (this.discardedTurns.has(turnId)) {          // 精确：按 turn 号匹配
+    this.discardedTurns.delete(turnId);
+    log(`丢弃被中断那一轮的回答（turn ${turnId}，${text.length} 字）`);
+    return;                                        // 不 patch、不播报、不记回声
+  }
+} else if (this.discardPending) {                  // 兜底：事件不带 turn 号时
+  this.discardPending = false;
+  if (Date.now() - this.discardPendingAt <= DISCARD_FALLBACK_MS) {   // 5000ms
+    log(`丢弃被中断那一轮的回答（无 turn 号兜底，${text.length} 字）`);
+    return;
+  }
+  log("丢弃标记已超期，按正常回答处理");
+}
+```
+
+两种机制**互斥**：有 turn 号走集合，无号才看一次性布尔。
+
+**为什么 `generation` 挡不住它**：`handleTurnEnd` 里 `generation` 的比对点在
+`AGENT_MESSAGE` / `patch` / `echoGuard.remember` **之后**；且 cancel 之后**新到**的
+`turn/end` 读到的 generation 是当前值 → 比对必然相等。语义与位置都不符。
+
+**为什么兜底是 5 秒**：被 cancel 那轮的 `turn/end` 毫秒到一两秒内到；而用户新一轮要经
+静音(500ms) → 润色(≤5s) → 路由(≤8s) → agent，是秒到十几秒级。5 秒足够接住前者的迟到，
+又不会陈旧到误吞用户后来那句**正常回答**（静默吞回答是最坏的失败）。
+
+**`handleTurnStart` 刻意不清标记**：被丢弃那轮的 `turn/end` 往往**比新一轮 `turn/start`
+稍晚**到达，顺手清理恰好把闸拆在最该生效处。唯一合法清除点是 `handleTurnEnd` 判中并消费。
+
+**踩过的坑**：`onTurnStart` 早年接成 `() => this.handleTurnStart()`，把 payload 整个
+丢掉、turn 号传不进控制器 —— 改为 `(payload) => this.handleTurnStart(payload)`。
+
+**回归**：`tests/barge-thread.test.mjs` 覆盖六组：精确 turn 号闸、无号兜底闸、
+兜底超期自废（人为把 `discardPendingAt` 挪早 60s）、**真机赛跑**（被丢弃那轮的
+`turn/end` 晚于新一轮的 `turn/start`，钉死"`handleTurnStart` 不许清标记"）、
+`steer=true` 注入不丢弃、`steerWhileThinking: false` 关麦不动。
+变异脚本 `tools/mutate-barge-thread.mjs` **10/10 全抓住**（含"拆掉 turn 号闸""拆掉兜底闸"
+"兜底不设有效期""忘了标记作废""turn 号没接住""新轮次顺手清标记""忽略开麦开关"
+"丢弃档也走 steer""判据同源漂移"）。已接进 `npm run test:mutate`。
 
 ## V2.4：会话状态机、任务命名与两处 UI 修正
 
@@ -562,9 +662,9 @@ frontmatter 需要 `name`（小写+连字符）与 `description`；正文就是�
 | 3. 语音进行 session 轮对话 | 首次使用时自建「小凤语音会话」并 `retain` 住，指令直接 `prompt` 进去；订阅该会话事件流，`turn/end` 取最后一条 assistant 文本作为回答。多轮天然成立（同一会话上下文） | `core/session.js` |
 | 4. 语音回答与播报 | 回答先按 Markdown 清洗（去代码块/链接/表格线，跳过推理块），再按句切分逐句播；引擎可选系统语音或上游 TTS | `core/text.js`、`core/tts.js` |
 | 5. 静默 1 分钟休眠；提示音/agent 消息唤醒后播报 | 进入 `active` 即武装 60s 计时，到点进 `sleeping`；休眠中收到 `turn/end` → 响提示音 → 直接进 `speaking` 播报 → **播完回 `active`（正在听）**，接着说话即可。手动唤醒走 点击/`Alt+Shift+V`。**V2.4.2 起休眠默认常听唤醒词**（麦克风不关、只做本地识别），喊「小凤」可直接唤醒；关掉开关才释放麦克风 | `core/controller.js`、`core/machine.js` |
-| **6. 声音停止满 3 秒才算一轮说完** | 识别片段先经 `TurnGate` 攒成整轮，静音满 `turn.silenceMs`（默认 3s）才提交一次；设置面板「停止时长」可即时切 3/5/8/10 秒或「跟随配置」；单击语音球＝立即提交；连续说话由 `turn.maxTurnMs`（5min）兜底 | `core/turn.js`、`core/controller.js`、`core/silence-preference.js` |
-| **7. 不把模型输出/环境音回灌模型** | 播报后延迟 `ECHO_GUARD_MS` 再开麦切断声学回环；再把助手说过的话归一化后做**双向包含**比对，识别到的回声直接丢弃；思考中默认关麦 | `core/echo.js`、`core/controller.js` |
-| **8. 说话时是「播报中」而非「思考中」；说完回「正在听」继续接收语音** | 回答落地即 `thinking → speaking`；播完 `speaking → active`（**正在听**，接着说话即可，不必再喊唤醒词），静默满 60s 才休眠。用户单击打断＝同样进听写 | `core/machine.js`、`core/controller.js` |
+| **6. 声音停止满 0.5 秒才算一轮说完** | 识别片段先经 `TurnGate` 攒成整轮，静音满 `turn.silenceMs`（默认 **500ms**，V2.6 双工）才提交一次；设置面板「停止时长」可即时切 0.5/1/2/3/5 秒或「跟随配置」；单击语音球＝立即提交；连续说话由 `turn.maxTurnMs`（5min）兜底。⚠️ **感知延迟 ≈ 1.2s 不是 0.5s**：片段到达前计时不开始，引擎 VAD 常规档还要静音 700ms 才收尾 | `core/turn.js`、`core/controller.js`、`core/silence-preference.js` |
+| **7. 不把模型输出/环境音回灌模型** | 播报后延迟 `ECHO_GUARD_MS` 再开麦切断声学回环；再把助手说过的话归一化后做**双向包含**比对，识别到的回声直接丢弃。V2.6 起播报期与思考期**都默认保持开麦**（`turn.barge` / `turn.steerWhileThinking`），回声靠三层文本防线挡住：通用 4 字双向包含 + 播报期 2 字短闸 + 进播报后 500ms 武装延迟；环境回声明显时把两个开关设 false 即退回旧半双工 | `core/echo.js`、`core/controller.js`、`core/listen-policy.js` |
+| **8. 说话时是「播报中」而非「思考中」；说完回「正在听」继续接收语音** | 回答落地即 `thinking → speaking`；播完 `speaking → active`（**正在听**，接着说话即可，不必再喊唤醒词），静默满 60s 才休眠。用户单击打断＝同样进听写；V2.6 起用户**说话也能打断**（`speaking + interrupt → active`）并把话头存下来，随后说「继续」接上 | `core/machine.js`、`core/controller.js`、`core/thread-memory.js` |
 | **9. 常驻会话「可见但一眼可辨」** | 需求原文是"隐藏常驻会话"。DSH 里能"让会话不出现在侧边栏"的三条路**全部会把助手弄坏**（见下节证伪表），所以改成：`sessionTitle.rename()` 给它钉一个标注名（默认「小凤 · 常驻助手」）。`user` 来源会**钉住标题**，自动起名不再覆盖它 | `lib/identity.js`、`lib/config.js` 的 `session.label` |
 | **10. 记忆是全局记忆** | `systemPrompt.section()` 的作用域取**调用时服务所在的 ctx**。插件 `apply(ctx)` 拿到的是根 ctx，在那里注册即**对 DSH 全部会话生效** —— 与 `agent.persona`（挂在 agent 作用域、只对常驻这一只生效）的区别就在这一层。默认关闭（往全局提示注入文字有 token 代价，必须显式开） | `lib/identity.js` 的 `registerGlobalMemory`、`lib/config.js` 的 `memory` 块 |
 | **11. 跨会话：可切换 / 可新建 / 可派任务** | 面板「语音去向」显示当前指令进哪个会话；「切换会话…」列出可投喂的目标（过滤 `subagent` 与 `blank`）；「新建会话」开一个新会话并把指令切过去；「回到常驻助手」是回家路。切换时**必须重建整条订阅链**（重置 `cursor` 与 `floorTime`），否则新会话的历史会被当成新事件念出来 | `core/session.js` 的 `listTargets`/`switchTo`/`createAndSwitch`/`switchToPersistent`、`core/controller.js`、`ui/Orb.js` |
@@ -577,6 +677,10 @@ frontmatter 需要 `name`（小写+连字符）与 `description`；正文就是�
 | **18. V2.4.7：唤醒后真的出声应答**（+ 英文幻觉补堵） | 报障「喊了『小凤』，语音球上只打字『我在，请说』，**不播报**」。**根因是能力缺失，不是回归**：`handleFinal()` 的唤醒分支（待机/休眠两条）自 V1.0 起只做 `notice()` + `chime("wake")`，全链路从未调用 `speaker.speak()`。修法：新增 `wakeAck()` 作为唤醒应答的唯一出口——取 `wake.ackText`（缺省回落常量 `WAKE_ACK_FALLBACK`），先 `notice()` 再 `echoGuard.remember(ack)` 再 `speaker.speak(ack)`；`WAKE_ACK_DEDUPE_MS`（3s）吃掉「同一句唤醒被切两段 / 流式中间结果+最终结果各命中一次」的重复；`wakeAckSpeaking` 标志让用户抢先说话时 `pushFragment()` 立刻 `speaker.cancel()` 掐断没念完的应答。**为什么不进 `SPEAKING`**：进播报态会触发既有「播报时关麦」，而唤醒短档 300ms 静音就收尾，`「小凤，帮我打开项目文件夹」`会被切成两段，后半句（真指令）落进应答期被吞掉；故应答**保持开麦**，自回声交给 `echoGuard`（文本级，要求文案 ≥4 字才够 `MIN_ECHO_LENGTH`）+ `echoCancellation:true`（声学级）两道既有防线。开关 `wake.ackEnabled`（默认 true，`clientConfig()` 白名单透传）、文案 `wake.ackText`（默认「嗯，我在，您请说。」）。**同版顺手补掉 V2.4.6 文本闸的一处漏网**：真机探针喂 fake device 蜂鸣时 SenseVoice 幻觉出英文 **「The.」**，归一化 3 字母 ≥2 被放行；`hasMeaningfulText()` 补一条「不含汉字时至少 4 个字符」，专挡英文短功能词幻觉（The./you/yes/OK），带汉字的正常输入不受影响。 | `core/controller.js`、`core/constants.js`、`core/instance.js`、`lib/config.js`、`lib/asr/speech-gate.js`；回归 `tests/client-core.test.mjs`、`tests/host.test.mjs`、`tests/debug-surface.test.mjs`、`tests/asr-speech-gate.test.mjs`、`tools/cdp-wake-ack-probe.mjs` |
 | **19. V2.4.8：派单前先出工单、语音二次确认** | 需求「用户意图识别和任务分发之前，需要按照工单模式确认再分发，用语音二次确认才分发」。**为什么必须做**：V2.4.7 之前的链路是「识别 → 润色 → 路由 → **直接派单**」——路由模型拿到一句口语就可能调 `/delegate` 把活派出去，而语音识别必然有字错（同音字、断句、专业词）；派单**有副作用**（后台专家真的会去动文件、跑命令），一旦派错**不可挽回**。**做法**：在 `runCommand()` 里把 `route()` 的结果拆成两段——`askWorkOrder()`（把识别结果整理成工单念回）与 `dispatchTarget()`（真正派单），**中间夹一道确认闸**。**确认范围仅限真专家**（用户裁定收窄）：通用 `general` 与无路由 —— 助手自己处理 —— 这两条路径**直接执行、不出工单**，因为它们没有「派错人」的风险，而专家派单不可挽回；范围判据由 `core/work-order.js` 的 `requiresWorkOrder(workerId, enabled)` 统一裁，与总开关 `confirm.enabled` **正交**（把总开关关掉，连专家也不再确认）。工单同时念出「我理解的任务」与「准备交给谁」，两者缺一用户就没法核对（唯一能发现的错误就是**派错专家**或**理解错事**）。**判据集中**：三条入口（待机/休眠唤醒分支、`active` 的 `handleFinal`、攒满静音后的 `handleTurnCommit`）全部调同一个纯函数模块 `core/work-order.js`；判据散在三处必然漂移（V2.4.1 吃过这个亏）。**取向保守**：只有明确听到确认类词才派单；**混合成分一律取消**；「我不确认」必须落 `unclear`——靠**成分分解**（整串必须恰好被已知词铺满）而非子串包含守住，子串会把「我不确认」判成「确认」。**未明确按用户裁定当作新指令**（作废旧工单、这句话继续走正常链路）；**20 秒**未答即超时作废并出声交代（`confirm.timeoutMs`，夹取 5–60s；`confirm.enabled` 可整闸关掉退回直派）。**关键取舍：念工单不进 `SPEAKING`**——三个硬理由：① `onTransition(SPEAKING)` 会作废工单（麦克风都关了还等谁确认）；② 迁移会 `generation += 1`，而 `askWorkOrder` 正要靠代号确认「念完之后这张工单还在不在」，一迁就自我作废；③ 界面标签来回闪「播报中」。改用 `speakAside()` 做**局部**引擎控制（停麦 → 念 → 复用既有 `armEchoGuard()` 静默 700ms 后重开）。另：**计时从念完才开始**（`createdAt` 后落值），且 `isOrderLive()` 对 `createdAt === null` 返回**有效**——用户听到一半抢答时文案可能还没念完，判过期会让他「明明答了却没派单」。**实现中修掉三个真缺陷**：① 首版判据只做「归一化后整串相等」，真机口语**全部落 `unclear`**——「好的，确认」「确认一下」「算了，不用了」「我确认」用户认真答了却不派单；根因之一是 `normalizeOrderReply` **把词表词自己也剥坏了**（`算了` → `算`），改为「助词只在**成分边界**跳过」，并在单测里给这个根因留了回归钉；② `dispose()` 漏清 `orderTimer`（未清理的 `setTimeout` 让回归进程不退出）；③ `readConfig()` 的合并白名单漏了 `confirm`——宿主下发了却被客户端静默丢弃，`timeoutMs`/`template`/`maxTaskChars` 全读不到，而开关判据 `undefined !== false` 让「闸开着」**碰巧成立**、缺陷被**假绿掩盖**（已加 `__xfvDebug.workOrder().configured` 堵掉；真机探针正是靠「时限读到 null」抓到的）。**朗读期间必须关麦**：工单含「确认吗」这类短碎片，**整段越不过回声闸**（`MIN_ECHO_LENGTH=4`），会被当成用户说的话攒进本轮、3 秒后提交，于是助手**拿自己的问句确认了自己的工单**——这是「自说自话」的声学入口，不可挽回。 | `core/work-order.js`（新）、`core/controller.js`、`core/instance.js`、`ui/Orb.js`、`lib/config.js`；回归 `tests/work-order.test.mjs`（新）、`tests/client-core.test.mjs`、`tools/cdp-work-order-probe.mjs`（新） |
 | **20. V2.4.9：确认范围收窄为仅专家**（需求变更） | 用户裁定「**工单二次确认只针对专家，不针对通用或语音助手的任务**」。V2.4.8 首版的确认闸对**两条路径**都出工单：① 派给专家；② 落到通用 `general` 由根助手处理。但 ② 根本没有"派错人"这回事 —— `general` 是路由架构的兜底锚点，用户说什么它都接，打不打扰用户的收益/代价比完全不同；真正的风险只在 ①：`/delegate` 会把任务交给后台专家**去动文件、跑命令**，派错**不可挽回**。**做法**：把"要不要出工单"抽成 `core/work-order.js` 的纯函数 `requiresWorkOrder(workerId, enabled)`（`ROOT_WORKER_ID = "general"`；空字符串 `""`（路由关闭/抛错）与 `general` 一律 `false`；其他 id 为真），`controller.runCommand()` 改用它（而非原来的总开关 `this.orderGateEnabled`）决定走 `askWorkOrder()` 还是 `dispatchTarget()` —— 判据仍然只有一处，与三条入口共用的原则一致。**两个条件刻意保持正交**：`confirm.enabled` 仍是**整闸总开关**（关掉 = 连专家也直派，应急退回 V2.4.7 行为），范围判据只管"哪些目标需要确认"，互不覆盖；若把范围判断混进总开关，就没法只关专家那一半。**被测路径的坑**：`route()` 返回 `worker: ""` 并**不会**产生空 target —— `runCommand` 里有 `find(w) ?? find("general")` 兜底，空 id 只在**路由关闭或抛错**时出现，所以"通用路径"的单测必须绕过路由层（真关 `routing.enabled`）；对着替身喂 `general` 测不出 `""` 那一支。 | `core/work-order.js`、`core/controller.js`、`lib/config.js`；回归 `tests/work-order.test.mjs`（+12 条范围断言）、`tests/client-core.test.mjs`（⑦/⑦b）、`tools/cdp-work-order-probe.mjs`（+⑤b） |
+
+| **21. V2.6 阶段 1：播报中可插话打断 + 话头续说**（文本级，无 AEC） | 需求「说和听同时在线、助手停下来听用户、还能记住话头随时接上」。阶段 1 只做**文本级**：① `machine.js` 新增 `EVENTS.INTERRUPT`（`speaking → active`，与手动 `WAKE` 分开便于排障）；② `listen-policy.js` 让 `speaking` 在 `turn.barge` 开启时保持开麦（常规档），`onTransition(SPEAKING)` 不再无条件关麦/作废旧工单；③ `handleFinal` 在播报态收到**非回声、≥2 字**的片段时先抓断点 → `speaker.cancel()` → `INTERRUPT` → 把这句攒进新一轮，500ms 武装延迟 + 播报期 2 字回声闸挡住自说自话；④ `core/thread-memory.js` 按 `sessionId` 把「完整回答 + 已念前缀」存进 `xfv:v1:thread:*`（24h TTL，读一次即清）；⑤ 用户说「继续/接着说」时由 `handleTurnCommit` 消费快照，把断点作为 **context** 传给 `/polish`，宿主放进**系统提示**（绝不混进用户原话），由 LLM 重组续话，不自动重播剩余文本。面板加「插话续说」状态行与 `__xfvDebug.bargeInfo()/threadInfo()`。**边界**：没有声学 AEC，仍靠文本级回声抑制；真正全双工属于阶段 2 | `core/machine.js`、`core/listen-policy.js`、`core/thread-memory.js`（新）、`core/controller.js`、`core/tts.js`、`core/instance.js`、`ui/Orb.js`、`lib/polish.js`、`lib/routes.js`、`lib/config.js`；回归 `tests/barge-thread.test.mjs` |
+
+| **21. V2.6：双工重设计（听与说并行）** | 需求「听和说双工工作，接收语音、转文本润色链路和思考、播报链路平行处理。在思考和说的时候也可以接收语音，接收到语音打断思考和播报，重新回复用户。缩减润色和思考时间，并且缩减跟随配置静音停顿时间（3S 缩减到 500ms）。话头打断可以续接，思考打断就丢弃该思考」。**三条需求的落点**：① **全双工**：`turn.barge` / `turn.steerWhileThinking` **均默认开**，`machine.js` 新增 `EVENTS.INTERRUPT`（`speaking→active` 与 `thinking→active` 两条），播报期抢话时 `thread-memory.js` 存「完整回答 + 已念前缀」（`xfv:v1:thread:*`，24h TTL，读一次即清），说「继续」由 `handleTurnCommit` 消费快照并把断点作为 **context** 传给 `/polish`（宿主放进**系统提示**，绝不混进用户原话），由 LLM 重组续话；思考期打断按 `agent.steer` 分两档（**真=注入不丢弃**，**假=丢弃该思考 + 新话作为新一轮重提**）。② **缩减延迟**：`SILENCE_SUBMIT_MS` 3000→**500**（面板档位 `[500,1000,2000,3000,5000]`）、`polish.timeoutMs` 8000→**5000**、`POLISH_MAX` 30000→**15000**、`routing.timeoutMs` 10000→**8000**（**未降到需求里的 6s**：路由冷启动实测约 6.0s，8s 相对它有 33% 余量）。③ **话头可续、思考可丢**：新增**丢弃代数闸** —— `cancelTurn()` 只"叫停"不"丢"，被取消那轮的 `turn/end` 仍会走完副作用；故在 `handleTurnEnd` **任何副作用之前**插闸：`discardedTurns`（按 turn 号精确匹配，上界 4）+ `discardPending`（无号兜底，带 `DISCARD_FALLBACK_MS=5000` **超期自废**），两机制**互斥**。**`generation` 挡不住它**（比对点在 `AGENT_MESSAGE`/`patch`/`echoGuard.remember` **之后**，且 cancel 后新到的 `turn/end` 读到当前 generation → 比对必然相等）。`handleTurnStart` **刻意不清标记**（被丢弃那轮的 `turn/end` 常比新一轮 `turn/start` **更晚**到，顺手清理恰好把闸拆在最该生效处）；接线修正 `onTurnStart: () => …` → **`(payload) => …`**（早年把 payload 整个丢掉、turn 号传不进来）。**⚠️ 两个口径**：**超时是"天花板"不是"耗时"**（真机实测 `/polish` 0.3–0.9s、`/route` 1.0–1.5s，调小只在模型挂住时生效）；**感知延迟 ≈ 1.2s 不是 0.5s**（引擎 VAD 常规档仍需静音 700ms 才切出片段，本次**只改提交阈值、未动 VAD**）。**边界**：没有声学 AEC，仍靠文本级回声抑制；环境嘈杂时把两个开关设 false 退回半双工 | `core/machine.js`、`core/listen-policy.js`、`core/thread-memory.js`（新）、`core/controller.js`、`core/tts.js`、`core/instance.js`、`core/constants.js`、`core/silence-preference.js`、`ui/Orb.js`、`lib/polish.js`、`lib/routes.js`、`lib/config.js`、`lib/router.js`；回归 `tests/barge-thread.test.mjs`（+赛跑块）、`tests/host.test.mjs`、`tests/silence-preference.test.mjs`、`tools/mutate-barge-thread.mjs`（新，10/10）、`tools/smoke-turn-gate.mjs`（哨兵改读模板） |
 
 ### 需求 12：提问应答的两条来源与一条边界
 
@@ -679,7 +783,7 @@ off ──start──▶ standby ──「小凤」──▶ active ──指令
 | 防线 | 位置 | 钉死什么 |
 |---|---|---|
 | ① 回声过滤 | `handlePartial` / `handleFinal` 最前 | 助手自己刚念的话（含同音错字）不得当成用户指令 |
-| ② 轮次门槛 | `TurnGate`，唯一提交入口 | 片段 ≠ 发言；静音满 3s（面板可调）或手动才提交 |
+| ② 轮次门槛 | `TurnGate`，唯一提交入口 | 片段 ≠ 发言；静音满 0.5s（V2.6，面板可调）或手动才提交 |
 | ③ 播报后静默期 | `armEchoGuard()`（从 `SPEAKING` 进 `ACTIVE`/`STANDBY` 都走） | 报完不立刻开麦，等外放余响散掉 |
 | ④ 时间地板 | `session.js` | 异步水合涌入的**历史**事件不触发回调 |
 | ⑤ 换代计数 | `generation` | 在途异步回调跨代自废 |
@@ -687,9 +791,14 @@ off ──start──▶ standby ──「小凤」──▶ active ──指令
 **双保险的必要性**：关麦只覆盖"播报期间"，而回声常出现在 `onend` 之后的
 几百毫秒里 —— 声学防线（③）挡不住时，文本防线（①）兜底。
 
-> **为什么默认关掉"思考中开麦"**：`agent.steer: true` 只是"允许插话"，
-> 真正开麦还要 `turn.steerWhileThinking` 也为真。两个都开的话，常驻 agent
-> 跑长任务时环境里任何人声都会被注入正在跑的 turn —— 那是自说自话的另一个入口。
+> **V2.6 起"思考中开麦"默认开**（`turn.steerWhileThinking: true`）：这是用户
+> 「思考和说的时候也能接收语音、打断就重新回复」的落地。两个旋钮各管一段：
+> `agent.steer` 决定思考期这句话**怎么处置**——真则 `session.steer(fragment)`
+> **注入**正在跑的 turn（不丢弃），假则**打断丢弃该思考**、新话作为新一轮重提；
+> `turn.steerWhileThinking` 只决定**麦开不开**。判据集中在 `listen-policy.js`
+> 与 controller 的 `thinkListeningEnabled()` **两处必须同源**——不一致会出现
+> "麦开了、分支没接"的静默丢弃。旧默认关的理由（环境人声被注入长任务 turn）
+> 仍在：若部署环境嘈杂，把 `turn.steerWhileThinking` 设 false 即可退回半双工。
 
 ---
 
@@ -820,7 +929,7 @@ dsh plugin --profile web add "$PWD"
       style: clean               # clean | concise | structured
       provider: ''               # 留空跟随 DSH 默认模型
       model: ''
-      timeoutMs: 8000
+      timeoutMs: 5000            # V2.6：**这是天花板不是耗时**——真机实测往返仅 0.3–0.9s
       fallback: true             # 模型失败时退回规则清理
     session:
       mode: dedicated            # dedicated | persistent（常驻会话）
@@ -838,7 +947,7 @@ dsh plugin --profile web add "$PWD"
       rootPreset: none           # 助手不挂文件/命令工具；专家仍用 agent.preset: standard
     routing:                     # 两层架构第一层：小凤做 router，把指令派给专家
       enabled: true
-      timeoutMs: 10000           # 路由 LLM 超时。**冷启动首调约 6s**，别调到 6s 附近
+      timeoutMs: 8000            # V2.6：路由 LLM 天花板。**冷启动首调约 6s**，别调到 6s 附近
       jobTimeoutMs: 300000       # 单个委托最长等待（等待人工审批的任务按失败汇报）
       reportPollMs: 1500         # /reports 轮询间隔
       workers: []                # 兼容兜底：仅当 expertDirs 全部不可读时使用
@@ -851,10 +960,11 @@ dsh plugin --profile web add "$PWD"
       limit: 200
       catchupWindowMs: 600000    # 追补窗口：比这更老的只记账不播（防止攒一天回来一次念完）
     turn:
-      silenceMs: 3000            # 声音停止多久 = 这一轮说完了（下界 3s / 上界 10min）
+      silenceMs: 500             # V2.6：声音停止多久 = 这一轮说完了（下界 0.5s / 上界 10min）
       maxTurnMs: 300000          # 单轮硬上限：连续说话时的安全阀（自动抬到 ≥ silenceMs+5s）
       echoGuard: true            # 识别到助手自己刚念的话就丢弃
-      steerWhileThinking: false  # 思考中是否开麦插话（默认关，开麦易把环境人声当插话）
+      steerWhileThinking: true   # V2.6 默认开：思考中也开麦，说话可打断（打断按 agent.steer 决定注入还是丢弃）
+      barge: true                # V2.6：播报中保持开麦、说话可打断并记住话头；false 退回旧半双工
     confirm:                     # V2.4.8 工单确认闸
       enabled: true              # 总开关。false = 一律直派（连专家也不再确认）
       timeoutMs: 20000           # 念完工单后等多久，夹取 5–60s；到点作废并出声交代
@@ -867,14 +977,28 @@ dsh plugin --profile web add "$PWD"
 ```
 
 **`turn.silenceMs` 是需求「不要还没说完就提交」的主旋钮。** 调小的代价是
-用户说长句时容易被从中截断；调大的代价是每轮要多等这么久。**默认 3 秒**
-（2026-11-19 从 10 秒调到 5 秒，2026-12-01 按用户要求再调到 3 秒）：
-已到宿主夹取的下界，再短就容易把句中停顿当成说完。若发现话说到一半被提交，
+用户说长句时容易被从中截断；调大的代价是每轮要多等这么久。**默认 0.5 秒**
+（V2.6 双工，按用户要求从 3 秒降到 0.5 秒；历史：60s → 10s → 2026-11-19 到 5s →
+2026-12-01 到 3s）：
+**已到宿主夹取的下界**，再短就等于不设门槛。⚠️ **但感知延迟不是 0.5 秒而是
+≈1.2 秒**——片段到达客户端前计时根本不开始（引擎 VAD 常规档还要静音 700ms
+才收尾），网页识别另有 `UTTERANCE_SETTLE_MS`（900ms）切段。所以本旋钮做的是
+**把"等用户说完"这一层压到最短**，不等于端到端 0.5s 响应。若发现话说到一半被提交，
 调大这个值即可。等不及可以**单击语音球**立即提交，不必改配置。
 
-设置面板的「停止时长」是同一旋钮的用户层入口：选 3/5/8/10 秒立即生效并落
+设置面板的「停止时长」是同一旋钮的用户层入口：选 0.5/1/2/3/5 秒立即生效并落
 `localStorage`（刷新保留），选「跟随配置」回到这里的值。切换时若已有待提交内容，
 计时从切换那一刻**重新起算**——改设置本身永远不该触发一次提交。
+
+**`polish.timeoutMs` / `routing.timeoutMs` 是天花板，不是耗时。** 真机实测稳态往返：
+`/polish` **0.3–0.9 秒**（首调 0.86 秒）、`/route` **1.0–1.5 秒**。这两个值只在模型
+**挂住**时生效，所以"缩减思考时间"**不能靠调小它们**——调小只会把"慢但会成功"的
+调用变成降级（润色退规则清理、路由落 `general`）。V2.6 只把明显过宽的值收拢：
+`polish.timeoutMs` 8000→**5000**（实测最慢 0.9s，仍有 5.5 倍余量）、`POLISH_MAX`
+30000→**15000**；`routing.timeoutMs` 10000→**8000**——**没有再降到需求里的 6 秒**，
+因为路由**冷启动首调约 6.0 秒**（README 与本文件 `lib/config.js` 都记录过这个实测值，
+历史上正是为此把 6s 提到 10s），8s 相对 6s 还有 33% 余量，降到 6s 等于把那个
+已修过的缺陷原样搬回来。
 
 **`confirm` 只对真专家生效**（用户裁定）：派给专家是**不可挽回**的动作，所以要先念工单、
 听到明确确认才派；而落到通用 `general` 或助手自己处理的那两条路径没有"派错人"的风险，
@@ -902,14 +1026,14 @@ dsh plugin --profile web add "$PWD"
 | 让助手念一句测试 | 面板里的「试听」 |
 
 界面反馈：球右下角小点表示状态（绿=待机、蓝=在听、橙=思考、紫=播报、灰=休眠），
-气泡显示**待提交内容 + 倒计时**（形如「帮我打开D盘…（还有 8 秒自动提交）」）
+气泡显示**待提交内容 + 倒计时**（形如「帮我打开D盘…（还有 0.5 秒自动提交）」，V2.6 阈值已降到 0.5 秒）
 或实时字幕，面板里有引擎/润色/完成判据/回声抑制/会话/最近错误。
 
 > **说完之后会回到待机**：助手念完回答就回到「待机中」——
 > 麦克风仍然开着、随时能收到您的声音，但要再喊一次「小凤」才进入听写。
 > 若想立刻接着说，**单击一次语音球**（打断播报）即可直接进听写，不必喊唤醒词。
 
-> **为什么说到一半不提交了**：默认「声音停止满 3 秒」才算一轮结束。
+> **为什么说到一半不提交了**：默认「声音停止满 0.5 秒」（V2.6）才算一轮结束。
 > 中途转录照常显示在气泡里（标记「待提交」），只是不发给模型 ——
 > 所以界面上看到文字在涨、助手却不回，是**正常行为**，不是卡住。
 > 单击语音球可以立刻提交。
@@ -983,9 +1107,11 @@ node tests/experts.test.mjs         # 专家技能扫描/注册、多来源合�
 node tests/asr-short-utterance.test.mjs # V2.4.3 短音频直推/VAD 零段兜底策略（纯函数）
 node tests/asr-worker-short.test.mjs    # V2.4.3 worker 真的跑了 decode（假 native 驱动）
 node tests/listen-policy.test.mjs       # V2.4.4 监听策略/换引擎重下发/唤醒片段语言（纯函数）
-node tests/silence-preference.test.mjs  # V2.4.5 停止时长三态偏好（纯函数）
+node tests/silence-preference.test.mjs  # V2.4.5/V2.6 停止时长偏好（档位已改 0.5/1/2/3/5）
 node tests/vad-silence.test.mjs         # V2.4.6 客户端出站闸：恒定底噪不放行、真语音不误杀（走完整 VAD）
 node tests/asr-speech-gate.test.mjs     # V2.4.6 后端双层闸：信号闸拒噪声、文本闸滤幻觉、真语音放行
+node tests/barge-thread.test.mjs        # V2.6 打断与话头：状态机/监听策略/丢弃代数闸/赛跑/续话提示
+node tools/mutate-barge-thread.mjs      # V2.6 负向对照：10 条变异必须全被抓住（含"新轮次顺手清标记"）
 node tools/smoke-bundle.mjs         # 客户端 bundle 语法/模块表/apply/卸载清理
 node tools/smoke-host.mjs           # 宿主半在 fake ctx 上跑通 API 端点
 node tools/smoke-delegation-http.mjs # V1.4 真机派单 → 回报 → 互动流按时间播报
@@ -1042,7 +1168,7 @@ node tools/cdp-probe.mjs "http://127.0.0.1:3080/?token=…" 12   # 真浏览器�
 助手自己念的话被丢弃 → 用户新指令不受影响。
 
 ```sh
-node tools/smoke-turn-gate.mjs      # 34 项：轮次门槛 + 回声抑制
+node tools/smoke-turn-gate.mjs      # 36 项：轮次门槛 + 回声抑制（间隔按阈值动态算，不写死）
 ```
 
 `smoke-reply-sleep.mjs` 是**唯一能验证「播报完不必重新唤醒、静默 60 秒才休眠」的层**。
@@ -1219,7 +1345,7 @@ node tools/run-live.mjs cdp-probe.mjs 12           # 真浏览器抓控制台（
 
 本机最后一次结果：五层 + 装机验收 + 轮次门槛 + 跨会话全部通过，润色走
 `deepseek/deepseek-flash`，端到端 `answer="在呢。要不直接说要办什么事吧，我等着"`，
-水合拦截 117 条历史、零误报；轮次门槛 34 项通过（含回声抑制拦下 1 条）；
+水合拦截 117 条历史、零误报；轮次门槛 36 项通过（含回声抑制拦下 1 条）；
 跨会话 38 项通过（含"切换后指令真的落进新会话"）。
 
 ---
@@ -1240,10 +1366,21 @@ node tools/run-live.mjs cdp-probe.mjs 12           # 真浏览器抓控制台（
 属结构性 hack。而且语音流是连续、口语、频繁打断的，混进手打会话会搅乱上下文。
 所以自建「小凤语音会话」并在首次使用时打开，用户能在左侧栏看到每句话。
 
-### 播报时一定关麦
+### 播报时关麦（V2.6 起可配置）
 
-不关的话 TTS 会被自己的麦克风听回去，形成自问自答死循环 —— 语音助手最经典的翻车方式。
-`speaking` 与 `thinking` 两个状态都会 `engine.stop()`。
+历史上 `speaking` 与 `thinking` 都会 `engine.stop()`，因为 TTS 被自己的麦克风听回去会形成
+自问自答死循环。**V2.6 阶段 1** 在 `turn.barge !== false` 时让 `speaking` 保持开麦：
+用户说话可直接打断播报，回声靠三层文本防线（通用 4 字双向包含 + 播报期 2 字短闸 +
+进播报后 500ms 才武装打断）挡住；**没有声学 AEC**，环境回声明显时可把
+`turn.barge` 设为 `false` 退回原来的半双工。
+**`thinking` 也已默认开麦**（`turn.steerWhileThinking: true`）：被打断时按
+`agent.steer` 分两档 —— 真则把这句话**注入**当前 turn（纠偏），假则
+`discardCurrentTurn() + cancelTurn() + INTERRUPT` **丢弃该思考**、新话作为新一轮重提。
+丢弃靠 `handleTurnEnd` 首部的**代数闸**（`discardedTurns` 集合按 turn 号精确匹配 +
+无号时的 5 秒兜底）在**任何副作用之前**拦下，否则被丢弃那轮的回答照样会被播报出来
+——`cancelTurn()` 只做到"叫停"，做不到"丢"；`generation` 也挡不住它（它的比对点在
+`AGENT_MESSAGE`/`patch`/`echoGuard.remember` 之后，且 cancel 后新到的 `turn/end`
+读到的是当前 generation，比对必然相等）。
 
 ### 换代计数（generation）
 
@@ -1454,12 +1591,12 @@ hydration: { bindEntryCount:0, cursorAtBind:-1, boundAt:...267, entryCountNow:11
 | `TurnGate`：片段攒成整轮 | `core/turn.js` | 静音满 `silenceMs` 才提交；硬上限 + 手动提交两条逃生口 |
 | `EchoGuard`：文本级回声抑制 | `core/echo.js` | 归一化（去标点、抹平同音错字、盘符）后做**双向包含**判断 |
 | 播报后静默期再开麦 | `controller.armEchoGuard()` | 用 `generation` 守卫，避免延迟期间状态已变还擅自开麦 |
-| 思考中默认关麦 | `turn.steerWhileThinking` | 默认 `false`；开麦会让环境人声被当插话注入正在跑的 turn |
+| 思考中默认关麦 | `turn.steerWhileThinking` | **V2.6 改为默认开**；旧默认为 `false`（开麦会让环境人声被当插话注入正在跑的 turn）。`agent.steer` 决定被插进来那句是注入还是丢弃 |
 
 两个容易写错的细节，都已在代码里注明：
 
 1. **休眠计时必须排在静音提交之后**。两者都长在"静音"上：默认休眠 60s、
-   静音提交 3s，若两个截止点撞在同一次到点，休眠先执行 → 状态离开 `active`
+   静音提交 0.5s（V2.6；历史曾为 3s），若两个截止点撞在同一次到点，休眠先执行 → 状态离开 `active`
    → 整轮发言被丢掉，用户说了半天什么也没发生。所以有内容待提交时休眠下限
    抬到 `silenceMs + 5s`（默认 60s 休眠本来就更长，但用户把 `silenceMs` 调到
    接近或超过休眠阈值时，这条下界就是唯一的保护）。
@@ -1471,10 +1608,20 @@ hydration: { bindEntryCount:0, cursorAtBind:-1, boundAt:...267, entryCountNow:11
 - `tests/client-core.test.mjs`：`TurnGate` / `EchoGuard` 两个类的纯逻辑
   （抖动静音计时、到点提交、超硬上限、紧邻重复去重、非紧邻重复保留、
   同音错字与盘符归一化、回溯窗口过期）。
-- `tools/smoke-turn-gate.mjs`：**真机**验证接线（34 项）。这一层不可省 ——
+- `tools/smoke-turn-gate.mjs`：**真机**验证接线（36 项）。这一层不可省 ——
   类测对了，控制器仍可能漏接某个状态分支。它调 `__xfvDebug.feed()` 走真实的
   `handleFinal`，断言"三个片段攒成整轮、静音期间一次都不提交、
   手动提交一次送出整轮、助手自己念的话被丢弃、用户新指令不受影响"。
+
+> **V2.6 顺带修掉脚本自己的时序假设（一处"看起来像功能坏了"的假失败）**：
+> 本节点要测"**沉住气不提交**"，片段之间的等待必须明显小于阈值，原文写死
+> `sleep(1000/1200)` 并注明"明显小于 silenceMs（3s）"。默认阈值降到 **500ms**
+> 之后，这两个 `sleep` **反而大于阈值** → 片段一到就自动提交 → 本节断言全红，
+> 症状完全像"门槛坏了"，实际是**脚本的前提失效了**。
+> 修法两层：① 走**真实用户层入口** `setStopDuration(3000)` 显式切到 3 秒档
+> （与用户手动调档同一条路径，不是测试后门）；② 间隔**按生效阈值算**
+> （取 1/4），不再写死数字。教训与铁律同一形态：**写死的时序常数会在阈值
+> 变化时变成假失败，断言要按被测的实际值算**。
 
 > **调试钩子 `feed` 与 `ask` 的区别**（排障时最容易搞混的一点）：
 > `ask()` 是"绕过识别直接提交"，走**不到**轮次门槛；`feed()` 是"识别到了一段话"，
@@ -1734,10 +1881,18 @@ Chrome 的 `--use-fake-device-for-media-stream` **不是静音**，它循环播�
 **另一处是配置漂移，被哨兵断言抓住**：`cordis.patch.yml` 的
 `turn.silenceMs` 与代码默认（`SILENCE_SUBMIT_MS`）、`README`、三套测试
 曾出现不一致（一边 `5000`、一边 `10000`），那段注释自己还前后矛盾。
-`smoke-turn-gate` 里那条 `完成判据是 X 秒` 就是专门钉这个一致性的哨兵 ——
+`smoke-turn-gate` 里那条 `完成判据与配置一致` 就是专门钉这个一致性的哨兵 ——
 **它红了不是"测试太死"，而是真的出现了"代码默认 10s、实机跑 5s"的幽灵差异**。
-2026-11-19 先统一到 **5 秒**，2026-12-01 按用户要求再收到 **3 秒**：四层（`cordis.patch.yml` /
+2026-11-19 先统一到 **5 秒**，2026-12-01 按用户要求再收到 **3 秒**，
+**V2.6 又按用户要求收到 0.5 秒**：四层（`cordis.patch.yml` /
 `constants.js` / `config.js` 默认 / 三套测试 + 本哨兵）已一并改齐。
+
+> **V2.6 顺带把哨兵本身改好了**：原来那条断言**把 `3000` 写死在脚本里** ——
+> 于是它没在验证任何判据（"值等于 3000"不说明链路通），每次调阈值还得改它。
+> 现在改成**读仓库模板 `cordis.patch.yml` 的 `turn.silenceMs`**，再比"宿主下发的
+> 是不是这个值"。守的才是真东西：**宿主下发的 turn 块与你手上那份配置一致**
+> （即"改了生效"）。这是本项目反复吃过的亏的同一形态 —— **断言要问"实现被拿掉
+> 时它会红吗"，写死常数的断言不会**。
 教训：改这类旋钮时，注释与值必须一起改；跨文件的一致性靠断言钉，不靠记性。
 
 ### 润色不能被原文"带跑"
@@ -2005,8 +2160,8 @@ worker 的归档自愈 `inject` 拿不到 `workspaceRegistry`，于是报
 |---|---|
 | 离线、抗噪唤醒 | 内置 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 的中文 KWS wasm（`sherpa-onnx-kws-zipformer-wenetspeech-3.3M`，约 32 MB，GitHub Release 本机可直连），关键词用拼音写成 `x iǎo f èng`，实现真·常驻低功耗唤醒 |
 | 离线高质量识别 | 装 `dsh-ears` 并把它的后端设为 `local-whisper`，本插件 `asr.engine: ears` 即自动继承 |
-| 思考中插话 | 把 `turn.steerWhileThinking` 打开，识别到的文本以 `mode: 'steer'` 提交，实现"说错就纠"（代码已就位，默认关是怕环境人声被当插话） |
-| 更聪明的"说完了"判据 | 现在靠**纯静音时长**判一轮结束（简单、可预测、无额外依赖），默认 3s 是"够长不截半句 / 够短不干等"的折中（曾经设 60s、10s、5s，实测体验太长）。更好的做法是判**语义完整**：句尾语气词（"…了"、"…吧"）加权、或让模型判"这句话说完了没有"。代价是引入不确定性，需要先积累真实语料再决定阈值 |
+| 思考中插话 | **V2.6 已默认开**（`turn.steerWhileThinking: true` + `agent.steer: true`）：识别到的文本以 `mode: 'steer'` 提交，实现"说错就纠"。环境嘈杂时把它设 false 退回半双工 |
+| 更聪明的"说完了"判据 | 现在靠**纯静音时长**判一轮结束（简单、可预测、无额外依赖），**V2.6 默认 0.5s**（历史：60s → 10s → 5s → 3s → 0.5s）。⚠️ 0.5s 是"尽量不干等"的取值，代价是句中停顿更容易被当成说完；更好的做法是判**语义完整**：句尾语气词（"…了"、"…吧"）加权、或让模型判"这句话说完了没有"。代价是引入不确定性，需要先积累真实语料再决定阈值 |
 | 流式播报 | 上游 TTS 改 SSE 流式播放，首字延迟可降到 200ms 内 |
 | 多模态播报 | 播报时同步高亮会话里对应的那段文本（需要 `uiConversation` 的定位能力） |
 | 历史的确定性切分 | 现在靠"事件时间戳 + 2s 容差"判历史回放（见第七节坑三），同机部署够用但**依赖两端时钟一致**。更稳的做法是让事件窗口自己给出"水合完成"信号（或暴露 `hasMore`/水合轮次），从此不依赖时钟 |
@@ -2050,6 +2205,9 @@ src/client/core/machine.js  六态状态机（纯函数，可脱离浏览器测�
 src/client/core/wakeword.js 唤醒词同音匹配 + 指令切分
 src/client/core/controller.js 编排：状态副作用、计时、润色、播报、轮次提交、跨会话转发
 src/client/core/turn.js     轮次门槛：片段攒成整轮（静音/硬上限/手动三条提交路径）
+src/client/core/listen-policy.js 监听策略单一判据（是否开麦 + 用哪档 VAD），状态迁移与换引擎共用
+src/client/core/thread-memory.js V2.6 话头账本：xfv:v1:thread:<sessionId>，24h TTL、读一次即清
+src/client/core/silence-preference.js V2.4.5「停止时长」三态偏好（0.5/1/2/3/5 秒 / 跟随配置）
 src/client/core/echo.js     回声抑制：归一化 + 双向包含，防"自说自话"
 src/client/core/session.js  DSH 会话桥（retain / prompt / 事件订阅 / 历史水合防线 / 跨会话切换 / 转发 tool/call）
 src/client/core/questions.js 提问旁听 + 语音作答（事件流主路径 + 投影补充；只做模型提问，不碰工具审批；V1.5 起「念过没有」落持久账本）

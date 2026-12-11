@@ -156,13 +156,15 @@ async function request(path, options = {}) {
 /**
  * 请求转录润色。
  * @param text - 原始转录。
+ * @param context - 可选背景（V2.6 话头断点）。只进宿主润色的系统提示，
+ *   不混进用户原话，避免模型把断点当正文输出。
  * @returns `{ text, via, reason? }`。
  */
-export async function polish(text) {
+export async function polish(text, context = "") {
 	const response = await request("/polish", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ text }),
+		body: JSON.stringify(typeof context === "string" && context !== "" ? { text, context } : { text }),
 	});
 	return response.json();
 }

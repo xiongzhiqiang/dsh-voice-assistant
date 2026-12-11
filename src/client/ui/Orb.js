@@ -21,13 +21,13 @@
  */
 import * as React from "react";
 
-import { STATES } from "../core/constants.js";
+import { SILENCE_SUBMIT_MS, STATES } from "../core/constants.js";
 import { getController } from "../core/instance.js";
 import { h, useStore } from "./dom.js";
 import { positionStyle } from "./drag.js";
 import { useDrag } from "./useDrag.js";
 import { engineOptions } from "../core/asr-preference.js";
-import { FOLLOW_CONFIG, stopDurationOptions } from "../core/silence-preference.js";
+import { FOLLOW_CONFIG, formatSeconds, stopDurationOptions } from "../core/silence-preference.js";
 
 /** 长按判定时长（毫秒）。 */
 const LONG_PRESS_MS = 600;
@@ -869,6 +869,16 @@ function renderPanel(controller, snapshot, onClose) {
 				: "已关闭",
 		),
 		row("休眠", `${Math.round(controller.config.sleep.idleTimeoutMs / 1000)} 秒无语音（播报完也按这个计时）`),
+		// V2.6：播报期间开麦、可打断并记住话头。有断点时把"说继续能接上"
+		// 写在面板上，用户不必猜这个机制是否生效。
+		row(
+			"插话续说",
+			controller.config.turn?.barge === false
+				? "已关闭（播报时关麦）"
+				: controller.threadMemory?.has(controller.threadScope())
+					? "开启（有断点，说「继续」接上）"
+					: "开启（打断后说「继续」接上）",
+		),
 		// V2.4.8：工单确认闸。派单是有副作用的动作，所以识别出结果后先把
 		// 「任务 + 目标」念回成一张工单，等用户**语音**确认才真派。
 		// 当前有工单在等确认时，把它连倒计时一起显示在这里 —— 设置面板与
@@ -907,7 +917,8 @@ function renderPanel(controller, snapshot, onClose) {
 				? "已关闭（不播报审批 / 提问 / 汇报）"
 				: `已开启（审批 ${controller.config.interactions?.announceApprovals === false ? "关" : "开"}，提问 ${controller.config.interactions?.announceQuestions === false ? "关" : "开"}；只播报，不代答）`,
 		),
-		row("完成判据", `静音 ${Math.round((controller.stopSilenceMs ?? 3000) / 1000)} 秒提交（单击语音球可立即提交）`),		// 同一旋钮的用户层入口：切档即时生效、刷新保留，「跟随配置」退回宿主值。
+		row("完成判据", `静音 ${formatSeconds(controller.stopSilenceMs ?? SILENCE_SUBMIT_MS)} 秒提交（单击语音球可立即提交）`),
+		// 同一旋钮的用户层入口：切档即时生效、刷新保留，「跟随配置」退回宿主值。
 		h(StopDurationSection, { controller, snapshot }),
 		row("回声抑制", controller.config.turn?.echoGuard === false ? "已关闭" : "已开启"),
 		// 常驻会话在侧边栏的标注名。为什么不是"隐藏"：DSH 没有安全的隐藏

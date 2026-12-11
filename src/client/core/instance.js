@@ -199,6 +199,39 @@ export function setController(controller) {
 			/** 回声抑制状态：`suppressed` 大于 0 说明确实拦下了自说自话。 */
 			echo: () => controller.echoGuard?.inspect() ?? null,
 			/**
+			 * V2.6 文本级打断诊断面（名字避开既有的 `interrupt` 动作）。
+			 * `armRemainingMs` 大于 0 表示还在 500ms 武装延迟内。
+			 */
+			bargeInfo: () => ({
+				enabled: controller.bargeEnabled(),
+				status: controller.machine.get(),
+				wanted: controller.engine?.wanted ?? null,
+				armRemainingMs: Math.max(0, (controller.bargeArmUntil ?? 0) - Date.now()),
+				spokenChunks: (controller.spokenChunks ?? []).map((row) => row.text),
+				log: (controller.bargeLog ?? []).slice(),
+			}),
+			/** V2.6 话头快照：排障"说了继续却没接上"到底是没存还是没读。 */
+			threadInfo: () => ({
+				scope: controller.threadScope(),
+				snapshot: controller.threadMemory?.load(controller.threadScope()) ?? null,
+				resumeHint: controller.getSnapshot().resumeHint ?? "",
+			}),
+			/**
+			 * 测试缝：模拟"已经念到第 1 句"，不等待真实 TTS。
+			 * 只写播报光标，不改状态机 —— 打断判据仍走真实 `handleFinal`。
+			 */
+			seedSpokenChunk: (fullText, chunkText = fullText) => {
+				controller.currentSpeechFullText = String(fullText ?? "");
+				controller.spokenChunks = [];
+				controller.recordSpokenChunk(String(chunkText ?? ""), 0);
+				return controller.spokenChunks.map((row) => row.text);
+			},
+			/**
+			 * 测试缝：直接取一次续话提示（走真实 `takeResumeHint`，会消费快照）。
+			 * 用它把"快照存在"与"提示真的接进润色上下文"两段分开验证。
+			 */
+			resumeHintFor: (text) => controller.takeResumeHint(String(text ?? "")),
+			/**
 			 * dsh-ears 探测结论（排障"本地 Whisper 配了却不通"）。
 			 *
 			 * 为什么必须有这一条：`engine` 从 `ears` 掉到别的引擎时，

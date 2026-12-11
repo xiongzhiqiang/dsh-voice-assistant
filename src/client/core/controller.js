@@ -53,13 +53,14 @@ import {
 	WAKE_ACK_FALLBACK,
 	ECHO_GUARD_MS,
 	SILENCE_SUBMIT_MS,
+	BARGE_ARM_MS,
 } from "./constants.js";
 import { VoiceMachine } from "./machine.js";
 import { findWake } from "./wakeword.js";
 import { Speaker } from "./tts.js";
 import { VoiceSession } from "./session.js";
 import { TurnGate } from "./turn.js";
-import { EchoGuard } from "./echo.js";
+import { EchoGuard, detectEcho } from "./echo.js";
 import { QuestionBridge, matchAnswer, speakQuestion } from "./questions.js";
 import { playChime, unlockAudio } from "./chime.js";
 import { createPlaybackLedger, createSeqWatermark, withinCatchup } from "./ledger.js";
@@ -80,6 +81,7 @@ import { readPreference, writePreference, normalizePreference } from "./asr-pref
 import { readWakePreference, writeWakePreference } from "./wake-preference.js";
 import { readSilencePreference, writeSilencePreference } from "./silence-preference.js";
 import { listeningPolicy, applyListeningPolicy } from "./listen-policy.js";
+import { createThreadMemory, browserStorage, isResumeIntent, makeResumeHint } from "./thread-memory.js";
 import {
 	classifyOrderReply,
 	renderOrderSpeech,
@@ -100,6 +102,31 @@ const NOTICE_TTL_MS = 4200;
  * `lib/config.js` 里，这里只是"连配置都没有"时的最后一道防线。
  */
 const TASK_CONFIRM_WINDOW_FALLBACK_MS = 600000;
+
+/**
+ * 「无 turn 号兜底闸」的有效期（毫秒，5 秒）。
+ *
+ * 只在宿主**没给 turn 号**时才走这条退路（真机给号，走集合精确匹配；
+ * 主要给测试缝与老宿主兜底）。设时限的理由：那是一个**一次性布尔**，
+ * 它必须自己会过期 —— 否则一旦"被丢弃那一轮的 `turn/end` 始终没来"
+ * （例如 cancel 干脆掐掉了它），标记就会一直挂着，把用户**之后某一轮
+ * 正常回答**当成"被丢弃的那一轮"静默吞掉。静默吞回答是最坏的一类失败
+ * （话对上了、界面却没反应），所以宁可让它到点自废。
+ *
+ * ## 为什么是 5 秒（这个数不是拍的）
+ *
+ * 两个事件的**到达时间量级差得很远**，窗口取在两者之间：
+ *
+ *   - 被 cancel 的那一轮：`session.cancel()` 直接掐断 agent loop，
+ *     它的 `turn/end` 在**毫秒到一两秒**内到。
+ *   - 用户的**新一轮**：要先攒够静音（500ms）→ 润色（LLM，最长 8s）
+ *     → 路由（最长 10s）→ 才提交进会话 → agent 跑完才有 `turn/end`。
+ *     整条链路是**秒到十几秒**级。
+ *
+ * 所以 5 秒足以覆盖"被丢弃那轮的收尾"，又远短于"新一轮的回答落地"，
+ * 兜底闸不会跨到下一轮去误吞它。
+ */
+const DISCARD_FALLBACK_MS = 5000;
 
 /** 语音历史保留条数（HUD 只显示最近几条）。 */
 const HISTORY_LIMIT = 4;
@@ -210,6 +237,8 @@ export class VoiceController {
 			partial: "",
 			heard: "",
 			answer: "",
+			/** V2.6：续话时注入润色的断点提示（读一次即清）。 */
+			resumeHint: "",
 			notice: "",
 			noticeKind: "info",
 			history: [],
@@ -338,6 +367,81 @@ export class VoiceController {
 		 */
 		this.seqWatermark = createSeqWatermark();
 
+		// ── V2.6 阶段 1：文本级打断 + 话头快照 ──────────────────────────
+		//
+		// 没有 AEC（阶段 2 才做）：播报期间麦克风**保持开着**，回声靠
+		// `echoGuard` 的文本比对挡掉。用户真开口后先 `speaker.cancel()`，
+		// 再按"继续"意图把断点作为上下文交给润色环节重组续话。
+		this.threadMemory = createThreadMemory({ storage: browserStorage() });
+		/** 当前播报已开始念的分句（含 index），用于断点快照。 */
+		this.spokenChunks = [];
+		/** 当前播报的完整文本（`onStart` 给），比已念前缀长。 */
+		this.currentSpeechFullText = "";
+		/**
+		 * 自动打断的武装时刻：进入 speaking 后 BARGE_ARM_MS 内的转写
+		 * 视作上一段残留 / 外放余响，不触发打断。手动打断不受此限。
+		 */
+		this.bargeArmUntil = 0;
+		/**
+		 * 思考期打断的武装时刻（V2.6）。
+		 *
+		 * 与 `bargeArmUntil` 同理但**分开计时**：两者武装的时刻完全不同
+		 * （一个在进 speaking、一个在进 thinking），共用一个变量会让先到的
+		 * 那次把后到的窗口吃掉。刚切到 THINKING 时引擎里可能还残着用户
+		 * 提交那句话的尾部片段 —— 不挡的话，每次提交都会立刻被自己的尾巴
+		 * "打断"一次（表现：一句话刚说完，助手还没开口就被判打断）。
+		 */
+		this.thinkArmUntil = 0;
+		/** 打断诊断流水（最近 12 条），真机探针据此判定"到底打没打断"。 */
+		this.bargeLog = [];
+
+		// ── V2.6「丢弃代数」闸：被打断丢弃的那一轮，回答不许再念 ──────────
+		//
+		// ## 要挡的是什么（一个真缺陷，不是防御性冗余）
+		//
+		// 思考期打断的语义是「**丢弃该思考**」。客户端的动作是
+		// `cancelTurn()`：取消播报 + `session.cancel()`。但 cancel 只是
+		// 「叫停」，它**不保证宿主不再吐 `turn/end`** —— agent 那一轮可能
+		// 已经跑到了收尾，事件照样会顺着订阅流回来。
+		//
+		// 于是出现最坏的一种假象：用户明确说了"别想了，我说的是…"，
+		// 界面也显示"已停下，请讲"，**半秒后助手把被丢弃的答案念了出来**。
+		// 用户听到的是"它没听我的"。这不是延迟问题，是语义没落地。
+		//
+		// ## 为什么 `generation` 挡不住它（关键）
+		//
+		// `handleTurnEnd` 内部确有 `generation` 比对，但它取的是**进入函数时**
+		// 的代号，且比对点在 `AGENT_MESSAGE` / `patch` / `echoGuard.remember`
+		// **之后** —— 也就是说：状态已经被拨到 `SPEAKING`、回答已经写进界面、
+		// 回声也已登记，才发现"这轮过期了"。对"丢弃"这个语义来说太晚了；
+		// 反过来，若 `turn/end` 是在 cancel 之后**新到**的，它读到的 generation
+		// 是**当前值**，比对必然相等 —— 这道闸对它形同不存在。
+		//
+		// 所以需要一道**在动作前面**的闸：进来先问"这一轮是不是已被丢弃"，
+		// 是就直接返回、一个副作用都不做。
+		//
+		/** 最近一条 `turn/start` 的 turn 号（宿主事件里带的）。 */
+		this.currentTurn = null;
+		/** 已判定"被用户打断丢弃"的 turn 号（判中即一次性消费）。 */
+		this.discardedTurns = new Set();
+		/**
+		 * 无 turn 号时的兜底闸。
+		 *
+		 * 真机上 `turn/end` 带 turn 号，走集合精确匹配；但**测试缝**
+		 * （`__xfvDebug.turnEnd()`）传的是 `turn: null`，且若宿主某天
+		 * 不再下发 turn 号也得有退路 —— 那时用这个**一次性**布尔：
+		 * 丢弃发生后的**下一个**无号 `turn/end` 判为被丢弃那一轮。
+		 *
+		 * ⚠️ 它必须能被清掉。留着不清，用户的**新一轮正常回答**会被
+		 * 它吞掉（"问答对上了、界面却没反应"这类静默失败）。所以有两道
+		 * 保险：① 来了**带号**的 `turn/end`（那就不属于无号那一类，兜底
+		 * 到此结束）；② 下面那个 `discardPendingAt` 时限 —— 陈旧标记
+		 * 自己过期，不靠"下一次事件一定会来"这种假设。
+		 */
+		this.discardPending = false;
+		/** `discardPending` 的设立时刻，用于超时自废（配合 `DISCARD_FALLBACK_MS`）。 */
+		this.discardPendingAt = 0;
+
 		// ── 轮次门槛与回声抑制 ──────────────────────────────────────────
 		//
 		// 必须在 `engine` / `speaker` / `session` **之前**建好：它们注册的
@@ -374,9 +478,14 @@ export class VoiceController {
 		this.engine = this.createEngine();
 		this.speaker = new Speaker({
 			getConfig: () => this.config,
-			onChunk: (chunk) => {
+			onStart: (text) => {
+				this.currentSpeechFullText = String(text ?? "");
+				this.spokenChunks = [];
+			},
+			onChunk: (chunk, index) => {
 				// 播报中的当前句显示在 HUD 上，用户能对上"现在念到哪"。
 				this.patch({ partial: chunk });
+				this.recordSpokenChunk(chunk, index);
 			},
 		});
 
@@ -412,7 +521,7 @@ export class VoiceController {
 			config: this.config,
 			// 需求②：把会话 seq 水位也落持久化（刷新后不再靠时间戳猜历史）。
 			seqWatermark: this.seqWatermark,
-			onTurnStart: () => this.handleTurnStart(),
+			onTurnStart: (payload) => this.handleTurnStart(payload),
 			onTurnEnd: (payload) => this.handleTurnEnd(payload),
 			// 提问旁听**主路径**：原始事件流的 `tool/call`。
 			// 之所以从这里接而不是只订阅投影：投影对 legacy 模式恒空
@@ -1122,11 +1231,28 @@ export class VoiceController {
 	 * 迁移路径写了、换引擎路径漏了。
 	 * @returns `{ listen, wake }` 实际下发的策略（真机探针据此断言）。
 	 */
+	/**
+	 * 播报期间是否保持开麦、允许文本级打断（V2.6 阶段 1）。
+	 *
+	 * 默认开；只认显式 `false` 为关 —— 与 `echoGuard` 同款判据，
+	 * 避免"配置块缺失时 `x !== false` 静默成立"之外的另一种坑：
+	 * 老宿主下发的 config 没有这个字段时，功能应当可用而不是死掉。
+	 */
+	bargeEnabled() {
+		return this.config.turn?.barge !== false;
+	}
+
 	syncEngineListening() {
 		const policy = listeningPolicy({
 			status: this.machine.get(),
 			keepWakeWord: this.keepWakeWord,
-			steer: this.config.turn?.steerWhileThinking === true && this.config.agent?.steer !== false,
+			// ⚠️ 这里传 `thinkListeningEnabled()` 而不是内联判据：数组里若还
+			// 挂着 `agent.steer !== false`，`steer=false`（打断丢弃模式）时
+			// 思考期就不会开麦 —— 那就**永远听不到**要用来打断的那句话，
+			// 需求 3 的"思考打断"整条失效。开麦只由 steerWhileThinking 决定；
+			// `agent.steer` 决定的是"听到之后注入还是丢弃"（见 handleFinal）。
+			steer: this.thinkListeningEnabled(),
+			barge: this.bargeEnabled(),
 		});
 		applyListeningPolicy(this.engine, policy, { echoGuardPending: this.echoTimer !== null });
 		return policy;
@@ -1368,15 +1494,29 @@ export class VoiceController {
 			clearTimeout(this.idleTimer);
 			this.idleTimer = null;
 			this.patch({ partial: "", notice: "" });
-			// 思考中是否开麦是两难：
-			//   关麦 = 环境噪声不会误入（默认）；开麦 = 用户能当场纠偏
-			//   （"不对，是 D 盘"），agent 在下一个 step 边界吃进插话。
-			// 默认**关麦**：常驻 agent 跑一个长任务时，环境里任何人声/噪声
-			// 都会被当成"插话"注入正在跑的 turn，是自说自话的另一入口。
-			// 要插话纠偏就把 `turn.steerWhileThinking` 打开。
-			if (this.config.turn?.steerWhileThinking === true && this.config.agent?.steer !== false) {
-				// 这里不需要回声延迟：刚才是用户在说话，没有 TTS 余响。
+			// 思考期开麦与否（V2.6 全双工：默认**开**）。
+			//
+			// 历史：默认曾经是**关**，理由是"常驻 agent 跑长任务时，环境里
+			// 任何人声都会被当成插话注入正在跑的 turn，是自说自话的另一入口"。
+			// 那条顾虑仍然成立，但它的两个代价在 V2.6 被重新计算了：
+			//   1. 关麦时用户插话**完全没反应**，用户以为助手坏了（比噪声更常见）；
+			//   2. 误入的环境噪声由 `echo.js` 文本级回声比对 + `asr.speechGate`
+			//      语音有效性闸拦一道，剩下的最坏后果只是"重来一轮"。
+			// 所以默认改开，但仍留 `steerWhileThinking: false` 退回旧行为。
+			//
+			// 判据与 `syncEngineListening()` 同源（`thinkListeningEnabled()`），
+			// 不能在这里再写一份 —— 两处漂移会出"麦开了、分支没接"的静默丢弃。
+			if (this.thinkListeningEnabled()) {
+				// 这里不需要回声延迟：刚才是用户在说话，没有 TTS 余响；
+				// 且思考期没有播报，`armEchoGuard` 也不会被武装。
 				if (!this.engine.wanted) this.engine.start();
+				// 清掉上一代残留的识别缓冲，避免把 ACTIVE 期最后那半句
+				// 带进思考期、被当成打断（那会让用户"什么都没说就被打断"）。
+				this.engine.reset?.();
+				// 与播报期抢话同款的武装延迟：刚切到 THINKING 的一瞬，
+				// 引擎里可能还残着用户提交那句话的尾部片段。不挡的话，
+				// 每次提交都会立刻被自己的尾巴"打断"一次。
+				this.thinkArmUntil = Date.now() + BARGE_ARM_MS;
 			} else {
 				this.engine.stop();
 			}
@@ -1384,17 +1524,24 @@ export class VoiceController {
 		}
 
 		if (to === STATES.SPEAKING) {
-			this.engine.stop();
-			// 停止识别后丢掉攒下的片段：那是上一代识别器的残留，
-			// 留着会在下一轮被一起提交（表现为"你上次说的话又发了一遍"）。
+			// 无论开不开麦，攒下的旧片段都要丢：那是上一代识别器的残留，
+			// 留着会在下一轮被一起提交（"你上次说的话又发了一遍"）。
 			this.turnGate.reset();
-			// V2.4.8：进播报态会关麦 —— 麦关了就不可能再听到"确认"。
-			// 立刻作废工单并留一条流水，否则用户对着一个关麦的助手喊
-			// "确认"，什么也不会发生。
-			this.discardWorkOrder("dropped", "speaking");
-			// 需求变更：追加挂起同理 —— 麦克风要关了，那句"确认"永远等不到。
-			this.dropPendingAppend("speaking");
 			this.patch({ pending: "", pendingDueAt: null });
+			if (this.bargeEnabled()) {
+				// V2.6 阶段 1：播报期间保持开麦，用户能抢话。
+				// 回声靠 `echoGuard` 文本比对 + 500ms 武装延迟挡掉；
+				// 真正的安全 AEC 属于阶段 2。
+				if (!this.engine.wanted) this.engine.start();
+				this.engine.reset?.();
+				this.bargeArmUntil = Date.now() + BARGE_ARM_MS;
+				// 麦没关，工单/追加上的"确认"仍然听得到，不能再按旧理由作废。
+				return;
+			}
+			this.engine.stop();
+			// 关麦时用户不可能听到"确认"，旧逻辑照旧：立刻作废并留流水。
+			this.discardWorkOrder("dropped", "speaking");
+			this.dropPendingAppend("speaking");
 			return;
 		}
 		// 其他情况不额外处理（event 仅用于诊断时打印）。
@@ -1708,25 +1855,173 @@ export class VoiceController {
 			return;
 		}
 
-		if (
-			status === STATES.THINKING &&
-			this.config.turn?.steerWhileThinking === true &&
-			this.config.agent?.steer !== false
-		) {
-			// 插话纠偏：思考中说的话 steer 进当前 turn，agent 在下一个
-			// step 边界消费。不开新 turn —— 那会变成"排队等下一轮"。
-			// 默认**关闭**（`turn.steerWhileThinking=false`）且思考中不开麦：
-			// 开着的话环境里任何人声都会被注入正在跑的 turn。
+		// ── 思考期听到了话（V2.6 全双工）───────────────────────────────────
+		//
+		// 思考期开麦后有两种语义，由 `agent.steer` 决定（`turn.steerWhileThinking`
+		// 只管"开不开麦"，这一层才决定"听到了怎么处置"）：
+		//
+		//   - `steer === true`（默认）→ **插话纠偏**：把话 steer 进正在跑的 turn，
+		//     agent 在下一个 step 边界消费。**不**丢弃思考 —— 用户在给当前任务
+		//     补要求（"记得带上 hg38"），杀掉重来反而更差。
+		//   - `steer === false`      → **打断丢弃**：cancel 当前 turn、丢掉这一轮
+		//     思考，把新话当作**全新一轮**重新提交（需求：思考打断就丢弃该思考）。
+		//
+		// 两种语义的分界线是"这句话是在补充当前任务，还是换了个话题" —— 机器
+		// 判不准，所以交给配置。默认走 steer（更保守：不杀任务）。
+		if (status === STATES.THINKING && this.thinkListeningEnabled() && Date.now() >= this.thinkArmUntil) {
+			// 先剥唤醒词：思考期用户可能又喊了一次（"小凤，不对"）。
 			const hit = findWake(content, { ...this.wakeOptions(), inline: true });
-			const steerText = (hit.hit ? hit.rest : content).trim();
-			if (steerText === "") return;
-			this.patch({ partial: `插话：${steerText}` });
-			const accepted = await this.session.steer(steerText);
-			if (accepted) this.notice("已插话纠偏。", "info");
+			const fragment = (hit.hit ? hit.rest : content).trim();
+			if (fragment === "") return;
+
+			// 思考期同样要挡回声：工单朗读、唤醒应答都可能在这时被录回来
+			// （它们走 speakAside，不改变状态机，于是在 THINKING 态出声）。
+			const thinkEcho = detectEcho(fragment, this.echoGuard.spoken, { minLength: 2 });
+			if (thinkEcho.echo) {
+				warn("思考期丢弃回声", thinkEcho.matched);
+				this.patch({ partial: "" });
+				return;
+			}
+
+			if (this.steerEnabled()) {
+				this.patch({ partial: `插话：${fragment}` });
+				const accepted = await this.session.steer(fragment);
+				if (accepted) this.notice("已插话纠偏。", "info");
+				return;
+			}
+
+			// 打断丢弃：与播报期抢话同一套动作（cancel → 换代 → 迁 ACTIVE → 攒新话），
+			// 只是这里还多一步"丢掉这一轮思考"。
+			this.bargeLog.push({ at: Date.now(), from: "thinking", text: fragment.slice(0, 60) });
+			if (this.bargeLog.length > 12) this.bargeLog.shift();
+			// 先**作废**再 cancel：作废是"这一轮不许再播报"这个事实，
+			// 必须在 cancel 之前立下 —— cancel 会让状态迁移，等它回来再标记
+			// 就晚了一步（那一轮的 `turn/end` 可能已在同一 tick 里排队）。
+			// 没有这步，"丢弃该思考"只做到了"停"，没做到"丢"。
+			this.discardCurrentTurn();
+			await this.cancelTurn();
+			// cancelTurn 已 cancel 播报 + 会话语义取消；它内部按状态发 ERROR
+			// （`THINKING + ERROR → ACTIVE`）。这里显式再发一次 INTERRUPT 是
+			// 幂等的（已在 ACTIVE 时不产生迁移），但**语义更准**：流水里能
+			// 分清这是"用户打断"而不是"这轮出错了"。
+			this.machine.send(EVENTS.INTERRUPT);
+			this.pushFragment(fragment);
+			this.notice("已停下，请讲。", "info");
 			return;
 		}
-		// speaking 期间到达的最终结果一律丢弃：那是上一代识别器的残留，
+		if (
+			status === STATES.SPEAKING &&
+			this.bargeEnabled() &&
+			Date.now() >= this.bargeArmUntil
+		) {
+			// V2.6 阶段 1：播报中听到了**非回声**的完整片段 —— 用户要插话。
+			// 通用回声闸的 4 字下限在播报态太松：TTS 分句里"我在""好的"
+			// 这类 2–3 字短句被录回去足以把自己的播报打断。这里对播报态
+			// 单独收紧到 2 字（并丢弃单字片段），是"无 AEC 阶段"的代价。
+			const tightEcho = detectEcho(content, this.echoGuard.spoken, { minLength: 2 });
+			if (tightEcho.echo) {
+				warn("播报期丢弃短回声", tightEcho.matched);
+				this.patch({ partial: "" });
+				return;
+			}
+			// 顺序要紧：先抓断点（此时 `spokenChunks` 还在），再 cancel，
+			// 再发 INTERRUPT 迁到 ACTIVE，最后把这句话攒进新一轮。
+			const hit = findWake(content, { ...this.wakeOptions(), inline: true });
+			const fragment = (hit.hit ? hit.rest : content).trim();
+			if (fragment.length < 2) return;
+			this.captureThread(fragment);
+			this.bargeLog.push({ at: Date.now(), from: "asr", text: fragment.slice(0, 60) });
+			if (this.bargeLog.length > 12) this.bargeLog.shift();
+			this.speaker.cancel();
+			this.machine.send(EVENTS.INTERRUPT);
+			// cancel 会让在途的 handleTurnEnd 因 generation 失配而自废，
+			// 状态已是 ACTIVE，这句话按正常一轮走静音提交。
+			this.pushFragment(fragment);
+			this.notice("已停下，请讲。", "info");
+			return;
+		}
+		// speaking 期间的非打断结果一律丢弃：那是上一代识别器的残留，
 		// 处理它会造成重复提交。（sleeping 已在上面单独处理唤醒词。）
+	}
+
+	/**
+	 * 思考期是否开麦听（`turn.steerWhileThinking`，V2.6 默认开）。
+	 *
+	 * 判据与 `listen-policy.js` 的 `steer` 入参**必须同源**：那边控制"引擎开不开"，
+	 * 这边控制"听到了接到哪条分支"。两处写不一致就会出现最糟的组合 ——
+	 * 麦开了、分支没接，于是思考期听到的话被静默丢弃（用户以为助手聋了）。
+	 *
+	 * @returns 是否在思考期听。
+	 */
+	thinkListeningEnabled() {
+		return this.config.turn?.steerWhileThinking === true;
+	}
+
+	/**
+	 * 思考期听到的话走哪种语义（`agent.steer`，默认 true）。
+	 *
+	 * `true` = 插话注入当前 turn（不丢弃）；`false` = 打断并丢弃思考、重新提交。
+	 * 与 `lib/config.js` 的 `agent.steer`、`routing` 的 steer 下发同源。
+	 *
+	 * @returns 是否走插话纠偏。
+	 */
+	steerEnabled() {
+		return this.config.agent?.steer !== false;
+	}
+
+	/** 当前会话 id（断点按它分桶，切会话不串台）。 */
+	threadScope() {
+		return this.session?.sessionId ?? this.config.agent?.sessionId ?? "default";
+	}
+
+	/**
+	 * 记下播报已经**开始念**的分句。
+	 * @param chunk - 分句文本。
+	 * @param index - 从 0 起的分句序号。
+	 */
+	recordSpokenChunk(chunk, index) {
+		const text = String(chunk ?? "");
+		const at = Date.now();
+		if (!Number.isFinite(index) || index === 0 || this.spokenChunks.length === 0) {
+			this.spokenChunks = [{ text, index: 0, at }];
+			return;
+		}
+		if (index < this.spokenChunks.length) return; // 重复回调，幂等。
+		this.spokenChunks.push({ text, index, at });
+	}
+
+	/**
+	 * 抓一份话头快照（只在确有已念内容时写盘）。
+	 * @param userText - 打断用户的话（仅用于诊断，不进快照正文）。
+	 * @returns 是否写入成功。
+	 */
+	captureThread(userText = "") {
+		const spokenText = this.spokenChunks.map((row) => row.text).join("");
+		const ok = this.threadMemory.capture({
+			sessionId: this.threadScope(),
+			answer: this.currentSpeechFullText,
+			spokenText,
+			cutText: this.spokenChunks.at(-1)?.text ?? "",
+			cutChunkIndex: this.spokenChunks.at(-1)?.index ?? -1,
+			at: Date.now(),
+		});
+		if (ok) {
+			log(`话头已存（${spokenText.length} 字，打断句：${String(userText).slice(0, 12)}）`);
+		}
+		return ok;
+	}
+
+	/**
+	 * 取并消费续话提示：只有"继续/接着说"这类短句才吃断点。
+	 * @param text - 用户这一轮发言。
+	 * @returns 提示文本；没有断点或不是续话意图时返回空串。
+	 */
+	takeResumeHint(text) {
+		if (!isResumeIntent(text)) return "";
+		const thread = this.threadMemory.consume(this.threadScope());
+		if (thread === null) return "";
+		this.patch({ resumeHint: makeResumeHint(thread, text) });
+		return this.snapshot.resumeHint;
 	}
 
 	/**
@@ -1770,6 +2065,14 @@ export class VoiceController {
 		if (text === "") return;
 		// 状态已不是"正在听"（用户打断了、休眠了、或这轮已被提交）就别再发了。
 		if (this.machine.get() !== STATES.ACTIVE) return;
+		// V2.6 阶段 1：续话意图优先于其它闸。快照消费一次就没了，
+		// 同一句"继续"不会在下一轮反复注入旧上下文。放在工单/结果确认之前，
+		// 因为用户说"继续"时指的就是助手刚被打断的那句话。
+		const resumeHint = this.takeResumeHint(text);
+		if (resumeHint !== "") {
+			await this.runCommand(text, { resumeHint });
+			return;
+		}
 		if (payload?.reason !== "silence") {
 			log(`本轮提交（${payload?.reason}，${text.length} 字）`);
 		}
@@ -1999,8 +2302,9 @@ export class VoiceController {
 	/**
 	 * 执行一条指令：润色 → 写入会话。
 	 * @param raw - 原始转录文本。
+	 * @param options - `{ resumeHint }`：续话背景，只进润色上下文，不改用户原话。
 	 */
-	async runCommand(raw) {
+	async runCommand(raw, options = {}) {
 		const generation = this.generation;
 		this.patch({ heard: raw, partial: raw, error: "" });
 
@@ -2022,7 +2326,7 @@ export class VoiceController {
 		let via = "off";
 		if (this.config.polish.enabled) {
 			try {
-				const result = await polish(raw);
+				const result = await polish(raw, typeof options.resumeHint === "string" ? options.resumeHint : "");
 				if (generation !== this.generation) return;
 				if (typeof result?.text === "string" && result.text.trim() !== "") {
 					text = result.text.trim();
@@ -3741,8 +4045,33 @@ export class VoiceController {
 
 	/** ── 会话事件 ─────────────────────────────────────────────────── */
 
-	/** turn 开始：确保处于"思考中"（含用户手打触发的 turn）。 */
-	handleTurnStart() {
+	/**
+	 * turn 开始：确保处于"思考中"（含用户手打触发的 turn）。
+	 *
+	 * 同时**记下 turn 号**（V2.6 丢弃闸需要它）。宿主事件里带 turn 号
+	 * （`session.js` 的 `onTurnStart({ turn })`），这里必须接住 —— 早年
+	 * 这个回调把 payload **整个丢掉**（`onTurnStart: () => …`），于是
+	 * 控制器根本不知道当前是第几轮，只能靠"最近一次出错"之类的时间戳
+	 * 去猜轮次归属。判据要精确（只丢被丢弃那一轮），就必须把号传到这里。
+	 *
+	 * @param payload - `{ turn }`，可能为空（测试缝 / 老宿主）。
+	 */
+	handleTurnStart(payload) {
+		const turn = payload?.turn;
+		if (turn !== null && turn !== undefined) {
+			this.currentTurn = turn;
+		}
+		// ⚠️ 这里**绝不能**清 `discardPending`，也不能删 `discardedTurns` 里的号。
+		//
+		// 看起来顺手：新一轮开始了、旧的当然过期了。但真机上被丢弃那一轮的
+		// `turn/end` 往往**比新一轮的 `turn/start` 稍晚**到达（两人赛跑）。
+		// 若在这里就把标记清掉，赛道就是：
+		//   用户打断 → 标记丢弃 N → 用户新话提交 → `turn/start` N+1（清标记）
+		//   → N 的 `turn/end` 才到（标记没了）→ **把被丢弃的答案念了出来**。
+		// 也就是说，"顺手清理"恰好把这道闸拆在它最该生效的那一刻。
+		//
+		// 标记的唯一合法清除点是 `handleTurnEnd` 判中并消费它（见那里）——
+		// 由"被丢弃那一轮真的收尾了"这个事实来清，而不是由"新一轮开始"来猜。
 		const status = this.machine.get();
 		if (status === STATES.ACTIVE || status === STATES.STANDBY || status === STATES.SLEEPING) {
 			this.patch({ answer: "" });
@@ -3800,6 +4129,40 @@ export class VoiceController {
 		const text = typeof payload?.text === "string" ? payload.text.trim() : "";
 		// 用户已停用语音时不要突然开口 —— 会话仍在订阅，事件照样会到。
 		if (this.machine.get() === STATES.OFF) return;
+
+		// ── 丢弃代数闸（V2.6，必须在**任何副作用之前**）────────────────
+		//
+		// 思考期被打断 = "丢弃该思考"：`cancelTurn()` 叫停了会话，但宿主
+		// 那一轮可能照样吐 `turn/end` 回来。若放进下面的主路径，用户会听到
+		// **被自己明确丢弃的那个答案**被念出来 —— 界面还写着"已停下，请讲"。
+		// 所以这道闸放在最前面：判中就直接返回，一个副作用都不做
+		// （不 patch、不播报、不 `echoGuard.remember`、不推进状态机）。
+		//
+		// 精确匹配靠 `turn` 号（宿主事件自带）；无号时退回一次性布尔。
+		// 两者**互斥**：有号走集合（精确），无号才看兜底布尔 —— 不让宽松的
+		// 兜底在"有号"的场合也有机会生效，那会误吞下一轮的正常回答。
+		// （判据的完整推理见构造函数里 `discardedTurns` 的注释）
+		const turnId = payload?.turn;
+		const hasTurnId = turnId !== null && turnId !== undefined;
+		if (hasTurnId) {
+			// 带号事件一到，无号兜底闸就失去意义（它不是给带号事件用的）。
+			// 顺手清掉，避免它悬着去误吞后续的无号事件。
+			this.discardPending = false;
+			if (this.discardedTurns.has(turnId)) {
+				this.discardedTurns.delete(turnId);
+				log(`丢弃被中断那一轮的回答（turn ${turnId}，${text.length} 字）`);
+				return;
+			}
+		} else if (this.discardPending) {
+			this.discardPending = false;
+			// 陈旧标记（超期）不认账：那时它多半不属于这一轮了，
+			// 认下来会静默吞掉用户当前这句正常的回答。
+			if (Date.now() - this.discardPendingAt <= DISCARD_FALLBACK_MS) {
+				log(`丢弃被中断那一轮的回答（无 turn 号兜底，${text.length} 字）`);
+				return;
+			}
+			log("丢弃标记已超期，按正常回答处理");
+		}
 
 		const reason = payload?.reason;
 		const kind = reason !== null && typeof reason === "object" ? String(reason.kind ?? "") : "";
@@ -3890,7 +4253,13 @@ export class VoiceController {
 	 */
 	interrupt() {
 		this.speaker.cancel();
-		if (this.machine.get() === STATES.SPEAKING) this.machine.send(EVENTS.WAKE);
+		if (this.machine.get() !== STATES.SPEAKING) return;
+		// V2.6：手动打断同样留话头，之后说"继续"能接上。
+		// 事件用 INTERRUPT 而不是 WAKE，流水里能区分"用户抢话"与"点了唤醒球"。
+		this.captureThread("手动打断");
+		this.bargeLog.push({ at: Date.now(), from: "manual", text: "手动打断" });
+		if (this.bargeLog.length > 12) this.bargeLog.shift();
+		this.machine.send(EVENTS.INTERRUPT);
 	}
 
 	/** 停止当前 turn（在会话里点"停止"）。 */
@@ -3898,6 +4267,37 @@ export class VoiceController {
 		this.speaker.cancel();
 		await this.session.cancel();
 		if (this.machine.get() === STATES.THINKING) this.machine.send(EVENTS.ERROR);
+	}
+
+	/**
+	 * 标记"当前这一轮被丢弃"，让它的 `turn/end` 不再播报（V2.6）。
+	 *
+	 * 与 `cancelTurn()` **分开**：`cancelTurn()` 是"停下"这个动作，
+	 * 本方法是"这一轮作废"这个事实。手动点"停止"（`cancelTurn` 的其它
+	 * 可能调用方）不一定想让回答作废，而**思考期被用户打断**必然要作废
+	 * —— 所以只在那里显式调用，不把作废塞进 `cancelTurn` 里连带生效。
+	 *
+	 * @returns 是否记下了有效的作废标记。
+	 */
+	discardCurrentTurn() {
+		if (this.currentTurn !== null && this.currentTurn !== undefined) {
+			this.discardedTurns.add(this.currentTurn);
+			// 只留最近几条：正常情形下每条在 `handleTurnEnd` 里被消费即删；
+			// 留下的是"始终没等到 `turn/end`"的少数。留个上界，避免长期运行
+			// （长会话、连续多次插话）把集合撑大。`Set` 保持插入顺序，
+			// 超限就从最老的开始丢 —— 最老的那一条本来也早就超期了。
+			while (this.discardedTurns.size > 4) {
+				const oldest = this.discardedTurns.values().next().value;
+				this.discardedTurns.delete(oldest);
+			}
+		}
+		// 兜底闸**两条路径都要设**：即使有 turn 号，也留一份无号退路 ——
+		// 被丢弃那一轮的 `turn/end` 有可能恰好**不带号**（老宿主、或历史
+		// 回放形态），那时集合匹配不上，只能靠它。带号且命中集合时优先走
+		// 集合（精确）；两者互斥，无号分支只在 `!hasTurnId` 时评估。
+		this.discardPending = true;
+		this.discardPendingAt = Date.now();
+		return this.currentTurn !== null && this.currentTurn !== undefined;
 	}
 
 	/**

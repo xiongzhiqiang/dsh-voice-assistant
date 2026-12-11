@@ -89,16 +89,21 @@ function loadVoices(timeoutMs = 1200) {
 /** 播报器。 */
 export class Speaker {
 	/**
-	 * @param options - `{ getConfig: () => config, onChunk?: (text) => void }`。
+	 * @param options - `{ getConfig, onStart?, onChunk? }`。
+	 *   `onStart(cleanedText)` 在分句前给一次完整文本（话头快照要记"完整回答"）；
+	 *   `onChunk(chunk, index)` 在每句**开始念之前**给一次，index 从 0 起。
 	 */
 	constructor(options) {
 		this.getConfig = options.getConfig;
+		this.onStart = options.onStart ?? (() => {});
 		this.onChunk = options.onChunk ?? (() => {});
 		/** 当前代：每次 cancel 递增，用来让在途的异步链自废。 */
 		this.generation = 0;
 		/** 正在播放的 HTMLAudioElement（http 引擎用）。 */
 		this.audio = null;
 		this.speaking = false;
+		/** 当前播到第几句（onChunk 的 index，从 0 起）。 */
+		this.chunkCursor = 0;
 	}
 
 	/** 立刻停止播报（幂等）。 */
@@ -138,6 +143,9 @@ export class Speaker {
 		const chunks = splitForSpeech(cleaned, SPEECH_CHUNK_MAX);
 		if (chunks.length === 0) return { spoken: false, reason: "empty" };
 
+		// 光标在 cancel 之后归零：每次 speak 都是一条新的话头。
+		this.chunkCursor = 0;
+		this.onStart(cleaned);
 		this.speaking = true;
 		try {
 			if (config.tts.engine === "http" && config.tts.httpReady) {
@@ -172,7 +180,8 @@ export class Speaker {
 
 		for (const chunk of chunks) {
 			if (generation !== this.generation) return;
-			this.onChunk(chunk);
+			this.onChunk(chunk, this.chunkCursor);
+			this.chunkCursor += 1;
 			await new Promise((resolve) => {
 				const utterance = new globalThis.SpeechSynthesisUtterance(chunk);
 				utterance.lang = config.language;
@@ -212,7 +221,8 @@ export class Speaker {
 	async speakViaHttp(chunks, config, generation) {
 		for (const chunk of chunks) {
 			if (generation !== this.generation) return;
-			this.onChunk(chunk);
+			this.onChunk(chunk, this.chunkCursor);
+			this.chunkCursor += 1;
 			const { blob } = await synthesize(chunk);
 			if (generation !== this.generation) return;
 			const url = URL.createObjectURL(blob);

@@ -27,20 +27,24 @@
 /**
  * 按状态算出监听策略。状态名用字符串字面量，避免和 `machine.js` 互相 import。
  *
- * @param options - `{ status, keepWakeWord, steer }`。
- *   `steer` = 思考中也开麦（`turn.steerWhileThinking`），默认关。
+ * @param options - `{ status, keepWakeWord, steer, barge }`。
+ *   `steer` = 思考中也开麦（`turn.steerWhileThinking`，V2.6 默认**开**）；
+ *   `barge` = 播报中也开麦（`turn.barge`，V2.6），默认关 —— 开启后
+ *   用户能在助手说话时抢话，回声由 `echoGuard` 文本级挡掉（阶段 1 无 AEC）。
  * @returns `{ listen, wake }`：是否开麦、是否用唤醒短档。
  */
 export function listeningPolicy(options = {}) {
 	const status = String(options.status ?? "off");
 	const steer = options.steer === true;
-	// 待机/休眠：只等唤醒词 → 短档；active：整句指令 → 常规档。
+	const barge = options.barge === true;
+	// 待机/休眠：只等唤醒词 → 短档；active / speaking：整句指令 → 常规档。
 	// thinking 只在开了插话纠偏时开麦，此时用户说的是整句 → 常规档。
 	const listen =
 		status === "standby" ||
 		status === "active" ||
 		(status === "sleeping" && options.keepWakeWord !== false) ||
-		(status === "thinking" && steer);
+		(status === "thinking" && steer) ||
+		(status === "speaking" && barge);
 	const wake = status === "standby" || status === "sleeping";
 	return { listen, wake };
 }
