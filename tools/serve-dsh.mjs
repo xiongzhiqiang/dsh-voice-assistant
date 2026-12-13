@@ -50,6 +50,34 @@ for (const key of Object.keys(env)) {
 	if (/^https?_proxy$/i.test(key) && key !== key.toUpperCase()) delete env[key];
 }
 
+/**
+ * 端口占用预检 —— **必须在 spawn 之前**。
+ *
+ * ⚠️ 为什么这条不能省（真机踩过，比"慢"严重得多）：`probe()` 只看"3080 有没有人应答"，
+ * **分辨不出应答者是不是我起的这个子进程**。于是起第二个实例时：
+ * 子进程因 `EADDRINUSE` 起不来 → `probe()` 探到的却是**已在跑的那个实例**、返回 401
+ * → 被当成"我自己就绪了" → `publish()` 把状态文件**覆盖成我这个死进程的 pid + 空
+ * token**（`readToken()` 读的是本脚本刚 `w` 掉的、空的新日志）。
+ * 结果：盘上留着一份**冒充当前值的过期状态**，浏览器类脚本照读 → 拿到死 pid/空 token。
+ * 与铁律 16 同族且更隐蔽：那里是"超时误判"，这里是**"探测到别人应答"误判**。
+ * 守则不变 —— **任何"探测→发布"分支都要问：我发布的是不是我自己的状态？**
+ *
+ * 所以：**端口已有人监听就直接退出，且一个字节都不碰状态文件**（保留现有实例的真状态）。
+ * 注意 `probe` 是函数声明（有提升），故可在此处先于其定义调用。
+ */
+const occupied = await probe();
+if (occupied !== null) {
+	console.error(`3080 端口已被占用（应答 ${occupied}）—— 已有实例在跑，本次不启动、不改状态文件。`);
+	try {
+		const current = JSON.parse(readFileSync(STATE, "utf8"));
+		console.error(`现有实例 pid ${current.pid}，URL：${current.url || "(状态文件里没有 URL)"}`);
+		console.error("要换成新的，先停掉旧实例（按后台任务 id 停，并确认 3080 无监听）再跑本脚本。");
+	} catch {
+		console.error(`（状态文件 ${STATE} 读不到或不是合法 JSON。）`);
+	}
+	process.exit(2);
+}
+
 const out = openSync(LOG, "w");
 const err = openSync(ERR, "w");
 console.log("启动 DSH（常驻模式）…");

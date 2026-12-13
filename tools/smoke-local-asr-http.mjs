@@ -60,7 +60,14 @@ result.health = {
 	problems: health.routing?.problems ?? [],
 	asrLocal: health.asrLocal,
 };
-if (health.version !== "2.1.0") throw new Error(`unexpected version: ${health.version}`);
+// ⚠️ **别把版本号写死**：这里曾钉 `"2.1.0"`，V2.2 之后每次 bump 都会让本脚本
+// 在**第一行断言**就抛错 —— 而它不在 `npm run verify` 里，于是**静默腐烂**到
+// V2.7 才被发现（症状完全像"ASR 挂了"，实际只是期望值过期）。
+// 按本项目其余 HTTP 冒烟的既有惯例：读 `package.json` 再比。
+const pkg = JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8"));
+if (health.version !== pkg.version) {
+	throw new Error(`health 版本与 package.json 不一致: health=${health.version} package=${pkg.version}`);
+}
 if ((health.routing?.problems ?? []).length > 0) throw new Error(`routing problems: ${JSON.stringify(health.routing.problems)}`);
 
 const status = await get("/asr/status");
