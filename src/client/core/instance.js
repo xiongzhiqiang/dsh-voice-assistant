@@ -13,6 +13,7 @@
  */
 
 import { asrStatus, tasks as fetchTasks } from "./runtime.js";
+import { bargeMinChars } from "./barge-policy.js";
 
 /** 当前控制器。 */
 let current = null;
@@ -209,6 +210,21 @@ export function setController(controller) {
 				armRemainingMs: Math.max(0, (controller.bargeArmUntil ?? 0) - Date.now()),
 				spokenChunks: (controller.spokenChunks ?? []).map((row) => row.text),
 				log: (controller.bargeLog ?? []).slice(),
+				/**
+				 * V2.7（需求：容易被环境打断）诊断字段。
+				 *
+				 * `minChars` 是**生效**的打断字数下限（配置值或内置默认 4）。
+				 * 必须摊开：门槛是这次修缺陷的核心旋钮，而"配了没生效"
+				 * 在本项目是有前科的（`readConfig()` 白名单漏挂 → 参数静默
+				 * 失效，判据 `!== false` 还碰巧成立）。
+				 *
+				 * `rejected` 是**被门槛挡下**的片段流水（最近 12 条）。
+				 * 它与上面的 `log`（真的打断了）回答的是**相反**的问题，
+				 * 合并会让"环境噪声频繁打断"与"真插话被挡住"两种相反故障
+				 * 看起来一模一样 —— 而"被挡"在界面上完全不可观测。
+				 */
+				minChars: bargeMinChars(controller.config),
+				rejected: (controller.bargeRejectedLog ?? []).slice(),
 			}),
 			/** V2.6 话头快照：排障"说了继续却没接上"到底是没存还是没读。 */
 			threadInfo: () => ({
@@ -433,6 +449,32 @@ export function setController(controller) {
 				confirmWindowMs: controller.config?.tasks?.confirmWindowMs ?? null,
 				/** 是否正在念旁白（追问本身走 `speakAside`，不关麦）。 */
 				asideSpeaking: controller.asideSpeaking === true,
+			}),
+			/**
+			 * V2.7 本地规则库诊断面（真机断言"常用话到底有没有被本地接住"）。
+			 *
+			 * ## 为什么必须有
+			 *
+			 * 规则库命中时**完全不发网络请求**，而界面上看到的回复与
+			 * "模型答的"长得一模一样。没有这条面，两件事都无从判断：
+			 *   - 正向：那句「你好」是不是真的走了本地（而不是侥幸被模型答了）；
+			 *   - 反向：**某句真指令是不是被规则库吞了**（最坏失败 ——
+			 *     用户说了「你好，帮我查一下任务 7」，若判据退化成了子串包含，
+			 *     它会被当问候回掉，用户真正的指令凭空消失，界面却看着正常）。
+			 *
+			 * `configured` 与 `workOrder()` / `tasks()` 同坑同解：`enabled`
+			 * 的判据是 `!== false`，配置整块缺失时**也成立** → 假绿；
+			 * 而用户显式设的 `enabled: false`（排查"是不是规则库吞了话"时
+			 * 唯一的逃生口）若因白名单漏挂而失效，排查路径就被堵死了。
+			 *
+			 * ⚠️ 名字避开 `ask` / `feed` / `submit` / `wake` 这些**动作钩子**
+			 * （见 `wakeInfo` 的长注释：曾因重名让 6 个脚本静默失效）。
+			 */
+			smallTalkInfo: () => ({
+				enabled: controller.smallTalkEnabled(),
+				configured: controller.config?.smallTalk !== undefined && controller.config?.smallTalk !== null,
+				/** 命中流水（最近 12 条）：`id` / `matched` / `text`。 */
+				log: (controller.smallTalkLog ?? []).slice(),
 			}),
 			/**
 			 * V2.5 任务进度**现查**（需求 2 的排障入口）。

@@ -32,7 +32,7 @@ const FALLBACK = {
 	memory: { global: false, active: false },
 	// 轮次门槛：宿主缺失时也必须有一份可用默认值，否则客户端会以
 	// `undefined` 建 `TurnGate`（退化成内置默认，但界面显示会缺字段）。
-	turn: { silenceMs: 3000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false },
+	turn: { silenceMs: 3000, maxTurnMs: 300000, echoGuard: true, steerWhileThinking: false, bargeMinChars: 4 },
 	/**
 	 * V2.4.8 工单确认闸。默认与 `lib/config.js` 的 `normalizeConfig()` 对齐
 	 * （`enabled: true` / 20s / 60 字），宿主缺失时也应该先确认再派单 ——
@@ -45,6 +45,11 @@ const FALLBACK = {
 	 * 少了它任务会永远停在"专家跑完"这个中间态上。
 	 */
 	tasks: { announce: true, confirmWindowMs: 600000 },
+	/**
+	 * V2.7 本地规则库（常用闲聊 / 基础控制的免 LLM 应答）。
+	 * 宿主缺失时**保持开着** —— 它不依赖宿主，纯本地判定，没有理由关。
+	 */
+	smallTalk: { enabled: true },
 	ui: { position: "bottom-right", accent: "#2f6bff", showTranscript: true },
 	capabilities: { polishAvailable: false, asrHttpReady: false, ttsHttpReady: false, agentAvailable: false },
 };
@@ -110,6 +115,17 @@ export function readConfig() {
 			 * 专堵这条假绿。
 			 */
 			tasks: { ...base.tasks, ...(injected.tasks ?? {}) },
+			/**
+			 * V2.7 本地规则库。
+			 *
+			 * ⚠️ 与 `confirm` / `tasks` 同一条纪律：**每加一个顶层配置块都要在
+			 * 这里挂一行**。漏挂时 `config.smallTalk` 是 `undefined`，而
+			 * `smallTalkEnabled()` 的判据是 `!== false` —— `undefined !== false`
+			 * **成立**，于是"功能开着"碰巧是对的、看起来一切正常，但用户
+			 * 显式设的 `enabled: false`（排查"是不是规则库吞了话"时唯一的
+			 * 逃生口）**静默失效**，那条排查路径就被堵死了。
+			 */
+			smallTalk: { ...base.smallTalk, ...(injected.smallTalk ?? {}) },
 			ui: { ...base.ui, ...(injected.ui ?? {}) },
 			capabilities: { ...base.capabilities, ...(injected.capabilities ?? {}) },
 		},

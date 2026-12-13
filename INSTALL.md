@@ -259,6 +259,18 @@ persona / skills / label / description）需重启 DSH** —— 已建 agent 的
   `turn.barge` 默认 true）。思考期被打断时，若 `agent.steer: true` 你这句话会被**注入**
   正在跑的 turn（纠偏）；若为 `false` 则**丢弃当前那轮思考**、把你这句话当新一轮重新提交。
   播报期被打断时会立刻停下并记住话头，之后说「继续」可以接上。环境回声明显时把这两个开关设 false 退回半双工。
+- **助手还是被打断 / 喊停它不停？** V2.7 加了一道「打断资格」门槛（`turn.bargeMinChars`，默认 4）：
+  一个片段去标点后**不足 4 字**不够格打断，专门挡环境里的旁人短促人声与识别噪声幻觉
+  （实测是「嗯。」「我。」「对。」这类）。想更迟钝就调大（如 6–8，夹取上限 20）；
+  调回 2 等于退回被环境打穿的状态。**「停」「等一下」「别说了」这类叫停词是豁免的**
+  —— 它们短但意思明确，照旧能打断。⚠️ 这道判据是**纯文本**的，挡不住"旁人正在说一句
+  完整的话"（那需要声学回声消除或说话人分离）；那种情况请把 `turn.barge` /
+  `turn.steerWhileThinking` 设 false 退回半双工。
+- **说「你好」为什么答得特别快？** V2.7 加了本地规则库（`smallTalk.enabled`，默认开）：
+  问候/道谢/告别/身份/能力/在否/休眠/停止 这八类常用话在**本地**接住，**完全不走模型**，
+  零等待。想让它一律走模型（比如想观察润色与路由效果）就把 `smallTalk.enabled` 设为 `false`。
+  注意：「你好，帮我查一下任务 7」这种**带真指令**的话不会被规则库吞掉（判据是整串恰好命中，
+  不做子串包含）。
 - **什么时候会让我「确认」一下？** 只有**要派活给专家**时。助手会先念一张工单
   （"我理解的任务是：…，准备交给XX。确认吗？"），你说「确认」才派；说「算了」
   就作废；**20 秒**不答自动作废。问它自己就能答的问题、闲聊、管理系统指令
@@ -405,9 +417,18 @@ asr:
   local:
     enabled: true
     whisperModel: small # tiny / base / small / medium / large / turbo
-    sensevoicePrecision: int8
+    sensevoicePrecision: fp32   # V2.7 默认档：fp32(全精度,894MB) / int8(量化,228MB)
     whisperLanguage: zh # 短片段自动语言检测必错，钉死中文
 ```
+
+**V2.7 起 `sensevoicePrecision` 默认为 `fp32`**（更准，代价已实测）：
+权重 894MB / int8 228MB = 3.9×；冷启动 1.4s→**2.8s**、单段推理 62ms→**135ms**、
+识别子进程常驻内存 365MB→**1020MB**。因 ASR worker 是**长驻子进程**，冷启动只在
+第一次识别时付一次，之后每段只多约 73ms；主要代价是常驻内存。
+**内存紧张或发现识别变慢就把这一行改回 `int8`**，无需改代码。
+模型需在 `node tools/setup-asr.mjs` 时一并下载（fp32 是清单里的独立资产）。
+自己量一遍：`node tools/bench-sensevoice-precision.mjs`（两个都跑并对比；
+**量内存务必**加 `--model=fp32` 分两次进程跑，同进程里先后建两个 recognizer 会互相污染 RSS）。
 
 - 模型检查：`GET /plugins/dsh-voice-assistant/api/asr/status`——两项 `available` 都应为 true；
   `reason` 会明说 `missing` / `size:*` / `sha256-mismatch` / `native-runtime-missing`。

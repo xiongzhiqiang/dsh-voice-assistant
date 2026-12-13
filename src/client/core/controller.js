@@ -90,6 +90,8 @@ import {
 	ORDER_EXPIRED_TEXT,
 	ORDER_CANCELLED_TEXT,
 } from "./work-order.js";
+import { classifySmallTalk } from "./small-talk.js";
+import { isBargeWorthy, isBargeCue, bargeMinChars } from "./barge-policy.js";
 
 /** 通知在界面上停留的时长（毫秒）。 */
 const NOTICE_TTL_MS = 4200;
@@ -394,6 +396,31 @@ export class VoiceController {
 		this.thinkArmUntil = 0;
 		/** 打断诊断流水（最近 12 条），真机探针据此判定"到底打没打断"。 */
 		this.bargeLog = [];
+
+		/**
+		 * 被打断资格挡下的片段（最近 12 条，V2.7）。
+		 *
+		 * ## 为什么必须单独记一条（而不是并进 `bargeLog`）
+		 *
+		 * 这两条流水回答的是**相反**的问题：`bargeLog` 记"真的打断了"，
+		 * 这里记"本该打断却被挡了"。合并成一条会让"环境噪声频繁打断"
+		 * 与"真插话被门槛挡住"两种完全相反的故障在看流水时**长得一样**。
+		 *
+		 * 而"被挡"这件事在界面上**完全不可观测** —— 用户只知道自己说了句话、
+		 * 助手没反应，看不出是被判成噪声了、还是识别压根没送到。没有这条
+		 * 流水，调门槛就只能靠猜（`reason` 会直说是 `too-short` 还是
+		 * `echo-ish`）。
+		 */
+		this.bargeRejectedLog = [];
+
+		/**
+		 * 本地规则库命中流水（最近 12 条，V2.7）。
+		 *
+		 * 必须留痕：规则库命中时**完全不走 LLM**，而界面上看到的回复与
+		 * "模型答的"长得一样。没有这条流水，用户（和排障者）无从判断
+		 * "那句话为什么答得这么快"、也无从发现"某句真指令被规则库吞了"。
+		 */
+		this.smallTalkLog = [];
 
 		// ── V2.6「丢弃代数」闸：被打断丢弃的那一轮，回答不许再念 ──────────
 		//
@@ -1678,6 +1705,25 @@ export class VoiceController {
 	}
 
 	/**
+	 * 记一条"打断被挡"的诊断（V2.7）。
+	 *
+	 * @param from - `"thinking"` / `"speaking"`。
+	 * @param text - 被挡下的片段原文。
+	 * @param verdict - `isBargeWorthy()` 的返回值 `{ reason, chars, ratio }`。
+	 */
+	recordBargeRejected(from, text, verdict) {
+		this.bargeRejectedLog.push({
+			at: Date.now(),
+			from,
+			reason: String(verdict?.reason ?? ""),
+			chars: Number(verdict?.chars ?? 0),
+			ratio: Number(verdict?.ratio ?? 0),
+			text: String(text ?? "").slice(0, 60),
+		});
+		if (this.bargeRejectedLog.length > 12) this.bargeRejectedLog.shift();
+	}
+
+	/**
 	 * 唤醒自检：录一小段、走**当前引擎**的识别、报告"到底听到了什么"。
 	 *
 	 * ## 为什么需要它
@@ -1882,6 +1928,20 @@ export class VoiceController {
 				this.patch({ partial: "" });
 				return;
 			}
+			// V2.7（需求：容易被环境打断）：回声闸只管"是不是自己刚说的"，
+			// 环境里的旁人短促人声、噪声幻觉（「嗯。」「对。」）不是助手说的，
+			// 躲得过回声比对，却能一路走到下面两个分支 —— 轻则喂进当前 turn
+			// 污染思考，重则直接丢弃整轮。再加一道**资格**判据：太短、
+			// 或与播报内容高度重叠（回音的变形体）一律不够格。
+			// 判据在纯函数 `barge-policy.js` 里（可离线穷举，见其注释）。
+			const thinkWorthy = isBargeWorthy(fragment, this.echoGuard.spoken, {
+				minChars: bargeMinChars(this.config),
+			});
+			if (!thinkWorthy.worthy) {
+				this.recordBargeRejected("thinking", fragment, thinkWorthy);
+				this.patch({ partial: "" });
+				return;
+			}
 
 			if (this.steerEnabled()) {
 				this.patch({ partial: `插话：${fragment}` });
@@ -1924,11 +1984,30 @@ export class VoiceController {
 				this.patch({ partial: "" });
 				return;
 			}
+			// V2.7（需求：容易被环境打断）：上面那道只挡"自己刚说的原句"，
+			// 挡不住环境里旁人的短促人声 —— 它们不是助手说的，轻松躲过回声
+			// 比对，然后把播报打断。这里加**资格**判据：净字符太短、或与播报
+			// 内容高度重叠（同音异形的回音变形体）一律不够格。
+			// 顺序：先剥唤醒词再判 —— 用户说「小凤，等一下」时，
+			// 中间那个"小凤"不该占用资格门槛的字数。
+			const bargeHit = findWake(content, { ...this.wakeOptions(), inline: true });
+			const bargeProbe = (bargeHit.hit ? bargeHit.rest : content).trim();
+			const worthy = isBargeWorthy(bargeProbe, this.echoGuard.spoken, {
+				minChars: bargeMinChars(this.config),
+			});
+			if (!worthy.worthy) {
+				this.recordBargeRejected("speaking", content, worthy);
+				this.patch({ partial: "" });
+				return;
+			}
 			// 顺序要紧：先抓断点（此时 `spokenChunks` 还在），再 cancel，
 			// 再发 INTERRUPT 迁到 ACTIVE，最后把这句话攒进新一轮。
 			const hit = findWake(content, { ...this.wakeOptions(), inline: true });
 			const fragment = (hit.hit ? hit.rest : content).trim();
-			if (fragment.length < 2) return;
+			// 单字片段（旧下限）照旧丢弃 —— 那是识别残渣。但**打断提示词**例外：
+			// 「停」只有一个字，却正是用户最直接的叫停方式，丢了它用户会以为
+			// 助手听不见（见 `barge-policy.js` 的 `BARGE_CUES`）。
+			if (fragment.length < 2 && !isBargeCue(fragment)) return;
 			this.captureThread(fragment);
 			this.bargeLog.push({ at: Date.now(), from: "asr", text: fragment.slice(0, 60) });
 			if (this.bargeLog.length > 12) this.bargeLog.shift();
@@ -2134,7 +2213,61 @@ export class VoiceController {
 		// 匹配不上时会返回 `false` 并继续走指令路径（见 `tryAnswerQuestion`
 		// 的注释：宁可当新指令，也不能猜一个选项替用户答）。
 		if (await this.tryAnswerQuestion(text)) return;
+		// 需求：缩短思考时间 —— 常用闲聊/基础控制在**本地**接住，不走
+		// `/polish` + `/route` 两次 LLM 往返（实测 0.5s + 1–1.5s，冷启动约 6s）。
+		//
+		// 为什么排在**所有**上下文判据之后：前面那几个回答的是"用户在回助手
+		// 刚说过的话"（工单确认、结果确认、提问作答），语境比"通用闲聊"强
+		// 得多。放在它们之前，一句「好的」会被当成打招呼回掉，工单**永远等
+		// 不到确认** —— 所以词表也刻意不收工单闸的词表词（见 small-talk.js）。
+		if (await this.trySmallTalk(text)) return;
 		await this.runCommand(text);
+	}
+
+	/**
+	 * 本地规则库：常用闲聊与基础控制的**免 LLM** 应答（V2.7）。
+	 *
+	 * ## 为什么必须"整串命中"
+	 *
+	 * 判据在纯函数 `small-talk.js` 里（可离线穷举词表，不必起浏览器）。
+	 * 这里只负责**执行**动作：
+	 *   - `reply` → `speakAside()` 出声回一句，**不动状态机**（与唤醒应答、
+	 *     工单朗读同一条取舍：进 `SPEAKING` 会关麦，把用户紧接着的话吞掉）；
+	 *   - `stop`  → 先掐掉正在念的播报，再出声确认（不掐的话用户听见的是
+	 *     旧的播报尾音，不知道"停止"生效了没有）；
+	 *   - `sleep` → 回一句后进休眠（用户明确表示不用了，不该再占着麦克风）。
+	 *
+	 * ## 界面上也要留痕
+	 *
+	 * `speakAside()` 内部已经 `notice()` + `pushHistory()`，用户回头看面板
+	 * 能看到这句回复与它的来源，不会以为是"模型答的"。
+	 *
+	 * @param text - 整轮发言原文。
+	 * @returns 是否已被规则库消费（`true` 时调用方不得再走普通指令链路）。
+	 */
+	async trySmallTalk(text) {
+		if (this.smallTalkEnabled() !== true) return false;
+		const hit = classifySmallTalk(text);
+		if (hit === null) return false;
+
+		this.smallTalkLog.push({ at: Date.now(), id: hit.id, matched: hit.matched, text: String(text).slice(0, 60) });
+		if (this.smallTalkLog.length > 12) this.smallTalkLog.shift();
+
+		// `stop`：先掐播报再回话。顺序不能反 —— 反了的话那句确认会跟旧播报
+		// 叠在一起念，用户听到的是两句话混着说。
+		if (hit.action === "stop") this.speaker.cancel();
+
+		await this.speakAside(hit.reply);
+
+		// `sleep`：念完再睡（`sleep()` 会 cancel 播报，先睡就等于没念）。
+		// 判据用 `machine.get()` 现读：`speakAside()` 期间用户可能已经打断。
+		if (hit.action === "sleep" && this.machine.get() === STATES.ACTIVE) this.sleep();
+		return true;
+	}
+
+	/** 本地规则库开关（`smallTalk.enabled`，默认开）。 */
+	smallTalkEnabled() {
+		return this.config.smallTalk?.enabled !== false;
 	}
 
 	/**
