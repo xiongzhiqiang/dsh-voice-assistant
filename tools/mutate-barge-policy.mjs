@@ -19,8 +19,11 @@
  * | 提示词表拆掉 stop 词 | small-talk 的「别说了」在播报期永远够不了格 → 那个功能形同虚设（交叉约束）|
  * | 配置夹取失效 | `bargeMinChars: 0` 被当合法 → 静默退回被打穿状态 |
  * | 接线没接上 | 判据全对但分支没调它 → 一切都是摆设 |
+ * | **意图表被拿掉**（V2.8） | 「换一个」「讲正事」又被字数门槛吞掉 → 用户实报的「播报时打不断」原样回归 |
+ * | **`isBargeCue` 不认意图词**（V2.8） | 短词兜底路径（`fragment.length < 2`）看不到意图词 → 同样打不断 |
+ * | **意图表收了工单确认词**（V2.8） | 用户在播报里应一句「好的」被当打断 → 掐掉自己的播报（最坏方向）|
  *
- * 十条各自对应一种"看起来全绿、真机上用户就是没反应 / 助手被打断"的故障。
+ * 每一条各自对应一种"看起来全绿、真机上用户就是没反应 / 助手被打断"的故障。
  *
  * 脚本对每个变异：改源码 → 跑指定测试 → 期望**出现失败** → 立刻还原。
  * `anchor` 必须在文件里**恰好出现一次**（否则报 ANCHOR-MISS 退出）——
@@ -40,7 +43,9 @@ const MUTATIONS = [
 	{
 		file: POLICY,
 		name: "门槛：拆掉净字符下限（噪声幻觉照样打断 → 需求没修）",
-		anchor: "\tif (!cue && probe.length < minChars) return { worthy: false, reason: \"too-short\", chars: probe.length, ratio: 0 };",
+		// V2.8 后这里多了一层 `cueKind === ""`（叫停/改口两类豁免），
+		// 整段拆掉即回到"只按长度"的 V2.6 判据。
+		anchor: "\tif (cueKind === \"\" && probe.length < minChars) {\n\t\treturn { worthy: false, reason: \"too-short\", chars: probe.length, ratio: 0, cueKind: \"\" };\n\t}",
 		replacement: "",
 	},
 	{
@@ -52,14 +57,15 @@ const MUTATIONS = [
 	{
 		file: POLICY,
 		name: "提示词：拆掉豁免（「等一下」被当噪声挡掉 → 喊停没反应）",
-		anchor: "\tconst cue = isBargeCue(text);\n\tif (!cue && probe.length < minChars)",
-		replacement: "\tconst cue = false;\n\tif (!cue && probe.length < minChars)",
+		// 把两类豁免（叫停 + 改口）一起关掉：短打断语全部落回字数门槛。
+		anchor: "\tconst cueKind = bargeCueKind(text);\n\tif (cueKind === \"\" && probe.length < minChars) {",
+		replacement: "\tconst cueKind = \"\";\n\tif (cueKind === \"\" && probe.length < minChars) {",
 	},
 	{
 		file: POLICY,
 		name: "提示词：豁免到连重叠率也跳过（助手自己念「停」就能掐自己的播报）",
-		anchor: "\tif (ratio >= limit) {\n\t\treturn { worthy: false, reason: \"echo-ish\", chars: probe.length, ratio: Number(ratio.toFixed(3)) };\n\t}",
-		replacement: "\tif (ratio >= limit && !cue) {\n\t\treturn { worthy: false, reason: \"echo-ish\", chars: probe.length, ratio: Number(ratio.toFixed(3)) };\n\t}",
+		anchor: "\tif (ratio >= limit) {\n\t\treturn { worthy: false, reason: \"echo-ish\", chars: probe.length, ratio: Number(ratio.toFixed(3)), cueKind };\n\t}",
+		replacement: "\tif (ratio >= limit && cueKind === \"\") {\n\t\treturn { worthy: false, reason: \"echo-ish\", chars: probe.length, ratio: Number(ratio.toFixed(3)), cueKind };\n\t}",
 	},
 	{
 		file: POLICY,
@@ -114,6 +120,37 @@ const MUTATIONS = [
 		name: "接线：单字硬丢弃没给提示词开口（「停」一个字的叫停被丢）",
 		anchor: "\t\t\tif (fragment.length < 2 && !isBargeCue(fragment)) return;",
 		replacement: "\t\t\tif (fragment.length < 2) return;",
+	},
+	// ── V2.8：用户实测「播报时打不断」那两条 ──────────────────────────────
+	//
+	// 这一段专门钉**意图表**（`BARGE_INTENTS`）。光有表还不够，三个环节
+	// 任何一处断了，「换一个」都会静默退回 V2.7 的"被字数门槛吞掉"：
+	// 表空了 → 没有豁免；`isBargeCue` 不查它 → 短词兜底路径看不到它；
+	// `bargeCueKind` 不认它 → 豁免通道拿不到 `cueKind`。
+	{
+		file: POLICY,
+		name: "意图表：丢掉 3 字的「换一个」族（用户实报的原话又被门槛吞掉）",
+		anchor: "\t\"换一个\", \"换一下\", \"换个\", \"换种\", \"换个说法\", \"换一个说法\", \"换一种\", \"换个方式\",",
+		replacement: "\t\"换个说法\", \"换一个说法\", \"换一种\", \"换个方式\",",
+	},
+	{
+		file: POLICY,
+		name: "意图表：`bargeCueKind` 不再认意图词（豁免通道拿不到 cueKind → 一样打不断）",
+		anchor: "\tif (BARGE_INTENTS.some((cue) => normalizeForEcho(cue) === probe)) return \"intent\";",
+		replacement: "",
+	},
+	{
+		file: POLICY,
+		name: "意图表：`isBargeCue` 只查叫停表（短词兜底路径看不到意图词）",
+		anchor: "\treturn [...BARGE_CUES, ...BARGE_INTENTS].some((cue) => normalizeForEcho(cue) === probe);",
+		replacement: "\treturn BARGE_CUES.some((cue) => normalizeForEcho(cue) === probe);",
+	},
+	{
+		file: POLICY,
+		name: "交叉：意图表收了工单闸的**确认**词（用户在播报里应一句「好的」被当打断）",
+		// 往意图表尾部塞一个确认词：`⑪` 那节的逐条断言必须立刻变红。
+		anchor: "\t\"下一个\", \"下一条\", \"跳过\", \"略过\", \"pass\",\n];",
+		replacement: "\t\"下一个\", \"下一条\", \"跳过\", \"略过\", \"pass\", \"好的\", \"可以\",\n];",
 	},
 ];
 

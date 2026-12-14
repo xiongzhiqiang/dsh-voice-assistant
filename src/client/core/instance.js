@@ -13,7 +13,7 @@
  */
 
 import { asrStatus, tasks as fetchTasks } from "./runtime.js";
-import { bargeMinChars } from "./barge-policy.js";
+import { bargeMinChars, BARGE_CUES, BARGE_INTENTS } from "./barge-policy.js";
 
 /** 当前控制器。 */
 let current = null;
@@ -224,6 +224,13 @@ export function setController(controller) {
 				 * 看起来一模一样 —— 而"被挡"在界面上完全不可观测。
 				 */
 				minChars: bargeMinChars(controller.config),
+				/**
+				 * V2.8：生效的豁免词表。用户实测报「打不断」时，第一件要问的
+				 * 就是"我说的那句话在不在豁免表里" —— 表内容不摊开，
+				 * 就只能靠离线跑判据，真机上没法确认。
+				 */
+				cues: BARGE_CUES.slice(),
+				intents: BARGE_INTENTS.slice(),
 				rejected: (controller.bargeRejectedLog ?? []).slice(),
 			}),
 			/** V2.6 话头快照：排障"说了继续却没接上"到底是没存还是没读。 */
@@ -232,6 +239,25 @@ export function setController(controller) {
 				snapshot: controller.threadMemory?.load(controller.threadScope()) ?? null,
 				resumeHint: controller.getSnapshot().resumeHint ?? "",
 			}),
+			/**
+			 * V2.8：识别子进程预热诊断面（用户反馈②「语音接收慢、前几句会漏」）。
+			 *
+			 * ## 为什么必须能观测
+			 *
+			 * 预热的收益是"少等 2.8s"，而它的失败在用户侧**完全无感** ——
+			 * 失败与成功都是"能识别，只是首句慢"。没有这条流水，
+			 * "接线断了（根本没发请求）"与"发了但宿主失败"与"跑通了"三者
+			 * 在真机上无法区分。`log` 里每条带 `ms`，可直接对照冷启动基准。
+			 *
+			 * `warmAsr()` 也作为**动作钩子**暴露：探针走真实调用路径，
+                 * 而不是伪造一条流水（伪造流水会让接线变异抓不住）。
+			 */
+			asrWarm: () => ({
+				engine: controller.getSnapshot().engine ?? null,
+				log: (controller.asrWarmLog ?? []).slice(),
+			}),
+			/** 动作钩子：立刻预热一次（走真实 `warmAsr()`）。 */
+			warmAsr: (engine = "") => controller.warmAsr(String(engine ?? "")),
 			/**
 			 * 测试缝：模拟"已经念到第 1 句"，不等待真实 TTS。
 			 * 只写播报光标，不改状态机 —— 打断判据仍走真实 `handleFinal`。

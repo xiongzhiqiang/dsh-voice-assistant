@@ -28,6 +28,27 @@
  *      识别把播报内容转写成同音异形字（"查询"→"查寻"）时，整串既不含
  *      原句、原句也不含整串，双向包含失配，但它显然就是回音。
  *
+ * ## ⚠️ V2.8 的教训：门槛的失败方向是**双向**的（不能只调数字）
+ *
+ * V2.7 上线后用户实测反馈：「播报的时候打不断」。原话举例的打断语是
+ * **「换一个」「讲正事」** —— 都是 **3 个净字符**，正好被 `bargeMinChars=4`
+ * 判成 `too-short`，而且那片段在播报分支里**直接 return**，连受理都没有
+ * （用户看到「已停下，请讲」都没有 —— 助手照念不误）。
+ *
+ * 这里的错不是"门槛太高"，而是**判据只按长度分类**：它把"短"一律当成
+ * "没意义"。可"短"与"没意义"根本不是一回事 —— 噪声幻觉是「嗯。」「对。」
+ * 这类**语气碎片**（1–2 字，谁都不需要它表达什么），而
+ * 「重来」「不对」是 2 字、**语义完整且明确**的指令。
+ *
+ * 所以修法不是把 4 调到 2（那会把噪声族一起放进来，退回被环境打穿的
+ * V2.6 状态），而是**再加一张"打断意图词表"**：整串恰好命中即豁免字数
+ * 门槛，仍要过重叠率闸。这与 `BARGE_CUES` 同一机制，区别只是语义 ——
+ * `BARGE_CUES` 是"叫停正在念的"，`BARGE_INTENTS` 是"换个说法 / 重来 / 纠正"。
+ *
+ * 守则（写进项目铁律 27）：**任何"低于门槛就丢弃"的闸都要问一句
+ * "用户真这么说的最短一句是什么？"** —— 合法短句要么进白名单豁免，
+ * 要么改判据，**不能只把数字调小**。
+ *
  * ## ⚠️ 诚实的边界：这挡不住"旁人正在说一句完整的话"
  *
  * 判据是**纯文本**的，拿不到声学信息（没有 AEC、没有声纹）。一个旁人说了
@@ -98,6 +119,62 @@ export const BARGE_CUES = [
 ];
 
 /**
+ * 打断**意图词**：短，但语义明确就是"换个说法 / 重来 / 纠正我"（V2.8）。
+ *
+ * ## 它补的是哪个洞（用户实测报的原话）
+ *
+ * V2.7 的 `BARGE_MIN_CHARS=4` 只按**长度**分类，于是把"短"一律当成
+ * "没意义"。用户实测举例的打断语正是：
+ *
+ *   「换一个」（3）「讲正事」（3）「换一下」（3）「重来」（2）
+ *   「不对」（2）「讲重点」（3）
+ *
+ * 它们全是 2–3 净字符 → 判 `too-short` → 播报期**直接 return**，
+ * 连"已停下，请讲"都不给（助手照念不误）。用户主观感受就是
+ * **「播报的时候打不断」**。
+ *
+ * ## 为什么是"再加一张表"而不是把 4 调到 2/3
+ *
+ * 调小数字是**两个方向一起动**：噪声幻觉族（「嗯。」「对。」「我。」，
+ * 实测 1–2 字）会跟着一起放进来 —— 那正是 V2.7 要修掉的问题，
+ * 退回 V2.6 被环境打穿的状态。而这两族的区别**不在长度、在语义**：
+ * 一个语气碎片不表达任何指令，一个有明确的动作意图。
+ *
+ * 所以正确地放宽在**语义**这一维：整串恰好命中本表 → 豁免字数门槛。
+ * 与 `BARGE_CUES` 同一机制、同一判据形状（整串，绝不子串包含），
+ * 区别只在"叫停"还是"改口"。
+ *
+ * ## ⚠️ 与工单闸 / 规则库的交叉约束（改词表两边一起改）
+ *
+ * 本表**刻意收了**工单闸词表里的「不对」「重来」—— 它们与工单闸的
+ * `CANCEL_WORDS`/确认语义有交集，但**方向一致、不冲突**：
+ *
+ *   - 工单闸判"要不要派这单"，本表判"要不要打断播报"；
+ *   - 两者都是**否定当前正在进行的事**，同时命中不会产生矛盾动作
+ *     （工单闸那边本来也把「不对」判成取消）。
+ *
+ * 反过来说，本表**绝不收**工单闸的**确认类**词（「好」「好的」「确认」
+ * 「可以」「对」「是的」）—— 用户在播报里说「好的」是在应助手，
+ * 不该被当成打断。`tests/barge-policy.test.mjs` 有一条交叉断言钉死这点。
+ *
+ * @see BARGE_CUES - 叫停类提示词（同一豁免机制的另一半分）。
+ */
+export const BARGE_INTENTS = [
+	// 「换个说法 / 换个东西」—— 播报里最常被用来催重新讲的表达。
+	"换一个", "换一下", "换个", "换种", "换个说法", "换一个说法", "换一种", "换个方式",
+	// 「重来」族。
+	"重来", "重做", "重讲", "重新来", "重新说", "再来一遍", "重说", "再说一遍",
+	// 「讲正事 / 讲重点」—— 用户在嫌助手跑偏或啰嗦。
+	"讲正事", "说正事", "讲重点", "说重点", "讲要点", "说要点", "言归正传",
+	// 「不对 / 错了」—— 用户在纠正。
+	"不对", "错了", "不是", "不是这样", "说得不对", "讲错了", "说错了",
+	// 「打住 / 别扯了 / 说别的」。
+	"说别的", "说点别的", "讲别的", "说其他的", "别扯了", "别跑题", "跑题了", "别废话",
+	// 「下一个 / 跳过去」。
+	"下一个", "下一条", "跳过", "略过", "pass",
+];
+
+/**
  * 从配置里读打断字数门槛（宿主可调，默认 `BARGE_MIN_CHARS`）。
  *
  * 为什么允许下调：用户若觉得"必须喊得足够长才停"太别扭，可以调到 2–3。
@@ -151,18 +228,36 @@ function overlapRatio(probe, spoken, options) {
 }
 
 /**
- * 这个片段是不是一条打断提示词（`BARGE_CUES` 整串命中）。
+ * 这个片段是不是一条打断提示词（`BARGE_CUES` 或 `BARGE_INTENTS` 整串命中）。
+ *
+ * 两类合起来问同一个问题：**"这句话短，但语义明确是打断"** ——
+ * `BARGE_CUES` 是叫停正在念的，`BARGE_INTENTS` 是改口/重来/纠正。
+ * 两者共用同一条豁免通道（`isBargeWorthy` 里的字数门槛），所以判据合一。
  *
  * 仅做**整串**比较（与 `small-talk.js` / `work-order.js` 同一纪律）：
  * 子串包含会让「停一下再继续查」被判成纯叫停，用户真正的语义丢失。
  *
  * @param text - 片段原文。
- * @returns 是否命中提示词表。
+ * @returns 是否命中提示词表或意图表。
  */
 export function isBargeCue(text) {
 	const probe = normalizeForEcho(text);
 	if (probe === "") return false;
-	return BARGE_CUES.some((cue) => normalizeForEcho(cue) === probe);
+	return [...BARGE_CUES, ...BARGE_INTENTS].some((cue) => normalizeForEcho(cue) === probe);
+}
+
+/**
+ * 这个片段命中的是哪一类豁免（诊断用，便于区分"叫停"与"改口"）。
+ *
+ * @param text - 片段原文。
+ * @returns `"cue"` / `"intent"` / `""`。
+ */
+export function bargeCueKind(text) {
+	const probe = normalizeForEcho(text);
+	if (probe === "") return "";
+	if (BARGE_CUES.some((cue) => normalizeForEcho(cue) === probe)) return "cue";
+	if (BARGE_INTENTS.some((cue) => normalizeForEcho(cue) === probe)) return "intent";
+	return "";
 }
 
 /**
@@ -171,22 +266,29 @@ export function isBargeCue(text) {
  * @param text - 识别到的片段原文。
  * @param spoken - 助手最近说过的话 `Array<{ text, at }>`（`echoGuard.spoken`）。
  * @param options - `{ minChars, now, windowMs, overlapRatio }`。
- * @returns `{ worthy, reason, chars, ratio }`。
- *   `reason` ∈ `"" | "empty" | "too-short" | "echo-ish"`。
+ * @returns `{ worthy, reason, chars, ratio, cueKind }`。
+ *   `reason` ∈ `"" | "empty" | "too-short" | "echo-ish"`；
+ *   `cueKind` ∈ `"" | "cue" | "intent"`（走了哪一类豁免，诊断用）。
  *   `worthy === true` 时调用方才允许真的打断。
  */
 export function isBargeWorthy(text, spoken, options = {}) {
 	const minChars = Number.isFinite(options.minChars) ? Math.max(1, Math.floor(options.minChars)) : BARGE_MIN_CHARS;
 	const limit = Number.isFinite(options.overlapRatio) ? options.overlapRatio : BARGE_OVERLAP_RATIO;
 	const probe = normalizeForEcho(text);
-	if (probe.length === 0) return { worthy: false, reason: "empty", chars: 0, ratio: 0 };
-	// 提示词豁免字数门槛，但**不豁免**重叠率 —— 助手自己念到「停」
-	// 被录回来时，重叠率会把它拦下（见 BARGE_CUES 的注释）。
-	const cue = isBargeCue(text);
-	if (!cue && probe.length < minChars) return { worthy: false, reason: "too-short", chars: probe.length, ratio: 0 };
+	if (probe.length === 0) return { worthy: false, reason: "empty", chars: 0, ratio: 0, cueKind: "" };
+	// 提示词（叫停）与意图词（改口）都豁免字数门槛，但**不豁免**重叠率 ——
+	// 助手自己念到「停」被录回来时，重叠率会把它拦下（见 BARGE_CUES 的注释）。
+	//
+	// V2.8：豁免从"只有叫停"扩到"叫停 + 改口"。用户实测的原话
+	// 「换一个」「讲正事」（3 净字符）此前被判 too-short、播报期直接 return ——
+	// 这是"打不断"的直接原因（见 BARGE_INTENTS 的长注释）。
+	const cueKind = bargeCueKind(text);
+	if (cueKind === "" && probe.length < minChars) {
+		return { worthy: false, reason: "too-short", chars: probe.length, ratio: 0, cueKind: "" };
+	}
 	const ratio = overlapRatio(probe, Array.isArray(spoken) ? spoken : [], options);
 	if (ratio >= limit) {
-		return { worthy: false, reason: "echo-ish", chars: probe.length, ratio: Number(ratio.toFixed(3)) };
+		return { worthy: false, reason: "echo-ish", chars: probe.length, ratio: Number(ratio.toFixed(3)), cueKind };
 	}
-	return { worthy: true, reason: "", chars: probe.length, ratio: Number(ratio.toFixed(3)) };
+	return { worthy: true, reason: "", chars: probe.length, ratio: Number(ratio.toFixed(3)), cueKind };
 }

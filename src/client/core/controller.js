@@ -70,6 +70,7 @@ import {
 	listExperts, addExpert, removeExpert,
 	listSessions, createSession, switchSession, closeSession,
 	setSessionStatus, renameSession,
+	asrWarm,
 	log, warn,
 } from "./runtime.js";
 import { parseExpertCommand, formatCommandSpeech, parseSessionCommand, formatSessionSpeech } from "./expert-commands.js";
@@ -421,6 +422,15 @@ export class VoiceController {
 		 * "那句话为什么答得这么快"、也无从发现"某句真指令被规则库吞了"。
 		 */
 		this.smallTalkLog = [];
+
+		/**
+		 * 识别子进程预热流水（最近 10 条，V2.8）。
+		 *
+		 * 必须留痕：预热失败与"预热了但首句还是慢"在用户侧**完全同感** ——
+		 * 都是"没感觉出差别"。没有这条流水，就无法回答"到底预热发出去了没有、
+		 * 成功没有、花了多久"（`tools/cdp-v28-probe.mjs` 据此断言接线）。
+		 */
+		this.asrWarmLog = [];
 
 		// ── V2.6「丢弃代数」闸：被打断丢弃的那一轮，回答不许再念 ──────────
 		//
@@ -1340,6 +1350,17 @@ export class VoiceController {
 		if (this.machine.get() !== STATES.OFF) return true;
 		this.patch({ powered: true, error: "" });
 		this.machine.send(EVENTS.START);
+		// V2.8（用户反馈②：语音接收慢、前几句会漏）：把识别子进程的冷启动
+		// **提前到这一刻**。子进程首次要加载几百 MB 模型（fp32 实测约 2.8s），
+		// 而它是按需 fork 的 —— 默认就会顶在"用户说的第一句"上。
+		// 从启用到开口之间通常有几秒，足够预热完；而这个代价整个进程只付一次。
+		//
+		// 只在**本地内置识别**下预热：走 ears（远程 transcribe）时没有本地
+		// 子进程可预热，调它只是白跑一趟（宿主会按配置推断成 sensevoice，
+		// 那反而把不该起的子进程拉起来了）。
+		if (this.snapshot.engine === "sensevoice" || this.snapshot.engine === "http") {
+			void this.warmAsr();
+		}
 		// 若之前已有委托在途（例如休眠/停用期间提交的），恢复后继续取汇报。
 		if (this.interactionQueue.length > 0 || this.snapshot.pendingDelegations > 0) {
 			this.startReportPolling();
@@ -1347,6 +1368,32 @@ export class VoiceController {
 			this.pollInteractions();
 		}
 		return true;
+	}
+
+	/**
+	 * 预热本地识别子进程（V2.8）。
+	 *
+	 * 与 `start()` 分开是为了**能在探针里单独验证**："启用语音 → 预热发出去了
+	 * 没有"这件事，混在 `start()` 里只能靠时序推断。返回值也留痕（`asrWarmLog`），
+	 * 因为预热失败在界面上与"预热了但首句还是慢"完全一样 —— 都是"用户没感觉
+	 * 差别"，没有流水就只能猜（铁律 10：任何 `.catch(()=>{})` 必须留可见结论）。
+	 *
+	 * @returns 预热结果；链路不通时为 `null`。
+	 */
+	async warmAsr() {
+		const engine = this.snapshot.engine === "http" ? "sensevoice" : this.snapshot.engine;
+		const result = await asrWarm(engine === "sensevoice" ? "sensevoice" : "");
+		this.asrWarmLog.push({
+			at: Date.now(),
+			engine: result?.engine ?? engine,
+			ok: result?.ok === true,
+			ms: Number.isFinite(result?.ms) ? result.ms : null,
+			already: result?.already === true,
+			pid: result?.pid ?? null,
+			error: String(result?.error ?? ""),
+		});
+		if (this.asrWarmLog.length > 10) this.asrWarmLog.shift();
+		return result;
 	}
 
 	/** 停用语音：释放麦克风与音频（已在途的后台委托保留，重新启用后继续取汇报）。 */

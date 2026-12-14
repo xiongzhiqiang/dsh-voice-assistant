@@ -232,12 +232,28 @@ export class HttpAsrEngine {
 
 	/** 开始一段录音。 */
 	beginSegment() {
-		if (this.busy || this.recorder !== null) return;
+		// V2.8：**不再看 `busy`**。原实现是
+		//     `if (this.busy || this.recorder !== null) return;`
+		// 会在"上一段还在识别"期间把新起的语音段**整段丢弃**。
+		//
+		// 这条痕很贵：fp32 SenseVoice 首段含冷启动约 **2.8s**（实测），
+		// 而识别流水是整段上传的 —— 用户在第一句切段之后继续说的每一句，
+		// 在识别回来之前**根本没被录进去**（`recorder` 从未 `start()`）。
+		// 用户的主观感受就是反馈②：「语音接收比较慢，前几个语音会漏掉」。
+		//
+		// 而 `recorder !== null` 已经足以防"同一时刻两个录音器"（它只在
+		// `endSegment` / `abortSegment` 里被置空）。识别请求的并发由**宿主侧**
+		// `lib/asr/runtime.js` 的 `runtime.next` 链串行化（native recognizer
+		// 不是并发安全的），顺序不会乱 —— 客户端这边没有理由再自己丢段。
+		//
+		// ⚠️ 与 `endSegment()` 的**同步快照**是一对，不能只改一处：
+		// 允许识别在途起新段之后，`this.chunks` / `this.segStats` 会随时
+		// 被新段接管，所以段结束时必须在那一刻把数据取走（见那里的注释）。
+		if (this.recorder !== null) return;
 		this.inSpeech = true;
 		this.quietFrames = 0;
 		this.loudFrames = 0;
 		this.segmentStart = Date.now();
-		this.chunks = [];
 		this.segStats = { max: 0, min: Infinity, speechFrames: 0 };
 		try {
 			this.recorder = new globalThis.MediaRecorder(this.stream, { mimeType: this.pickMimeType() });
@@ -246,22 +262,51 @@ export class HttpAsrEngine {
 			this.inSpeech = false;
 			return;
 		}
+		// ⚠️ V2.8：`ondataavailable` 必须**闭包固定**本段自己的容器数组，
+		// 不能写 `this.chunks.push(...)`。原因：`recorder.stop()` 时浏览器
+		// 还会补发**最后一次** `dataavailable`，而那一刻 `endSegment()`
+		// 已经把 `this.chunks` 换成了新数组（识别在途时新段可能已经开始）——
+		// 补发的那块数据会落到**下一段**去，本段快照反而是空的。
+		// 闭包固定之后，无论何时补发都落回本段，与快照天然一致。
+		const segChunks = [];
+		this.chunks = segChunks;
 		this.recorder.ondataavailable = (event) => {
-			if (event.data && event.data.size > 0) this.chunks.push(event.data);
+			if (event.data && event.data.size > 0) segChunks.push(event.data);
 		};
-		// 捕获本段能量快照：无论 endSegment 还是 MediaRecorder 自停，
-		// 出站闸都拿得到判据。直接注入 blob 的自检/单测不传 stats。
-		this.recorder.onstop = () => this.onSegmentReady({ ...this.segStats });
+		// 兜底回调：MediaRecorder **自己**停（异常/资源回收）走这条，
+		// 此时实例字段还没被新段接管（新段的 `onstop` 只在 `endSegment`
+		// 里覆写），所以沿用实例字段读。正常路径由 `endSegment` 覆写。
+		this.recorder.onstop = () => this.onSegmentReady();
 		this.recorder.start();
 	}
 
-	/** 结束当前段。 */
+	/**
+	 * 结束当前段。
+	 *
+	 * ⚠️ `onstop` 是**异步**回调，而 V2.8 起新段可以在识别在途时立刻开始
+	 * （`beginSegment` 不再被 `busy` 挡）。于是"段结束"与"新段开始"之间
+	 * 存在一个窗口：若不在**这一刻**把本段的音频与统计取走，等到 `onstop`
+	 * 真正触发时，`this.chunks` / `this.segStats` 已被新段接管 ——
+	 * 段 A 的 `onSegmentReady` 会读到段 B 的空数组，**一句话凭空消失**
+	 * （比"延迟"隐蔽得多：流水里连 dropped 都不打）。
+	 *
+	 * 所以这里做三件事，顺序是刻意的：
+	 *   1. 先把 `recorder` 置空（新段才能起，且 `recorder !== null` 闸生效）；
+	 *   2. **同步**锁住本段的容器与统计成一份快照，并让实例字段指向新对象；
+	 *   3. 覆写 `onstop` 带上快照，再 `stop()`。
+	 *
+	 * 第 2 步的 `this.chunks = snapshot.chunks` **不是清空而是原地保留**：
+	 * 那个数组已被本段的 `ondataavailable` 闭包捕获，`stop()` 的补发会
+	 * 继续往里推。清空它（`this.chunks = []`）会让补发的数据丢给下一段。
+	 */
 	endSegment() {
 		this.inSpeech = false;
 		this.quietFrames = 0;
 		const recorder = this.recorder;
 		if (recorder === null) return;
 		this.recorder = null;
+		const snapshot = { chunks: this.chunks, stats: { ...this.segStats } };
+		recorder.onstop = () => this.onSegmentReady(snapshot);
 		try {
 			recorder.stop();
 		} catch {
@@ -295,10 +340,25 @@ export class HttpAsrEngine {
 		return "";
 	}
 
-	/** 一段录完：上传转写。 @param stats - 本段 RMS 能量统计（经 VAD 切段时才有）。 */
-	async onSegmentReady(stats) {
-		const chunks = this.chunks;
-		this.chunks = [];
+	/**
+	 * 一段录完：上传转写。
+	 *
+	 * ## 入参为什么有两种形状（V2.8）
+	 *
+	 * - **快照对象** `{ chunks, stats }`：`endSegment()` 在停录音器的那一刻
+	 *   同步取走的数据。识别在途时新段可以立刻开始，所以**只能**用快照 ——
+	 *   否则本段的音频会被新段接管（段 A 读成段 B 的空数组，整句话消失）。
+	 * - **裸 stats**（或什么都不传）：`MediaRecorder` 自停的兜底路径，
+	 *   以及直接注入 blob 的自检/单测。此时从实例字段读音频。
+	 *
+	 * @param snapshot - `{ chunks, stats }` 或裸 `stats`，可省略。
+	 */
+	async onSegmentReady(snapshot) {
+		const hasChunks = snapshot !== null && typeof snapshot === "object"
+			&& Array.isArray(snapshot.chunks);
+		const chunks = hasChunks ? snapshot.chunks : this.chunks;
+		const stats = hasChunks ? snapshot.stats : snapshot;
+		if (!hasChunks) this.chunks = [];
 		if (chunks.length === 0) return;
 		const blob = new Blob(chunks, { type: chunks[0].type || "audio/webm" });
 		const wake = this.profile === VAD_PROFILE.wake;
@@ -336,6 +396,9 @@ export class HttpAsrEngine {
 			return;
 		}
 
+		// ⚠️ V2.8：`busy` 不再阻止新段开始（见 `beginSegment`），它现在只作为
+		// 「有识别请求在途」的**诊断标记**（`state()`/探针据此看积压）。
+		// 请求的并发仍由宿主 `lib/asr/runtime.js` 的 `runtime.next` 串行化。
 		this.busy = true;
 		const started = Date.now();
 		this.options.onPartial?.("（识别中…）");

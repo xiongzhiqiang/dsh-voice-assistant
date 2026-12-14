@@ -228,6 +228,42 @@ export async function asrTranscribe(engine, audioBase64, language = "auto") {
 }
 
 /**
+ * V2.8：预热内置识别的子进程（把冷启动提前）。
+ *
+ * ## 为什么必须提前
+ *
+ * 子进程首次要加载几百 MB 模型（fp32 SenseVoice 实测 **约 2.8s**），
+ * 而它是**按需** fork 的 —— 于是"启用语音后说的第一句"顶在这段冷启动上，
+ * 用户感受就是「语音接收慢，前几个语音会漏掉」。
+ *
+ * 这个代价在进程生命周期里**只发生一次**（worker 长驻），所以正确做法是
+ * 把它挪到"用户启用语音"那一刻 —— 从启用到开口之间通常有几秒，足够。
+ *
+ * ## 失败不抛
+ *
+ * 预热是增强：失败时真实识别仍会自己 fork（那时照旧慢，但功能不坏）。
+ * 所以这里吞掉错误并回 `null`，由调用方按需留痕 —— 抛出去会让"预热失败"
+ * 升级成"启用语音失败"，那是更坏的方向。
+ *
+ * @param engine - `sensevoice` / `whisper`；不传则宿主按配置推断。
+ * @returns `{ ok, engine, ms, pid?, already?, error? }`；链路不通时 `null`。
+ */
+export async function asrWarm(engine = "") {
+	try {
+		const body = engine === "" ? {} : { engine };
+		const response = await request("/asr/warm", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(body),
+		});
+		return await response.json();
+	} catch (error) {
+		warn("ASR 预热失败（不影响识别，只是首句仍慢）", error?.message ?? error);
+		return null;
+	}
+}
+
+/**
  * V1.3：把任务委托给 worker 后台执行（当场返回，不切会话）。
  * @param worker - worker id。
  * @param task - 路由改写后的任务文本。

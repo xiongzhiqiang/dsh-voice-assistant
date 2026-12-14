@@ -9,7 +9,7 @@ import { normalizeConfig, clientConfig } from "../lib/config.js";
 import { SENSEVOICE_ASSETS, WHISPER_MODELS } from "../lib/asr/manifest.js";
 import { engineOptions } from "../src/client/core/asr-preference.js";
 import { probeSpeech } from "../src/client/core/engines/speech.js";
-import { asrStatus, asrTranscribe } from "../src/client/core/runtime.js";
+import { asrStatus, asrTranscribe, asrWarm } from "../src/client/core/runtime.js";
 import { VoiceController } from "../src/client/core/controller.js";
 
 const failures = [];
@@ -101,6 +101,41 @@ await withFetch(
 	async () => {
 		const status = await asrStatus().catch((error) => ({ error: String(error.message) }));
 		check("API 不可用时如实抛错（由调用方降级）", status.error, "no-server");
+	},
+);
+
+console.log("── V2.8 识别子进程预热（用户反馈②）──");
+//
+// 「语音接收比较慢、前几个语音会漏掉」：冷启动（fp32 实测约 2.8s）默认顶在
+// **用户说的第一句**上，因为它只在首次转写时才 fork。修法是把这一次提前到
+// "用户启用语音"那一刻。这条接线必须单独钉 —— 预热没有产出（不发声、不改
+// 界面），断了之后用户侧**完全无感**，只有流水能证明它发出去过。
+await withFetch(
+	async () => ({ ok: true, json: async () => ({ ok: true, engine: "sensevoice", ms: 2810, already: false, pid: 1234 }) }),
+	async (calls) => {
+		const result = await asrWarm("sensevoice");
+		check("预热请求打到 /asr/warm", String(calls[0].url).endsWith("/asr/warm"), true);
+		check("请求体带 engine", JSON.parse(calls[0].options.body).engine, "sensevoice");
+		check("预热结果带回耗时（可对照冷启动基准）", result.ms, 2810);
+		check("预热结果带回 pid（可对账子进程真的起了）", result.pid, 1234);
+	},
+);
+await withFetch(
+	async () => ({ ok: true, json: async () => ({ ok: true, engine: "sensevoice" }) }),
+	async (calls) => {
+		// 不传 engine 时也该照跑（宿主按配置推断），请求体为空对象而非缺字段。
+		const result = await asrWarm("");
+		check("不指定引擎时也发请求（宿主按配置推断）", String(calls[0].url).endsWith("/asr/warm"), true);
+		check("不指定引擎时请求体为空对象", JSON.parse(calls[0].options.body), {});
+		check("不指定引擎时不回填 engine 之外的字段", result.ok, true);
+	},
+);
+await withFetch(
+	async () => { throw new Error("no-server"); },
+	async () => {
+		// 预热失败**绝不能**抛给调用方：那会把"预热失败"升级成"启用语音失败"。
+		const result = await asrWarm("sensevoice");
+		check("预热链路不通时吞掉错误回 null（不升级成启用失败）", result, null);
 	},
 );
 
@@ -251,5 +286,48 @@ console.log("── 首帧引擎识别必须走内置 API（不能卡在 remote 
 		if (!hadAudioContext) delete globalThis.AudioContext;
 	}
 }
+
+console.log("── V2.8 预热必须**接在启用语音那一刻**（不是只在函数里写好）──");
+//
+// ## 为什么这条接线要单独钉
+//
+// `warmAsr()` 存在 ≠ 它被调用。预热的收益是"少等 2.8s"，而它的**缺失**
+// 在用户侧完全无感 —— 界面一样、识别一样，只是首句慢。也就是说：
+// 接线断了之后，所有"函数级"单测都还是绿的（`asrWarm` 也照旧能打通
+// `/asr/warm`），只有真机的体感能察觉。
+//
+// 所以这里走**真实入口** `controller.start()`（用户点"启用语音"走的就是它），
+// 断言预热请求真的发出去了、且流水留了下来（`asrWarmLog`）。
+await withFetch(
+	async (url) => {
+		if (String(url).includes("/asr/warm")) {
+			return { ok: true, json: async () => ({ ok: true, engine: "sensevoice", ms: 2750, already: false, pid: 4321 }) };
+		}
+		return { ok: false, json: async () => ({}) };
+	},
+	async (calls) => {
+		const cfg = {
+			language: "zh-CN",
+			wake: {},
+			sleep: { idleTimeoutMs: 60000 },
+			asr: { engine: "sensevoice", httpReady: false, maxSegmentMs: 15000 },
+			tts: {}, polish: {}, session: {}, agent: {}, routing: {}, answers: {},
+			interactions: {}, memory: {}, turn: {}, ui: {}, capabilities: {},
+		};
+		const controller = new VoiceController({ ctx: {}, config: cfg });
+		await controller.start();
+		// `start()` 里是 `void this.warmAsr()`（不阻塞启用），所以要等一轮微任务。
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		check("启用语音真的发出了预热请求", calls.some((c) => String(c.url).includes("/asr/warm")), true);
+		check("预热带到 /asr/warm 的 body 指定了引擎", JSON.parse(calls.at(-1).options.body).engine, "sensevoice");
+		check("预热留了一条流水（否则断了也没人知道）", controller.asrWarmLog.length >= 1, true);
+		const row = controller.asrWarmLog.at(-1);
+		check("流水记下成功", row?.ok, true);
+		check("流水记下耗时（可对照冷启动基准）", row?.ms, 2750);
+		check("流水记下子进程 pid（可对账它真的起了）", row?.pid, 4321);
+		check("流水标明是首次拉起（不是已在跑）", row?.already, false);
+		controller.dispose?.();
+	},
+);
 
 report();
