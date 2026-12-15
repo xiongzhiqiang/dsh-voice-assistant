@@ -45,6 +45,7 @@
  * 的唤醒修复不受影响；直接注入 blob 的自检/单测不带 VAD 统计，维持原行为。
  */
 import { UTTERANCE_SETTLE_MS } from "../constants.js";
+import { audioToPcm16Wav } from "../audio/wav.js";
 import { transcribe, warn } from "../runtime.js";
 
 /** 绝对能量下限（经验值：安静房间底噪约 0.002–0.006）。 */
@@ -57,48 +58,59 @@ const MIN_SPEECH_FRAMES = 2;
 /** 动态范围计算时的下限，避免除零。 */
 const RMS_EPSILON = 1e-6;
 
-/**
- * VAD 参数分两档（V2.4.2）。
- *
- * ## 为什么需要「唤醒监听模式」
- *
- * 常规档是为**整句指令**调的：14 帧（700ms）静音才收尾，防止句中换气
- * 把一句话切碎；2000 字节下限挡掉噪声碎片。但唤醒词只有「小凤」两个字，
- * 约 0.4–0.6 秒，webm/opus 编出来往往**不到 2000 字节**，于是被
- * `onSegmentReady` 直接丢掉 —— 用户喊了却什么都没发生。再加上要等
- * 700ms 静音才收尾，体感是「喊完等好久」。
- *
- * 待机/休眠只等唤醒词，不需要防「句中换气」，所以改用短档：
- * 6 帧（300ms）收尾 + 600 字节下限。这两档只影响**切段时机**，
- * 起音阈值（RMS_FLOOR / ONSET_FRAMES）保持不变 —— 放宽起音会让
- * 环境噪声误触发，那才是真正难收拾的误唤醒。
- */
+/** VAD 参数分两档（V2.4.2）。 */
 const VAD_PROFILE = {
 	normal: { onset: 3, hangover: 14, minBlobBytes: 2000 },
-	// V2.4.4：起音从 2 帧降到 1 帧。`beginSegment()` 是"确认起音之后"才
-	// `recorder.start()`，所以确认用的那几帧**录不到** —— 2 帧（100ms）足以
-	// 把「小」的声母 x 切掉，剩下一段从韵母开始的音频，识别结果容易变成
-	// 「小」以外的字（或干脆只有一个音节）。唤醒词只有两个字，丢 100ms
-	// 就是丢掉半个字；整句指令丢 100ms 无所谓，所以只调短档。
-	// 噪声误触发的代价只是多一次本地推理（不到 1KB 的片段还会被下限挡掉）。
 	wake: { onset: 1, hangover: 6, minBlobBytes: 600 },
 };
 
 /** VAD 采样间隔（毫秒）。 */
 const TICK_MS = 50;
+/** 起音前预录环形缓冲时长（毫秒）：保住「小凤」/指令首字的声母，不切半个字。 */
+const PRE_ROLL_MS = 400;
+/** 播报/思考期（bargeMode）防环境音误打断与 TTS 回声霸占段长的声学门限与分段上限。 */
+const BARGE_RMS_FLOOR = 0.024;
+const BARGE_NOISE_MULTIPLIER = 3.8;
+const BARGE_ONSET_FRAMES = 4;
+const BARGE_HANGOVER_FRAMES = 7;
+const BARGE_MAX_SEGMENT_MS = 2800;
+const BARGE_MIN_SPEECH_FRAMES = 3;
+const BARGE_MIN_DYNAMIC_RANGE = 1.65;
+/** 直采 PCM 常规档收尾帧数（600ms，兼顾响应速度与句中自然换气不被截成半句）。 */
+const PCM_NORMAL_HANGOVER_FRAMES = 12;
+/** 播报期段内提前探针（不中断录音，提前判真插话以秒停 TTS）的间隔与最少强人声帧数。 */
+const BARGE_PEEK_MS = 750;
+const BARGE_REPEEK_MS = 1000;
+const BARGE_PEEK_MIN_SPEECH_FRAMES = 4;
+/** 最大排队转写段数，防止异常连续噪声无限堆积。 */
+const MAX_PENDING_SEGMENTS = 4;
 
 /** 探测本引擎的前置条件。 */
 export function isAvailable() {
 	return (
 		typeof globalThis.navigator?.mediaDevices?.getUserMedia === "function" &&
-		typeof globalThis.MediaRecorder === "function"
+		(typeof globalThis.MediaRecorder === "function" ||
+			typeof (globalThis.AudioContext ?? globalThis.webkitAudioContext) === "function")
 	);
+}
+
+/** 合并多个 Float32Array 片段。 */
+function mergeFloat32Chunks(chunks) {
+	let total = 0;
+	for (const c of chunks) total += c.length;
+	const merged = new Float32Array(total);
+	let offset = 0;
+	for (const c of chunks) {
+		merged.set(c, offset);
+		offset += c.length;
+	}
+	return merged;
 }
 
 /** 基于 VAD 分段 + 外部转写的引擎。 */
 export class HttpAsrEngine {
 	/**
-	 * @param options - `{ language, maxSegmentMs, recognize?, onPartial, onFinal, onError, onClose }`。
+	 * @param options - `{ language, maxSegmentMs, recognize?, onPartial, onFinal, onBargeCheck?, onError, onClose }`.
 	 *   `recognize(blob, language) => Promise<string>`；缺省走本插件 `/api/asr`。
 	 */
 	constructor(options) {
@@ -108,23 +120,36 @@ export class HttpAsrEngine {
 		this.stream = null;
 		this.context = null;
 		this.analyser = null;
+		this.processor = null;
+		this.muteGain = null;
 		this.buffer = null;
 		this.timer = null;
 		this.recorder = null;
 		this.chunks = [];
+		this.pcmMode = false;
+		this.pcmChunks = [];
+		this.preRollChunks = [];
+		this.preRollSamples = 0;
+		this.preRollCapacity = 6400;
+		this.accEnergy = 0;
+		this.accSamples = 0;
 		this.segmentStart = 0;
 		this.loudFrames = 0;
 		this.quietFrames = 0;
 		this.inSpeech = false;
 		this.busy = false;
+		this.pendingCount = 0;
+		this.recognizeChain = Promise.resolve();
+		this.epoch = 0;
 		this.noiseFloor = RMS_FLOOR / 2;
+		this.bargeMode = false;
+		this.lastBargePeekAt = 0;
+		this.lastSegmentEndedAt = 0;
+		this.mutedUntil = 0;
+		this.softMuted = false;
+		this.aec = options.aec ?? null;
 		/** 当前段的 RMS 能量统计（V2.4.6 出站闸用）。 */
 		this.segStats = { max: 0, min: Infinity, speechFrames: 0 };
-		/**
-		 * 唤醒监听档（待机/休眠时为 true）。默认 `normal`，由 controller
-		 * 在状态迁移时调 `setWakeMode()` 切换；没接 controller 的纯单测
-		 * 走常规档，行为与改动前完全一致。
-		 */
 		this.profile = VAD_PROFILE.normal;
 	}
 
@@ -135,6 +160,58 @@ export class HttpAsrEngine {
 	 */
 	setWakeMode(enabled) {
 		this.profile = enabled === true ? VAD_PROFILE.wake : VAD_PROFILE.normal;
+	}
+
+	/**
+	 * 切换播报期插话档：冻结底噪上漂、缩短分段上限，并启用段内提前探针。
+	 * @param enabled - true = 助手正在播报。
+	 */
+	setBargeMode(enabled) {
+		this.bargeMode = enabled === true;
+		if (!this.bargeMode) this.lastBargePeekAt = 0;
+	}
+
+	/**
+	 * 播报自然结束后静默丢弃一段余响（不进预录、不触发 VAD），从物理上切断回声入口。
+	 * 硬封顶 3000ms，绝不允许异常长静音把麦克风锁死。
+	 * @param ms - 静默时长（毫秒）。
+	 */
+	muteFor(ms) {
+		const duration = Number.isFinite(ms) && ms > 0 ? Math.min(ms, 3000) : 0;
+		if (duration <= 0) {
+			this.mutedUntil = 0;
+			return;
+		}
+		this.mutedUntil = Math.max(this.mutedUntil, Date.now() + duration);
+	}
+
+	/** 显式软静音开关（供不可打断的短确认问句使用，状态迁移或 reset 时自动解除）。 */
+	setSoftMuted(muted) {
+		this.softMuted = muted === true;
+		if (!this.softMuted) this.mutedUntil = 0;
+	}
+
+	/** 仅清空起音前预录缓冲（播报自然结束时避免尾音残留，不打断已开始的人声段）。 */
+	clearPreRoll() {
+		this.preRollChunks = [];
+		this.preRollSamples = 0;
+		this.accEnergy = 0;
+		this.accSamples = 0;
+	}
+
+	/**
+	 * 清空残留缓冲并使在途回调自废（状态切换进入 THINKING / SPEAKING / SPEAK_END 时用）。
+	 */
+	reset() {
+		this.epoch += 1;
+		this.abortSegment();
+		this.loudFrames = 0;
+		this.quietFrames = 0;
+		this.preRollChunks = [];
+		this.preRollSamples = 0;
+		this.accEnergy = 0;
+		this.accSamples = 0;
+		this.lastBargePeekAt = 0;
 	}
 
 	/** 开始监听。 */
@@ -161,12 +238,80 @@ export class HttpAsrEngine {
 		this.stream = stream;
 		const Ctor = globalThis.AudioContext ?? globalThis.webkitAudioContext;
 		this.context = new Ctor();
+		if (this.context.state === "suspended" && typeof this.context.resume === "function") {
+			await this.context.resume().catch(() => {});
+		}
 		const source = this.context.createMediaStreamSource(stream);
-		this.analyser = this.context.createAnalyser();
-		this.analyser.fftSize = 1024;
-		this.analyser.smoothingTimeConstant = 0.4;
-		source.connect(this.analyser);
-		this.buffer = new Float32Array(this.analyser.fftSize);
+		if (typeof this.context.createAnalyser === "function") {
+			this.analyser = this.context.createAnalyser();
+			this.analyser.fftSize = 1024;
+			this.analyser.smoothingTimeConstant = 0.4;
+			source.connect(this.analyser);
+			this.buffer = new Float32Array(this.analyser.fftSize);
+		}
+
+		if (typeof this.context.createScriptProcessor === "function") {
+			// 直采 PCM 路径：400ms 起音前环形缓冲 + 零 MediaRecorder 启动延迟 + 零 Opus 失真。
+			this.pcmMode = true;
+			const sampleRate = this.context.sampleRate || 48000;
+			this.preRollCapacity = Math.max(1, Math.round((sampleRate * PRE_ROLL_MS) / 1000));
+			const frameSamplesTarget = Math.max(128, Math.round((sampleRate * TICK_MS) / 1000));
+			const processor = this.context.createScriptProcessor(1024, 1, 1);
+			const muteGain = typeof this.context.createGain === "function" ? this.context.createGain() : null;
+			if (muteGain) muteGain.gain.value = 0;
+			processor.onaudioprocess = (event) => {
+				if (!this.wanted) return;
+				if (this.softMuted || (this.mutedUntil > 0 && Date.now() < this.mutedUntil)) return;
+				const input = event.inputBuffer.getChannelData(0);
+				if (!input || input.length === 0) return;
+				let copy = new Float32Array(input);
+				if (this.aec !== null) {
+					const aecRes = this.aec.processFrame(copy, sampleRate, this.noiseFloor);
+					if (aecRes.suppress) {
+						// AEC 尾音衰减闸生效期间：丢弃余响，不进预录、不触发起音。
+						this.loudFrames = 0;
+						this.accEnergy = 0;
+						this.accSamples = 0;
+						return;
+					}
+					if (aecRes.samples instanceof Float32Array && aecRes.samples.length > 0) {
+						copy = aecRes.samples;
+					}
+				}
+				if (this.inSpeech) {
+					this.pcmChunks.push(copy);
+				} else {
+					this.preRollChunks.push(copy);
+					this.preRollSamples += copy.length;
+					while (this.preRollSamples > this.preRollCapacity && this.preRollChunks.length > 1) {
+						const dropped = this.preRollChunks.shift();
+						this.preRollSamples -= dropped.length;
+					}
+				}
+				let sum = 0;
+				for (let i = 0; i < copy.length; i += 1) sum += copy[i] * copy[i];
+				this.accEnergy += sum;
+				this.accSamples += copy.length;
+				if (this.accSamples >= frameSamplesTarget) {
+					const rms = Math.sqrt(this.accEnergy / this.accSamples);
+					this.accEnergy = 0;
+					this.accSamples = 0;
+					this.processVadRms(rms);
+				}
+			};
+			source.connect(processor);
+			if (muteGain) {
+				processor.connect(muteGain);
+				muteGain.connect(this.context.destination);
+			} else {
+				processor.connect(this.context.destination);
+			}
+			this.processor = processor;
+			this.muteGain = muteGain;
+			return;
+		}
+
+		this.pcmMode = false;
 		this.timer = setInterval(() => this.tick(), TICK_MS);
 	}
 
@@ -176,6 +321,27 @@ export class HttpAsrEngine {
 		clearInterval(this.timer);
 		this.timer = null;
 		this.abortSegment();
+		this.preRollChunks = [];
+		this.preRollSamples = 0;
+		this.accEnergy = 0;
+		this.accSamples = 0;
+		if (this.processor !== null) {
+			this.processor.onaudioprocess = null;
+			try {
+				this.processor.disconnect();
+			} catch {
+				// 忽略。
+			}
+			this.processor = null;
+		}
+		if (this.muteGain !== null) {
+			try {
+				this.muteGain.disconnect();
+			} catch {
+				// 忽略。
+			}
+			this.muteGain = null;
+		}
 		if (this.stream !== null) {
 			for (const track of this.stream.getTracks()) track.stop();
 			this.stream = null;
@@ -186,59 +352,153 @@ export class HttpAsrEngine {
 		}
 		this.analyser = null;
 		this.buffer = null;
+		this.pcmMode = false;
 		this.options.onClose?.();
 	}
 
 	/**
-	 * 一帧 VAD 判定。
+	 * 一帧 VAD 判定（AnalyserNode 轮询路径与测试入口）。
 	 */
 	tick() {
 		if (!this.analyser || !this.buffer) return;
+		if (this.softMuted || (this.mutedUntil > 0 && Date.now() < this.mutedUntil)) return;
 		this.analyser.getFloatTimeDomainData(this.buffer);
 		let sum = 0;
 		for (let i = 0; i < this.buffer.length; i += 1) sum += this.buffer[i] * this.buffer[i];
 		const rms = Math.sqrt(sum / this.buffer.length);
+		if (this.aec !== null) {
+			const aecRes = this.aec.processFrame(null, 16000, this.noiseFloor, rms);
+			if (aecRes.suppress) {
+				this.loudFrames = 0;
+				return;
+			}
+		}
+		this.processVadRms(rms);
+	}
 
-		// 噪声地板：只用"安静帧"更新，且缓慢下降，避免把说话音量当底噪。
-		if (rms < this.noiseFloor) this.noiseFloor = this.noiseFloor * 0.98 + rms * 0.02;
-		else this.noiseFloor = this.noiseFloor * 0.9995 + Math.min(rms, this.noiseFloor * 3) * 0.0005;
+	/**
+	 * 核心 VAD 状态步进（由直采 PCM 帧与 AnalyserNode tick 共用）。
+	 * @param rms - 当前 ~50ms 窗的 RMS 能量。
+	 */
+	processVadRms(rms) {
+		// 噪声地板：只用"安静帧"更新；播报期冻结上漂，避免 TTS 漏音把门限抬到听不见用户插话。
+		if (rms < this.noiseFloor) {
+			this.noiseFloor = this.noiseFloor * 0.98 + rms * 0.02;
+		} else if (!this.bargeMode) {
+			this.noiseFloor = this.noiseFloor * 0.9995 + Math.min(rms, this.noiseFloor * 3) * 0.0005;
+		}
 
-		const threshold = Math.max(RMS_FLOOR, this.noiseFloor * 2.5);
+		const wakeMode = this.profile === VAD_PROFILE.wake;
+		const threshold = this.bargeMode
+			? (this.aec !== null
+				? this.aec.bargeThreshold(this.noiseFloor)
+				: Math.max(BARGE_RMS_FLOOR, this.noiseFloor * BARGE_NOISE_MULTIPLIER))
+			: Math.max(RMS_FLOOR, this.noiseFloor * (wakeMode ? 2.5 : 3.0));
+		const onsetLimit = this.bargeMode ? BARGE_ONSET_FRAMES : this.profile.onset;
 
 		if (!this.inSpeech) {
 			if (rms > threshold) {
 				this.loudFrames += 1;
-				if (this.loudFrames >= this.profile.onset) this.beginSegment();
+				if (this.loudFrames >= onsetLimit) this.beginSegment(threshold);
 			} else {
 				this.loudFrames = 0;
 			}
 			return;
 		}
 
-		// 已在说话中：累计本段能量特征，供出站闸区分「人声」与「恒定背景音」。
+		// 已在说话中：累计本段能量特征，供出站闸区分「人声」与「恒定背景音 / 远场环境音」。
 		if (rms > this.segStats.max) this.segStats.max = rms;
 		if (rms < this.segStats.min) this.segStats.min = rms;
-		if (rms > threshold * 1.15) this.segStats.speechFrames += 1;
+		if (rms > threshold * (this.bargeMode ? 1.08 : 1.15)) this.segStats.speechFrames += 1;
+		if (threshold > this.segStats.threshold) this.segStats.threshold = threshold;
 
 		// 检查收音，或超过单段上限强制切段。
 		if (rms < threshold * 0.7) this.quietFrames += 1;
 		else this.quietFrames = 0;
 
-		const duration = Date.now() - this.segmentStart;
-		const reachedHangover = this.quietFrames >= this.profile.hangover;
-		const reachedLimit = duration >= this.options.maxSegmentMs;
+		const now = Date.now();
+		const duration = now - this.segmentStart;
+		const baseHangover = this.pcmMode && this.profile === VAD_PROFILE.normal
+			? PCM_NORMAL_HANGOVER_FRAMES
+			: this.profile.hangover;
+		const hangoverLimit = this.bargeMode ? Math.min(baseHangover, BARGE_HANGOVER_FRAMES) : baseHangover;
+		const maxMs = this.bargeMode
+			? Math.min(this.options.maxSegmentMs ?? 15000, BARGE_MAX_SEGMENT_MS)
+			: (this.options.maxSegmentMs ?? 15000);
+
+		// 播报期段内提前探针：在不打断当前录音的前提下，把已录到的音频快照送去快查是否真插话；
+		// 确认不是回声和噪声幻觉后立刻秒停 TTS，让用户后续语音在安静环境里完整录下。
+		if (
+			this.bargeMode &&
+			this.pcmMode &&
+			typeof this.options.onBargeCheck === "function" &&
+			this.segStats.speechFrames >= BARGE_PEEK_MIN_SPEECH_FRAMES
+		) {
+			const sinceStart = now - this.segmentStart;
+			const dueFirst = this.lastBargePeekAt === 0 && sinceStart >= BARGE_PEEK_MS;
+			const dueRepeat = this.lastBargePeekAt > 0 && now - this.lastBargePeekAt >= BARGE_REPEEK_MS;
+			if (dueFirst || dueRepeat) {
+				this.lastBargePeekAt = now;
+				this.emitBargePeek(duration);
+			}
+		}
+
+		const reachedHangover = this.quietFrames >= hangoverLimit;
+		const reachedLimit = duration >= maxMs;
 		if (reachedHangover || reachedLimit) this.endSegment();
 	}
 
-	/** 开始一段录音。 */
-	beginSegment() {
-		if (this.busy || this.recorder !== null) return;
+	/** 播报期非破坏性切片探针（先扣除参考播报回音，再决定是否送快查）。 */
+	emitBargePeek(durationMs) {
+		if (!this.pcmMode || this.pcmChunks.length === 0 || !this.context) return;
+		const merged = mergeFloat32Chunks(this.pcmChunks);
+		if (merged.length === 0) return;
+		let pcm = merged;
+		let rate = this.context.sampleRate || 48000;
+		if (this.aec !== null && typeof this.aec.subtractEchoFromSegment === "function") {
+			const segDurationMs = Math.round((merged.length / rate) * 1000);
+			const segStartMs = Date.now() - segDurationMs;
+			const sub = this.aec.subtractEchoFromSegment(merged, rate, segStartMs, this.noiseFloor);
+			if (sub.droppedAsEcho) return;
+			if (sub.applied && sub.samples instanceof Float32Array && sub.samples.length > 0) {
+				pcm = sub.samples;
+				rate = sub.sampleRate;
+			}
+		}
+		const wav = audioToPcm16Wav({ sampleRate: rate, channelData: [pcm] });
+		const blob = new Blob([wav], { type: "audio/wav" });
+		const epoch = this.epoch;
+		Promise.resolve(
+			this.options.onBargeCheck?.(blob, {
+				wake: false,
+				barge: true,
+				durationMs,
+				epoch,
+			}),
+		).catch(() => {});
+	}
+
+	/** 开始一段录音（不再受上一轮识图在途阻塞，避免漏掉下一句开头）。 */
+	beginSegment(threshold = 0) {
+		if (this.inSpeech) return;
+		if (!this.pcmMode && this.recorder !== null) return;
 		this.inSpeech = true;
 		this.quietFrames = 0;
 		this.loudFrames = 0;
 		this.segmentStart = Date.now();
-		this.chunks = [];
-		this.segStats = { max: 0, min: Infinity, speechFrames: 0 };
+		this.lastBargePeekAt = 0;
+		this.segStats = { max: 0, min: Infinity, speechFrames: 0, threshold, barge: this.bargeMode };
+		if (!this.bargeMode) this.options.onSpeechStart?.();
+
+		if (this.pcmMode) {
+			this.pcmChunks = this.preRollChunks.slice();
+			this.preRollChunks = [];
+			this.preRollSamples = 0;
+			return;
+		}
+
+		const segChunks = [];
+		this.chunks = segChunks;
 		try {
 			this.recorder = new globalThis.MediaRecorder(this.stream, { mimeType: this.pickMimeType() });
 		} catch (error) {
@@ -247,11 +507,12 @@ export class HttpAsrEngine {
 			return;
 		}
 		this.recorder.ondataavailable = (event) => {
-			if (event.data && event.data.size > 0) this.chunks.push(event.data);
+			if (event.data && event.data.size > 0) segChunks.push(event.data);
 		};
-		// 捕获本段能量快照：无论 endSegment 还是 MediaRecorder 自停，
-		// 出站闸都拿得到判据。直接注入 blob 的自检/单测不传 stats。
-		this.recorder.onstop = () => this.onSegmentReady({ ...this.segStats });
+		// 捕获本段能量快照与独立容器：无论 endSegment 还是 MediaRecorder 自停，
+		// 出站闸都拿得到判据，且后续新段不会覆盖本段补发数据。
+		const segmentEpoch = this.epoch;
+		this.recorder.onstop = () => this.onSegmentReady({ ...this.segStats, segChunks, epoch: segmentEpoch, endedAt: Date.now() });
 		this.recorder.start();
 	}
 
@@ -259,6 +520,54 @@ export class HttpAsrEngine {
 	endSegment() {
 		this.inSpeech = false;
 		this.quietFrames = 0;
+		const endedAt = Date.now();
+		this.lastSegmentEndedAt = endedAt;
+
+		if (this.pcmMode) {
+			const chunks = this.pcmChunks;
+			this.pcmChunks = [];
+			if (chunks.length === 0 || !this.context) return;
+			const merged = mergeFloat32Chunks(chunks);
+			let pcm = merged;
+			let sampleRate = this.context.sampleRate || 48000;
+			const durationMs = Math.round((merged.length / sampleRate) * 1000);
+			let aecInfo = null;
+			if (this.aec !== null && typeof this.aec.subtractEchoFromSegment === "function") {
+				const segStartMs = endedAt - durationMs;
+				const sub = this.aec.subtractEchoFromSegment(merged, sampleRate, segStartMs, this.noiseFloor);
+				if (sub.droppedAsEcho) {
+					this.options.onSegment?.({
+						bytes: merged.byteLength,
+						ms: 0,
+						text: "",
+						wake: this.profile === VAD_PROFILE.wake,
+						barge: this.segStats?.barge === true,
+						dropped: true,
+						reason: "aec-echo",
+						erleDb: sub.erleDb,
+						delayMs: sub.delayMs,
+					});
+					return;
+				}
+				if (sub.applied && sub.samples instanceof Float32Array && sub.samples.length > 0) {
+					pcm = sub.samples;
+					sampleRate = sub.sampleRate;
+					aecInfo = { erleDb: sub.erleDb, delayMs: sub.delayMs };
+				}
+			}
+			const wav = audioToPcm16Wav({ sampleRate, channelData: [pcm] });
+			const blob = new Blob([wav], { type: "audio/wav" });
+			void this.onSegmentReady({
+				...this.segStats,
+				preEncodedBlob: blob,
+				durationMs,
+				endedAt,
+				epoch: this.epoch,
+				aecInfo,
+			});
+			return;
+		}
+
 		const recorder = this.recorder;
 		if (recorder === null) return;
 		this.recorder = null;
@@ -269,9 +578,10 @@ export class HttpAsrEngine {
 		}
 	}
 
-	/** 丢弃当前段（停止监听时用）。 */
+	/** 丢弃当前段（停止监听 / reset 时用）。 */
 	abortSegment() {
 		this.inSpeech = false;
+		this.pcmChunks = [];
 		const recorder = this.recorder;
 		this.recorder = null;
 		this.chunks = [];
@@ -295,40 +605,41 @@ export class HttpAsrEngine {
 		return "";
 	}
 
-	/** 一段录完：上传转写。 @param stats - 本段 RMS 能量统计（经 VAD 切段时才有）。 */
+	/** 一段录完：出站闸过滤并入队转写。 @param stats - 本段 RMS 能量与可选预编码 WAV。 */
 	async onSegmentReady(stats) {
-		const chunks = this.chunks;
-		this.chunks = [];
-		if (chunks.length === 0) return;
-		const blob = new Blob(chunks, { type: chunks[0].type || "audio/webm" });
 		const wake = this.profile === VAD_PROFILE.wake;
-		if (blob.size < this.profile.minBlobBytes) {
-			// V2.4.4：丢片段**必须留痕**。以前这里是纯 `return`，短唤醒词被
-			// 下限丢掉时整条链路一声不响 —— 这正是「喊破喉咙没反应」最难的
-			// 那一类：既不报错、也没有任何可观测信号。
-			this.options.onSegment?.({ bytes: blob.size, ms: 0, text: "", wake, dropped: true });
-			return;
+		const barge = typeof stats?.barge === "boolean" ? stats.barge : this.bargeMode;
+		const segmentEpoch = stats?.epoch ?? this.epoch;
+		let blob = stats?.preEncodedBlob ?? null;
+		if (blob === null) {
+			const chunks = Array.isArray(stats?.segChunks) ? stats.segChunks : this.chunks;
+			if (!Array.isArray(stats?.segChunks)) this.chunks = [];
+			if (chunks.length === 0) return;
+			blob = new Blob(chunks, { type: chunks[0].type || "audio/webm" });
+			if (blob.size < this.profile.minBlobBytes) {
+				this.options.onSegment?.({ bytes: blob.size, ms: 0, text: "", wake, dropped: true });
+				return;
+			}
 		}
 
-		// V2.4.6 出站闸：恒定能量（静音/底噪/正弦波/白噪声）不是人声。
-		// 后端短音频整段直推 decode，对它们会幻觉出「没。」「我。」「嗯。」——
-		// 这正是「没有声音也一直转录」的文字来源。直接注入 blob 的自检/单测
-		// 没有 VAD 统计（stats 为空），保持原行为、不做判定。
 		const dynamicRange = stats === undefined || stats === null
 			? null
 			: stats.max / Math.max(stats.min, RMS_EPSILON);
 		const diagnostics = dynamicRange === null
 			? {}
 			: { speechFrames: stats.speechFrames, dynamicRange: Number(dynamicRange.toFixed(2)) };
+		const minFrames = barge ? BARGE_MIN_SPEECH_FRAMES : MIN_SPEECH_FRAMES;
+		const minDynRange = barge ? BARGE_MIN_DYNAMIC_RANGE : MIN_SEGMENT_DYNAMIC_RANGE;
 		if (
 			dynamicRange !== null &&
-			(stats.speechFrames < MIN_SPEECH_FRAMES || dynamicRange < MIN_SEGMENT_DYNAMIC_RANGE)
+			(stats.speechFrames < minFrames || dynamicRange < minDynRange)
 		) {
 			this.options.onSegment?.({
 				bytes: blob.size,
 				ms: 0,
 				text: "",
 				wake,
+				barge,
 				dropped: true,
 				reason: "no-speech",
 				...diagnostics,
@@ -336,27 +647,77 @@ export class HttpAsrEngine {
 			return;
 		}
 
-		this.busy = true;
-		const started = Date.now();
-		this.options.onPartial?.("（识别中…）");
-		try {
-			const text = await this.recognize(blob, this.options.language ?? "zh-CN", { wake });
-			const trimmed = typeof text === "string" ? text.trim() : "";
-			this.options.onSegment?.({ bytes: blob.size, ms: Date.now() - started, text: trimmed, wake, ...diagnostics });
-			if (trimmed !== "") this.options.onFinal?.(trimmed);
-		} catch (error) {
+		if (this.pendingCount >= MAX_PENDING_SEGMENTS) {
 			this.options.onSegment?.({
 				bytes: blob.size,
-				ms: Date.now() - started,
+				ms: 0,
 				text: "",
 				wake,
-				error: String(error?.message ?? error),
+				dropped: true,
+				reason: "queue-full",
+				...diagnostics,
 			});
-			warn("转写失败", error);
-			this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
-		} finally {
-			this.busy = false;
-			this.options.onPartial?.("");
+			return;
 		}
+
+		const durationMs = stats?.durationMs ?? (this.segmentStart > 0 ? Math.max(0, Date.now() - this.segmentStart) : 0);
+		const endedAt = stats?.endedAt ?? Date.now();
+		this.pendingCount += 1;
+		this.busy = true;
+
+		const run = async () => {
+			const started = Date.now();
+			try {
+				if (segmentEpoch !== this.epoch) return;
+				try {
+					this.options.onPartial?.("（识别中…）");
+				} catch (partialErr) {
+					warn("onPartial 回调异常", partialErr);
+				}
+				const text = await this.recognize(blob, this.options.language ?? "zh-CN", {
+					wake,
+					barge,
+					durationMs,
+				});
+				if (segmentEpoch !== this.epoch) return;
+				const trimmed = typeof text === "string" ? text.trim() : "";
+				const elapsedMs = Date.now() - started;
+				this.options.onSegment?.({
+					bytes: blob.size,
+					ms: elapsedMs,
+					text: trimmed,
+					wake,
+					barge,
+					...diagnostics,
+				});
+				if (trimmed !== "") this.options.onFinal?.(trimmed, { endedAt, durationMs, asrMs: elapsedMs, wake, barge });
+			} catch (error) {
+				if (segmentEpoch !== this.epoch) return;
+				this.options.onSegment?.({
+					bytes: blob.size,
+					ms: Date.now() - started,
+					text: "",
+					wake,
+					barge,
+					error: String(error?.message ?? error),
+				});
+				warn("转写失败", error);
+				this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
+			} finally {
+				this.pendingCount = Math.max(0, this.pendingCount - 1);
+				this.busy = this.pendingCount > 0;
+				if (!this.busy) {
+					try {
+						this.options.onPartial?.("");
+					} catch {
+						// 忽略。
+					}
+				}
+			}
+		};
+
+		const chained = this.recognizeChain.then(run, run);
+		this.recognizeChain = chained.then(() => {}, () => {});
+		return chained;
 	}
 }

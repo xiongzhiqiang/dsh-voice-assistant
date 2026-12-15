@@ -22,7 +22,7 @@
  */
 import { splitForSpeech, stripForSpeech } from "./text.js";
 import { SPEECH_CHUNK_MAX } from "./constants.js";
-import { synthesize, warn } from "./runtime.js";
+import { synthesize, synthesizeLocal, warn } from "./runtime.js";
 
 /** cancel 之后的静默间隔（毫秒）。见文件头注释。 */
 const CANCEL_SETTLE_MS = 60;
@@ -97,19 +97,43 @@ export class Speaker {
 		this.getConfig = options.getConfig;
 		this.onStart = options.onStart ?? (() => {});
 		this.onChunk = options.onChunk ?? (() => {});
+		this.onPlaybackStart = options.onPlaybackStart ?? (() => {});
+		this.onPlaybackEnd = options.onPlaybackEnd ?? (() => {});
+		this.onAudioReference = options.onAudioReference ?? null;
+		this.onAudioReferenceStop = options.onAudioReferenceStop ?? null;
 		/** 当前代：每次 cancel 递增，用来让在途的异步链自废。 */
 		this.generation = 0;
-		/** 正在播放的 HTMLAudioElement（http 引擎用）。 */
+		/** 正在播放的 HTMLAudioElement（兜底用）。 */
 		this.audio = null;
+		/** 复用的 WebAudio 播放上下文、当前节点与立即结束回调（cancel 时必须 resolve，绝不能悬挂）。 */
+		this.playCtx = null;
+		this.activeSource = null;
+		this.activeFinish = null;
 		this.speaking = false;
 		/** 当前播到第几句（onChunk 的 index，从 0 起）。 */
 		this.chunkCursor = 0;
 	}
 
-	/** 立刻停止播报（幂等）。 */
+	/** 立刻停止播报（幂等；必须立刻 resolve 在途播放 Promise，防止悬挂锁死状态机与麦克风）。 */
 	cancel() {
 		this.generation += 1;
 		this.speaking = false;
+		if (this.activeSource !== null) {
+			const src = this.activeSource;
+			this.activeSource = null;
+			try {
+				src.onended = null;
+				src.stop();
+				src.disconnect();
+			} catch {
+				// 节点已结束，忽略。
+			}
+			try {
+				this.onAudioReferenceStop?.(Date.now());
+			} catch {
+				// 忽略。
+			}
+		}
 		if (this.audio !== null) {
 			try {
 				this.audio.pause();
@@ -118,6 +142,15 @@ export class Speaker {
 				// 音频已被回收，忽略。
 			}
 			this.audio = null;
+		}
+		if (typeof this.activeFinish === "function") {
+			const finish = this.activeFinish;
+			this.activeFinish = null;
+			try {
+				finish();
+			} catch {
+				// 忽略。
+			}
 		}
 		const synth = globalThis.speechSynthesis;
 		if (synth) {
@@ -146,21 +179,37 @@ export class Speaker {
 		// 光标在 cancel 之后归零：每次 speak 都是一条新的话头。
 		this.chunkCursor = 0;
 		this.onStart(cleaned);
+		this.onPlaybackStart();
 		this.speaking = true;
+		let usedWebAudio = false;
 		try {
 			if (config.tts.engine === "http" && config.tts.httpReady) {
 				try {
-					await this.speakViaHttp(chunks, config, generation);
+					usedWebAudio = await this.speakViaFetchedWav(chunks, config, generation, (chunk) => synthesize(chunk));
 					return { spoken: true, reason: "http" };
 				} catch (error) {
-					// 上游不可用时**不能哑火**：退回系统语音，用户至少能听见。
-					warn("上游 TTS 失败，退回系统语音：", error?.message ?? error);
+					// 上游不可用时**不能哑火**：退回本机/系统语音，用户至少能听见。
+					warn("上游 TTS 失败，退回本机语音：", error?.message ?? error);
+				}
+			}
+			// 优先走本机宿主 WAV 合成 + AudioContext 播放：
+			// 同时激活 Chromium WebRTC AEC3 与录音段级 NLMS 回音相减，并彻底消灭 SAPI5 早触发 onend。
+			if (config.tts.localReady === true && this.canUseWebAudio()) {
+				try {
+					usedWebAudio = await this.speakViaFetchedWav(chunks, config, generation, (chunk) =>
+						synthesizeLocal(chunk, { rate: config.tts.rate, voice: config.tts.voice }),
+					);
+					return { spoken: true, reason: "local-wav" };
+				} catch (error) {
+					warn("本机 WAV TTS 失败，退回浏览器 speechSynthesis：", error?.message ?? error);
 				}
 			}
 			await this.speakViaBrowser(chunks, config, generation);
 			return { spoken: true, reason: "browser" };
 		} finally {
-			if (generation === this.generation) this.speaking = false;
+			const interrupted = generation !== this.generation;
+			if (!interrupted) this.speaking = false;
+			this.onPlaybackEnd({ interrupted, webAudio: usedWebAudio });
 		}
 	}
 
@@ -189,11 +238,15 @@ export class Speaker {
 				utterance.pitch = 1;
 				if (voice) utterance.voice = voice;
 				let done = false;
+				let timer = null;
 				const finish = () => {
 					if (done) return;
 					done = true;
+					if (timer !== null) clearTimeout(timer);
+					if (this.activeFinish === finish) this.activeFinish = null;
 					resolve();
 				};
+				this.activeFinish = finish;
 				utterance.onend = finish;
 				// `interrupted`/`canceled` 是主动取消的产物，不算错误。
 				utterance.onerror = finish;
@@ -205,40 +258,177 @@ export class Speaker {
 				}
 				// 安全兜底：个别浏览器不触发 onend（尤其切标签页后），
 				// 按字数估一个上限，避免整条播报链永远挂住。
-				setTimeout(finish, Math.max(3000, chunk.length * 320));
+				timer = setTimeout(finish, Math.max(3000, chunk.length * 320));
 			});
 			// cancel 后立即 speak 会被吞掉，这里给一帧间隔。
 			await new Promise((resolve) => setTimeout(resolve, CANCEL_SETTLE_MS));
 		}
 	}
 
+	/** 当前环境是否支持 WebAudio 解码播放。 */
+	canUseWebAudio() {
+		const Ctor = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+		return typeof Ctor === "function";
+	}
+
+	/** 在用户手势内预解锁 WebAudio 播放上下文，避免首次语音播报因浏览器自动播放策略停在 suspended。 */
+	unlock() {
+		try {
+			const ctx = this.ensurePlayContext();
+			if (ctx && ctx.state === "suspended" && typeof ctx.resume === "function") {
+				ctx.resume().catch(() => {});
+			}
+		} catch {
+			// 忽略。
+		}
+	}
+
+	/** 复用单个播放 AudioContext，避免每句重建引发硬件延迟抖动。 */
+	ensurePlayContext() {
+		const Ctor = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+		if (typeof Ctor !== "function") return null;
+		if (this.playCtx === null || this.playCtx.state === "closed") {
+			this.playCtx = new Ctor();
+		}
+		return this.playCtx;
+	}
+
 	/**
-	 * 用上游音频逐句播。
+	 * 把 WAV/音频 Blob 经 AudioContext 播放，并在起播瞬间把精确波形与时间戳喂入 AEC 时间轴。
+	 * 若 AudioContext 不可用则退回 HTMLAudioElement。
+	 */
+	async playAudioBlob(blob, playbackRate, generation) {
+		const ctx = this.ensurePlayContext();
+		if (ctx !== null && typeof ctx.decodeAudioData === "function" && typeof ctx.createBufferSource === "function") {
+			if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+				await Promise.race([
+					ctx.resume().catch(() => {}),
+					new Promise((resolve) => setTimeout(resolve, 350)),
+				]);
+			}
+			// 仅当 AudioContext 真正处于 running 时走 WebAudio；
+			// 若因浏览器自动播放策略仍停在 suspended，立刻退回 HTMLAudioElement/speechSynthesis，绝不死等 onended。
+			if (ctx.state === "running") {
+				const arrayBuf = await blob.arrayBuffer();
+				if (generation !== this.generation) return true;
+				const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+				if (generation !== this.generation) return true;
+
+				await new Promise((resolve) => {
+					const source = ctx.createBufferSource();
+					source.buffer = decoded;
+					const effectiveRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+					source.playbackRate.value = effectiveRate;
+					source.connect(ctx.destination);
+					this.activeSource = source;
+
+					let settled = false;
+					let safetyTimer = null;
+					const finish = () => {
+						if (settled) return;
+						settled = true;
+						if (safetyTimer !== null) {
+							clearTimeout(safetyTimer);
+							safetyTimer = null;
+						}
+						if (this.activeFinish === finish) this.activeFinish = null;
+						if (this.activeSource === source) this.activeSource = null;
+						try {
+							source.onended = null;
+							source.disconnect();
+						} catch {
+							// 忽略。
+						}
+						resolve();
+					};
+					this.activeFinish = finish;
+					source.onended = finish;
+
+					// 安全上限：即使浏览器切标签或音频设备切换漏发 onended，也绝不永久悬挂。
+					const durationMs = Number.isFinite(decoded?.duration)
+						? Math.ceil((decoded.duration / effectiveRate) * 1000)
+						: 3000;
+					safetyTimer = setTimeout(finish, Math.max(4000, durationMs + 2500));
+
+					const startedAtMs = Date.now();
+					if (typeof this.onAudioReference === "function" && decoded?.numberOfChannels > 0) {
+						try {
+							this.onAudioReference(decoded.getChannelData(0), decoded.sampleRate, {
+								startedAtMs,
+								playbackRate: effectiveRate,
+							});
+						} catch {
+							// 参考写入失败不影响播报。
+						}
+					}
+					try {
+						source.start(0);
+					} catch {
+						finish();
+					}
+				});
+				return true;
+			}
+		}
+
+		// 降级：AudioContext 不可用或被自动播放策略挂起时走 HTMLAudioElement。
+		const url = URL.createObjectURL(blob);
+		try {
+			await new Promise((resolve, reject) => {
+				const audio = new Audio(url);
+				this.audio = audio;
+				let settled = false;
+				const finish = (err = null) => {
+					if (settled) return;
+					settled = true;
+					if (this.activeFinish === finish) this.activeFinish = null;
+					if (err) reject(err);
+					else resolve();
+				};
+				this.activeFinish = () => finish();
+				audio.playbackRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+				audio.onended = () => finish();
+				audio.onerror = () => finish(new Error("audio-playback-failed"));
+				audio.play().catch((err) => finish(err));
+			});
+		} finally {
+			URL.revokeObjectURL(url);
+			this.audio = null;
+		}
+		return false;
+	}
+
+	/**
+	 * 逐句拉取 WAV 并播放（带下一句预取流水线，句间零停顿）。
 	 * @param chunks - 句子片段。
 	 * @param config - 归一化配置。
 	 * @param generation - 调用时的代号。
+	 * @param fetchFn - `(chunk) => Promise<{ blob }>`。
+	 * @returns 是否走了 WebAudio 播放通路。
 	 */
-	async speakViaHttp(chunks, config, generation) {
-		for (const chunk of chunks) {
-			if (generation !== this.generation) return;
+	async speakViaFetchedWav(chunks, config, generation, fetchFn) {
+		const isHttp = fetchFn === synthesize || config.tts.engine === "http";
+		// 本机 WAV TTS 已在服务端设置 SAPI5 语速，客户端保持 1.0；上游 HTTP TTS 由客户端按 rate 播放。
+		const playbackRate = isHttp && config.tts.httpReady ? config.tts.rate : 1;
+		let usedWebAudio = false;
+		let prefetched = chunks.length > 0 ? fetchFn(chunks[0]) : null;
+
+		for (let i = 0; i < chunks.length; i += 1) {
+			if (generation !== this.generation) return usedWebAudio;
+			const chunk = chunks[i];
+			const currentPromise = prefetched ?? fetchFn(chunk);
+			// 边播当前句、边在后台预合成下一句，消除多句之间的拼接停顿。
+			prefetched = i + 1 < chunks.length ? fetchFn(chunks[i + 1]).catch((err) => ({ __error: err })) : null;
+
 			this.onChunk(chunk, this.chunkCursor);
 			this.chunkCursor += 1;
-			const { blob } = await synthesize(chunk);
-			if (generation !== this.generation) return;
-			const url = URL.createObjectURL(blob);
-			try {
-				await new Promise((resolve, reject) => {
-					const audio = new Audio(url);
-					this.audio = audio;
-					audio.playbackRate = config.tts.rate;
-					audio.onended = () => resolve();
-					audio.onerror = () => reject(new Error("audio-playback-failed"));
-					audio.play().catch(reject);
-				});
-			} finally {
-				URL.revokeObjectURL(url);
-				this.audio = null;
-			}
+			const res = await currentPromise;
+			if (res && res.__error) throw res.__error;
+			if (generation !== this.generation) return usedWebAudio;
+
+			const viaWebAudio = await this.playAudioBlob(res.blob, playbackRate, generation);
+			if (viaWebAudio) usedWebAudio = true;
 		}
+		return usedWebAudio;
 	}
 }

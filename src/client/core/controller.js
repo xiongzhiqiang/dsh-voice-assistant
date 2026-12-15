@@ -60,12 +60,13 @@ import { findWake } from "./wakeword.js";
 import { Speaker } from "./tts.js";
 import { VoiceSession } from "./session.js";
 import { TurnGate } from "./turn.js";
-import { EchoGuard, detectEcho } from "./echo.js";
+import { EchoGuard, detectEcho, stripMixedEcho } from "./echo.js";
+import { AcousticEchoCanceller } from "./audio/aec.js";
 import { QuestionBridge, matchAnswer, speakQuestion } from "./questions.js";
 import { playChime, unlockAudio } from "./chime.js";
 import { createPlaybackLedger, createSeqWatermark, withinCatchup } from "./ledger.js";
 import {
-	polish, route, delegate, reports as fetchReports, interactions as fetchInteractions,
+	polish, route, polishAndRoute, delegate, reports as fetchReports, interactions as fetchInteractions,
 	taskAnnounce, taskReply, taskRef, taskAppend,
 	listExperts, addExpert, removeExpert,
 	listSessions, createSession, switchSession, closeSession,
@@ -91,7 +92,7 @@ import {
 	ORDER_CANCELLED_TEXT,
 } from "./work-order.js";
 import { classifySmallTalk } from "./small-talk.js";
-import { isBargeWorthy, isBargeCue, bargeMinChars } from "./barge-policy.js";
+import { isBargeWorthy, isBargeCue, bargeCueKind, bargeMinChars } from "./barge-policy.js";
 
 /** 通知在界面上停留的时长（毫秒）。 */
 const NOTICE_TTL_MS = 4200;
@@ -396,6 +397,10 @@ export class VoiceController {
 		this.thinkArmUntil = 0;
 		/** 打断诊断流水（最近 12 条），真机探针据此判定"到底打没打断"。 */
 		this.bargeLog = [];
+		/** 最近一次打断触发时刻（避免提前探针秒停 TTS 后，同一句纯叫停词又落进 ACTIVE 当指令提交）。 */
+		this.lastBargeAt = 0;
+		/** 播报期段内提前探针听到的非叫停正文：若整段收尾被回声/空文本丢弃，靠它兜底入队不丢话头。 */
+		this.pendingPeekBarge = null;
 
 		/**
 		 * 被打断资格挡下的片段（最近 12 条，V2.7）。
@@ -483,12 +488,15 @@ export class VoiceController {
 		this.turnGate = new TurnGate({
 			silenceMs: Number.isFinite(turn.silenceMs) ? turn.silenceMs : SILENCE_SUBMIT_MS,
 			maxTurnMs: turn.maxTurnMs,
+			shouldDefer: () => this.isUserStillSpeaking(),
 			onCommit: (payload) => this.handleTurnCommit(payload),
 		});
 
 		// 播报时关麦只覆盖"播报期间"，而回声常出现在 `onend` 之后的那几百
 		// 毫秒里。再补一道文本级防线：识别到的话若就是助手刚说的，丢掉。
 		this.echoGuard = new EchoGuard();
+		// 声学回声消除 + 自适应尾音衰减闸（涵盖 WebAudio NLMS 参考与 SAPI5 尾音抑制）。
+		this.aec = new AcousticEchoCanceller();
 
 		/**
 		 * 内置识别的接线选择（`local` = 项目自有实现，`remote` = 旧插件兜底）。
@@ -513,6 +521,24 @@ export class VoiceController {
 				// 播报中的当前句显示在 HUD 上，用户能对上"现在念到哪"。
 				this.patch({ partial: chunk });
 				this.recordSpokenChunk(chunk, index);
+				// 逐句刷新回声窗口时间戳与单句粒度：长播报尾句永不过期，且无标点尾音剥离更精准。
+				this.echoGuard.remember(chunk);
+			},
+			onPlaybackStart: () => {
+				this.aec.notifyPlaybackStart();
+			},
+			onPlaybackEnd: (info) => {
+				this.aec.notifyPlaybackEnd(info);
+				// 自然播完且未在录制人声段时，清掉预录缓冲中的尾音残片（覆盖 wakeAck/speakAside/主播报）。
+				if (info?.interrupted !== true && this.engine?.inSpeech !== true) {
+					this.engine?.clearPreRoll?.();
+				}
+			},
+			onAudioReference: (samples, sampleRate, meta) => {
+				this.aec.feedReference(samples, sampleRate, meta);
+			},
+			onAudioReferenceStop: (stoppedAtMs) => {
+				this.aec.truncateReference(stoppedAtMs);
 			},
 		});
 
@@ -766,6 +792,7 @@ export class VoiceController {
 		 * 分开存是为了不污染唤醒应答那条诊断流水的语义。
 		 */
 		this.asideSpeaking = false;
+		this.asideInterruptible = false;
 
 		/**
 		 * 正在等用户确认的**任务结果**（V2.5 需求 3）。`null` = 没有在等。
@@ -1281,7 +1308,13 @@ export class VoiceController {
 			steer: this.thinkListeningEnabled(),
 			barge: this.bargeEnabled(),
 		});
-		applyListeningPolicy(this.engine, policy, { echoGuardPending: this.echoTimer !== null });
+		const status = this.machine.get();
+		applyListeningPolicy(this.engine, policy, {
+			echoGuardPending: this.echoTimer !== null,
+			barge:
+				(status === STATES.SPEAKING && this.bargeEnabled()) ||
+				(status === STATES.THINKING && this.thinkListeningEnabled()),
+		});
 		return policy;
 	}
 
@@ -1291,8 +1324,17 @@ export class VoiceController {
 		const handlers = () => ({
 			language: this.config.language,
 			maxSegmentMs: this.config.asr.maxSegmentMs ?? 15000,
+			aec: this.aec,
 			onPartial: (text) => this.handlePartial(text),
-			onFinal: (text) => this.handleFinal(text),
+			onFinal: (text, meta) => this.handleFinal(text, meta),
+			onBargeCheck: (blob, meta) => this.handleBargeCheck(blob, meta),
+			onSpeechStart: () => {
+				// 用户开始说下半句时立刻重置静音提交倒计时，避免前半句在说话中途被抢先提交。
+				if (this.machine.get() === STATES.ACTIVE && this.turnGate.pending) {
+					this.turnGate.arm(0);
+					this.patch({ pendingDueAt: this.turnGate.deadline });
+				}
+			},
 			// V2.4.4：每段音频的识别流水（字节数/耗时/原文/是否唤醒段）都留一条，
 			// 排障时能一眼区分「没录到」「被下限丢掉」「识别成别的字」。
 			onSegment: (info) => this.recordSegment(info),
@@ -1333,6 +1375,7 @@ export class VoiceController {
 	 */
 	start() {
 		unlockAudio();
+		this.speaker.unlock?.();
 		if (this.snapshot.engine === "none") {
 			this.notice("当前浏览器既没有 Web Speech，也没有配置上游 ASR，无法启用语音。", "error");
 			return false;
@@ -1370,6 +1413,7 @@ export class VoiceController {
 	 */
 	wake() {
 		unlockAudio();
+		this.speaker.unlock?.();
 		const status = this.machine.get();
 		if (status === STATES.OFF) {
 			this.start();
@@ -1422,6 +1466,15 @@ export class VoiceController {
 		// 重新下发的结果与迁移时完全一致。
 		const wakeListening = to === STATES.STANDBY || to === STATES.SLEEPING;
 		this.engine.setWakeMode?.(wakeListening);
+		this.engine.setBargeMode?.(
+			(to === STATES.SPEAKING && this.bargeEnabled()) ||
+			(to === STATES.THINKING && this.thinkListeningEnabled()),
+		);
+		// 任何状态迁移都强制解除残留的旁白标记与软静音，杜绝麦克风被旧旁白锁死。
+		this.asideSpeaking = false;
+		this.asideInterruptible = false;
+		this.engine.setSoftMuted?.(false);
+		if (to !== STATES.ACTIVE && this.engine) this.engine.mutedUntil = 0;
 
 		if (to === STATES.SLEEPING) {
 			clearTimeout(this.idleTimer);
@@ -1457,6 +1510,7 @@ export class VoiceController {
 			this.echoTimer = null;
 			this.turnGate.reset();
 			this.echoGuard.reset();
+			this.aec.reset();
 			// V2.4.8：工单一起丢 —— 助手已经哑了，留着只会
 			// 在下次启用时把一句"确认"错配到一张旧工单上。
 			this.discardWorkOrder("dropped", "off");
@@ -1512,8 +1566,16 @@ export class VoiceController {
 			// 的 onend 可能在音频真正放完之前就触发，外放设备还有余响。
 			// 立刻开麦就会把自己刚念的尾音录回去、当成新指令提交 ——
 			// 这正是"自说自话"的声学入口。留 700ms 从物理上切断这条路。
-			if (from === STATES.SPEAKING) this.armEchoGuard();
-			else if (!this.engine.wanted) this.engine.start();
+			if (from === STATES.SPEAKING) {
+				// 自然播完（SPEAK_END）时清掉留在预录/段缓冲里的 TTS 尾音，并在 700ms 余响期内静音丢帧，
+				// 防止全双工常开麦模式下把助手自己刚念完的尾音当成用户新指令。
+				// 用户插话（INTERRUPT）时不清空，让插话的后半句无缝录全。
+				if (event === EVENTS.SPEAK_END) {
+					this.engine.reset?.();
+					this.engine.muteFor?.(ECHO_GUARD_MS);
+				}
+				this.armEchoGuard();
+			} else if (!this.engine.wanted) this.engine.start();
 			return;
 		}
 
@@ -1701,6 +1763,18 @@ export class VoiceController {
 		}
 		this.asrLog.push(entry);
 		if (this.asrLog.length > 20) this.asrLog.shift();
+		// 播报期段内提前探针已录到真实插话，若完整段收尾为空/被丢，兜底把探针正文送进 TurnGate，避免丢失话头。
+		if (
+			this.pendingPeekBarge !== null &&
+			this.machine.get() === STATES.ACTIVE &&
+			!this.turnGate.pending &&
+			(entry.dropped === true || !entry.text) &&
+			Date.now() - this.pendingPeekBarge.at < 4500
+		) {
+			const rescued = this.pendingPeekBarge.text;
+			this.pendingPeekBarge = null;
+			this.pushFragment(rescued);
+		}
 		return entry;
 	}
 
@@ -1824,7 +1898,7 @@ export class VoiceController {
 			}
 			return;
 		}
-		if (status === STATES.ACTIVE) {
+		if (status === STATES.ACTIVE && !this.isInterruptibleSpeaking()) {
 			// 唤醒词在已唤醒状态下也吸收掉（"小凤，小凤帮我…"）。
 			const hit = findWake(text_, { ...this.wakeOptions(), inline: true });
 			this.patch({ partial: hit.hit ? hit.rest : text_ });
@@ -1849,21 +1923,191 @@ export class VoiceController {
 	 *
 	 * @param text - 一段识别文本。
 	 */
-	async handleFinal(text) {
-		const content = String(text ?? "").trim();
-		if (content === "") return;
+	/** 当前是否处于可语音打断的播报态（常规 SPEAKING 或可打断的规则/查询旁白）。 */
+	isInterruptibleSpeaking() {
 		const status = this.machine.get();
+		if (status === STATES.SPEAKING) return true;
+		return status === STATES.ACTIVE && this.asideSpeaking === true && this.asideInterruptible === true;
+	}
+
+	/**
+	 * 执行播报期打断动作：抓话头、记流水、停 TTS、切回 ACTIVE 并按需推入本轮门槛。
+	 * @param fragment - 已剥唤醒词的打断正文。
+	 * @param options - `{ from, pushToTurnGate, meta }`。
+	 */
+	commitBargeInterrupt(fragment, { from = "asr", pushToTurnGate = true, meta = null } = {}) {
+		this.captureThread(fragment);
+		this.bargeLog.push({ at: Date.now(), from, text: fragment.slice(0, 60) });
+		if (this.bargeLog.length > 12) this.bargeLog.shift();
+		this.lastBargeAt = Date.now();
+		if (this.asideSpeaking) {
+			this.asideSpeaking = false;
+			this.asideInterruptible = false;
+			this.engine.setBargeMode?.(false);
+		}
+		this.speaker.cancel();
+		if (this.machine.get() !== STATES.ACTIVE) this.machine.send(EVENTS.INTERRUPT);
+		const pureCue = bargeCueKind(fragment) === "cue";
+		// 纯叫停提示词（「停」「停一下」「等一下」「别说了」等）：停播报并提示「已停下，请讲」，不送 LLM；
+		// 改口意图词（「换一个」「讲正事」等）与带实质内容的插话直接显示/推入话头。
+		if (pureCue) {
+			this.pendingPeekBarge = null;
+			// 纯叫停词（如「停」「停一下」）停掉 TTS 后，立刻清掉段缓冲并短暂静默 380ms，
+			// 截断 Windows SAPI5 音频硬件缓冲里还没排空的最后几个字，防止尾音落进 ACTIVE 当用户话录入。
+			this.engine.reset?.();
+			this.engine.muteFor?.(380);
+			this.notice("已停下，请讲。", "info");
+			if (!this.turnGate.pending) this.patch({ partial: "" });
+			return;
+		}
+		if (pushToTurnGate) {
+			this.pendingPeekBarge = null;
+			// 整段插话已完整入队：清掉预录并短暂排空 SAPI5 取消尾音，防止紧跟一段尾音回声。
+			this.engine.clearPreRoll?.();
+			this.engine.muteFor?.(350);
+			this.pushFragment(fragment, meta);
+		} else {
+			this.pendingPeekBarge = { text: fragment, at: Date.now(), epoch: meta?.epoch ?? this.engine?.epoch };
+			this.patch({ partial: fragment });
+		}
+	}
+
+	/**
+	 * 播报期段内提前探针：用户开口插话未说完时即做轻量转写校验，
+	 * 确认不是回声后**立刻停掉 TTS**，但不中断正在录的整句，让后半句在安静环境里录全。
+	 */
+	async handleBargeCheck(blob, meta) {
+		if (!this.isInterruptibleSpeaking() || !this.bargeEnabled() || Date.now() < this.bargeArmUntil) return;
+		if (typeof this.engine?.recognize !== "function") return;
+		let text = "";
+		try {
+			text = await this.engine.recognize(blob, this.config.language, meta);
+		} catch {
+			return;
+		}
+		if (!this.isInterruptibleSpeaking() || !this.bargeEnabled() || Date.now() < this.bargeArmUntil) return;
+		if (this.engine?.epoch !== undefined && meta?.epoch !== undefined && meta.epoch !== this.engine.epoch) return;
+		const rawContent = String(text ?? "").trim();
+		if (rawContent === "") return;
+		const directCue = bargeCueKind(rawContent) === "cue" && rawContent.length >= 2;
+		let content = rawContent;
+		if (!directCue) {
+			const mixed = stripMixedEcho(rawContent, this.echoGuard.spoken, {
+				strictTail: true,
+				keepShort: (t) => isBargeCue(t),
+			});
+			if (mixed.stripped && mixed.text === "") return;
+			content = mixed.stripped ? mixed.text : rawContent;
+			if (this.config.turn?.echoGuard !== false && this.echoGuard.check(content).echo) return;
+			if (detectEcho(content, this.echoGuard.spoken, { minLength: 2 }).echo) return;
+		}
+		const hit = findWake(content, { ...this.wakeOptions(), inline: true });
+		const fragment = (hit.hit ? hit.rest : content).trim();
+		if (!directCue) {
+			const worthy = isBargeWorthy(fragment, this.echoGuard.spoken, {
+				minChars: bargeMinChars(this.config),
+			});
+			if (!worthy.worthy) return;
+		}
+		// 段内探针不因单字「停」抢停播报（避免环境音半截被误判成单字），等整段收尾再确认。
+		if (fragment.length < 2) return;
+		this.commitBargeInterrupt(fragment, { from: "asr-peek", pushToTurnGate: false, meta });
+	}
+
+	async handleFinal(text, meta = null) {
+		const rawContent = String(text ?? "").trim();
+		if (rawContent === "") return;
+		const status = this.machine.get();
+
+		// 若播报期/刚打断或播报刚结束的窗口内，片段头部/尾部混入了 TTS 回声，先精准剥离回声边沿；
+		// 若剥离后无有效用户正文（如「庭亭举头望明月」「我活儿是干不完的」），直接按回声丢弃，避免误打断或误入队。
+		let content = rawContent;
+		const asideBarge = status === STATES.ACTIVE && this.asideSpeaking === true && this.asideInterruptible === true;
+		const inBargeSpeaking = status === STATES.SPEAKING || asideBarge;
+		// 独立的明确叫停词（如「停一下」「别说了」）：即便播报文案里碰巧提到了「停一下」
+		// （例如使用帮助「播报时说停一下可以随时打断」），播报期也绝不能被当成回声吞掉。
+		const directStopCue =
+			inBargeSpeaking &&
+			this.bargeEnabled() &&
+			Date.now() >= this.bargeArmUntil &&
+			bargeCueKind(rawContent) === "cue";
+		const recentBarge = status === STATES.ACTIVE && !asideBarge && this.lastBargeAt > 0 && Date.now() - this.lastBargeAt < 5000;
+		const awaitingShortReply =
+			this.pendingWorkOrder !== null ||
+			this.pendingAppend !== null ||
+			this.pendingTaskConfirm !== null ||
+			this.questions?.current !== null;
+		const inTailStripWindow =
+			inBargeSpeaking ||
+			recentBarge ||
+			(!awaitingShortReply && status === STATES.ACTIVE && this.aec.inPostSpeechWindow(3500));
+		if (this.config.turn?.echoGuard !== false && inTailStripWindow && !directStopCue) {
+			const mixed = stripMixedEcho(rawContent, this.echoGuard.spoken, {
+				strictTail: recentBarge || inBargeSpeaking,
+				keepShort: (t) => isBargeCue(t),
+			});
+			if (mixed.stripped) {
+				if (mixed.text === "") {
+					warn("丢弃混入尾音的回声", rawContent);
+					if (inBargeSpeaking) {
+						this.recordBargeRejected("speaking", rawContent, { reason: "echo-ish", chars: rawContent.length, ratio: 1 });
+					}
+					this.patch({ partial: "" });
+					if (
+						status === STATES.ACTIVE &&
+						!asideBarge &&
+						this.pendingPeekBarge !== null &&
+						Date.now() - this.pendingPeekBarge.at < 4500 &&
+						!this.turnGate.pending
+					) {
+						const rescued = this.pendingPeekBarge.text;
+						this.pendingPeekBarge = null;
+						this.pushFragment(rescued, meta);
+					}
+					return;
+				}
+				// 播报态只在剥离后的正文确实够格打断时才采用剥离结果；
+				// 若剥离后剩的仍是短回声碎片（如「查寻任务状态正」剩「状态正」），保留原串交给 isBargeWorthy 判 echo-ish。
+				if (!inBargeSpeaking || isBargeWorthy(mixed.text, this.echoGuard.spoken, { minChars: bargeMinChars(this.config) }).worthy) {
+					content = mixed.text;
+				}
+			}
+		}
 
 		// ── 回声抑制 ──────────────────────────────────────────────────────
 		//
 		// 助手自己刚念的话被麦克风录回来，绝不能当成用户指令 —— 那是
 		// "自说自话"闭环的声学入口。放在状态分支**之前**：任何状态下
 		// 识别到的回声都该丢掉（播报余响可能在状态已切走之后才送达）。
-		if (this.config.turn?.echoGuard !== false) {
-			const echo = this.echoGuard.check(content);
+		if (this.config.turn?.echoGuard !== false && !directStopCue) {
+			const postSpeech =
+				!awaitingShortReply &&
+				!inBargeSpeaking &&
+				status !== STATES.THINKING &&
+				(this.aec.inPostSpeechWindow(3500) || recentBarge);
+			let echo = this.echoGuard.check(content, {
+				fuzzy: !awaitingShortReply && !inBargeSpeaking && status !== STATES.THINKING,
+			});
+			// 播报刚结束或刚打断的 3.5s 窗口内，收紧到 2 字比对，堵住 SAPI5 早发 onend / cancel 排空漏出的 2–3 字尾音。
+			// 若正等用户对工单/追问/提问做简短确认（如「确认」「好的」），不启用 2 字尾音紧闸，避免把用户的「确认」当成「确认吗」的回声吞掉。
+			if (!echo.echo && postSpeech) {
+				const tailEcho = detectEcho(content, this.echoGuard.spoken, { minLength: 2, fuzzy: false });
+				if (tailEcho.echo) echo = tailEcho;
+			}
 			if (echo.echo) {
 				warn("丢弃识别到的回声", echo.matched);
 				this.patch({ partial: "" });
+				// 若整段因为混了过多回声被拦，但提前探针已可靠听到用户插话，用探针正文兜底入队。
+				if (
+					status === STATES.ACTIVE &&
+					this.pendingPeekBarge !== null &&
+					Date.now() - this.pendingPeekBarge.at < 4500 &&
+					!this.turnGate.pending
+				) {
+					const rescued = this.pendingPeekBarge.text;
+					this.pendingPeekBarge = null;
+					this.pushFragment(rescued, meta);
+				}
 				return;
 			}
 		}
@@ -1882,12 +2126,12 @@ export class VoiceController {
 			// 唤醒词后面带的内容同样进轮次门槛：用户可能还要接着说。
 			// 带了内容就**不出声应答** —— 用户已经说出来了，再念「我在，请说」
 			// 只会挡在他自己的指令前面（应答期间关麦，下一段还会被吞掉）。
-			if (hit.rest !== "") this.pushFragment(hit.rest);
+			if (hit.rest !== "") this.pushFragment(hit.rest, meta);
 			else void this.wakeAck();
 			return;
 		}
 
-		if (status === STATES.ACTIVE) {
+		if (status === STATES.ACTIVE && !asideBarge) {
 			this.armIdle();
 			// 已唤醒状态仍需剥掉可能的唤醒词前缀。
 			const hit = findWake(content, { ...this.wakeOptions(), inline: true });
@@ -1897,7 +2141,20 @@ export class VoiceController {
 				void this.wakeAck();
 				return;
 			}
-			this.pushFragment(fragment);
+			// 刚刚由段内探针触发过打断，完整段收尾若只是纯叫停词（如「停一下」），
+			// 不再送进 LLM（否则助手又会念一遍「已停止，请说」）。
+			if (
+				!this.turnGate.pending &&
+				this.lastBargeAt > 0 &&
+				Date.now() - this.lastBargeAt < 3500 &&
+				bargeCueKind(fragment) === "cue"
+			) {
+				this.pendingPeekBarge = null;
+				this.patch({ partial: "" });
+				return;
+			}
+			this.pendingPeekBarge = null;
+			this.pushFragment(fragment, meta);
 			return;
 		}
 
@@ -1922,7 +2179,7 @@ export class VoiceController {
 
 			// 思考期同样要挡回声：工单朗读、唤醒应答都可能在这时被录回来
 			// （它们走 speakAside，不改变状态机，于是在 THINKING 态出声）。
-			const thinkEcho = detectEcho(fragment, this.echoGuard.spoken, { minLength: 2 });
+			const thinkEcho = detectEcho(fragment, this.echoGuard.spoken, { minLength: 2, fuzzy: false });
 			if (thinkEcho.echo) {
 				warn("思考期丢弃回声", thinkEcho.matched);
 				this.patch({ partial: "" });
@@ -1970,53 +2227,34 @@ export class VoiceController {
 			return;
 		}
 		if (
-			status === STATES.SPEAKING &&
+			inBargeSpeaking &&
 			this.bargeEnabled() &&
 			Date.now() >= this.bargeArmUntil
 		) {
-			// V2.6 阶段 1：播报中听到了**非回声**的完整片段 —— 用户要插话。
-			// 通用回声闸的 4 字下限在播报态太松：TTS 分句里"我在""好的"
-			// 这类 2–3 字短句被录回去足以把自己的播报打断。这里对播报态
-			// 单独收紧到 2 字（并丢弃单字片段），是"无 AEC 阶段"的代价。
-			const tightEcho = detectEcho(content, this.echoGuard.spoken, { minLength: 2 });
-			if (tightEcho.echo) {
-				warn("播报期丢弃短回声", tightEcho.matched);
-				this.patch({ partial: "" });
-				return;
+			if (!directStopCue) {
+				const tightEcho = detectEcho(content, this.echoGuard.spoken, { minLength: 2, fuzzy: false });
+				if (tightEcho.echo) {
+					warn("播报期丢弃短回声", tightEcho.matched);
+					this.patch({ partial: "" });
+					return;
+				}
 			}
-			// V2.7（需求：容易被环境打断）：上面那道只挡"自己刚说的原句"，
-			// 挡不住环境里旁人的短促人声 —— 它们不是助手说的，轻松躲过回声
-			// 比对，然后把播报打断。这里加**资格**判据：净字符太短、或与播报
-			// 内容高度重叠（同音异形的回音变形体）一律不够格。
-			// 顺序：先剥唤醒词再判 —— 用户说「小凤，等一下」时，
-			// 中间那个"小凤"不该占用资格门槛的字数。
-			const bargeHit = findWake(content, { ...this.wakeOptions(), inline: true });
-			const bargeProbe = (bargeHit.hit ? bargeHit.rest : content).trim();
-			const worthy = isBargeWorthy(bargeProbe, this.echoGuard.spoken, {
-				minChars: bargeMinChars(this.config),
-			});
-			if (!worthy.worthy) {
-				this.recordBargeRejected("speaking", content, worthy);
-				this.patch({ partial: "" });
-				return;
+			if (!directStopCue) {
+				const bargeHit = findWake(content, { ...this.wakeOptions(), inline: true });
+				const bargeProbe = (bargeHit.hit ? bargeHit.rest : content).trim();
+				const worthy = isBargeWorthy(bargeProbe, this.echoGuard.spoken, {
+					minChars: bargeMinChars(this.config),
+				});
+				if (!worthy.worthy) {
+					this.recordBargeRejected("speaking", content, worthy);
+					this.patch({ partial: "" });
+					return;
+				}
 			}
-			// 顺序要紧：先抓断点（此时 `spokenChunks` 还在），再 cancel，
-			// 再发 INTERRUPT 迁到 ACTIVE，最后把这句话攒进新一轮。
 			const hit = findWake(content, { ...this.wakeOptions(), inline: true });
 			const fragment = (hit.hit ? hit.rest : content).trim();
-			// 单字片段（旧下限）照旧丢弃 —— 那是识别残渣。但**打断提示词**例外：
-			// 「停」只有一个字，却正是用户最直接的叫停方式，丢了它用户会以为
-			// 助手听不见（见 `barge-policy.js` 的 `BARGE_CUES`）。
 			if (fragment.length < 2 && !isBargeCue(fragment)) return;
-			this.captureThread(fragment);
-			this.bargeLog.push({ at: Date.now(), from: "asr", text: fragment.slice(0, 60) });
-			if (this.bargeLog.length > 12) this.bargeLog.shift();
-			this.speaker.cancel();
-			this.machine.send(EVENTS.INTERRUPT);
-			// cancel 会让在途的 handleTurnEnd 因 generation 失配而自废，
-			// 状态已是 ACTIVE，这句话按正常一轮走静音提交。
-			this.pushFragment(fragment);
-			this.notice("已停下，请讲。", "info");
+			this.commitBargeInterrupt(fragment, { from: "asr", pushToTurnGate: true, meta });
 			return;
 		}
 		// speaking 期间的非打断结果一律丢弃：那是上一代识别器的残留，
@@ -2109,7 +2347,58 @@ export class VoiceController {
 	 * 重复片段会被门槛丢掉（引擎 `onend` 重启时可能把同一句再送一遍）。
 	 * @param fragment - 片段文本。
 	 */
-	pushFragment(fragment) {
+	/** 用户此刻是否仍在开口或还有语音段在途识别（TurnGate 顺延提交判据，防只听半句话就抢答）。 */
+	isUserStillSpeaking() {
+		if (this.machine.get() !== STATES.ACTIVE) return false;
+		const engine = this.engine;
+		if (!engine) return false;
+		return engine.inSpeech === true || (engine.loudFrames ?? 0) > 0 || (engine.pendingCount ?? 0) > 0;
+	}
+
+	/**
+	 * 判断当前已攒文本是否像「未说完的半句话」（如「分析专家。」「帮我…」「然后…」）：
+	 * 命中的短小/悬空片段多给 450ms 停顿宽限，避免句中换气或想词被截成半句；
+	 * 已知的完整短回复（闲聊、工单确认/取消、叫停/续话词、问句）不加宽限，保持秒回。
+	 */
+	isLikelyIncompleteFragment(text) {
+		const raw = String(text ?? "").trim();
+		if (raw === "") return false;
+		if (/[?？]$/.test(raw)) return false;
+		if (classifySmallTalk(raw) !== null) return false;
+		if (classifyOrderReply(raw).action !== "unclear") return false;
+		if (isBargeCue(raw) || isResumeIntent(raw)) return false;
+		const norm = raw.replace(/[\s\p{P}\p{S}]/gu, "");
+		if (norm.length === 0) return false;
+		if (/(?:然后|但是|不过|而且|并且|所以|如果|因为|关于|就是|那个|帮我|麻烦|请你|让他|让她|叫|让|把|给|想|准备|打算|比如|或者|还有)$/.test(norm)) {
+			return true;
+		}
+		return norm.length <= 5;
+	}
+
+	/** 当前是否处于等待用户语音确认的状态（工单 / 追加 / 结果确认）。 */
+	isAwaitingConfirm() {
+		if (this.pendingWorkOrder !== null && this.pendingWorkOrder !== undefined && this.pendingWorkOrder.state === "pending") {
+			return true;
+		}
+		if (this.pendingAppend !== null && this.pendingAppend !== undefined) return true;
+		if (this.pendingTaskConfirm !== null && this.pendingTaskConfirm !== undefined) return true;
+		return false;
+	}
+
+	/**
+	 * 同步确认期的短句快速 VAD 档位：
+	 * 等待用户说「确认 / 好的 / 取消」时切到低门限短尾音档（50ms 起音、300ms 收尾），
+	 * 解决确认时反应迟钝、需要大声或重复说的问题；确认结束后自动切回常规整句档。
+	 */
+	syncConfirmVadMode() {
+		if (typeof this.engine?.setWakeMode !== "function") return;
+		const status = this.machine.get();
+		if (status === STATES.ACTIVE) {
+			this.engine.setWakeMode(this.isAwaitingConfirm());
+		}
+	}
+
+	pushFragment(fragment, meta = null) {
 		// 用户已经说出来了：把还没念完的唤醒应答掐掉。
 		// 应答只有几秒，但它**和用户的指令在抢同一段时间** ——
 		// 不掐的话，「小凤」之后紧接的那半句会在应答的尾音里被掩盖。
@@ -2121,9 +2410,43 @@ export class VoiceController {
 		// 抢答「确认」，若不掐，那句抢答会和朗读尾音叠在一起。
 		if (this.asideSpeaking) {
 			this.asideSpeaking = false;
+			this.asideInterruptible = false;
+			this.engine.setBargeMode?.(false);
 			this.speaker.cancel();
 		}
-		if (!this.turnGate.push(fragment)) return;
+
+		// 等待确认期间收到明确的确认/取消短词（如「确认」「好的」「算了」）：
+		// 立刻提交，不再白等 TurnGate 的 500ms 静音倒计时。
+		const awaitingConfirm = this.isAwaitingConfirm();
+		const normFrag = String(fragment ?? "").toLowerCase().replace(/[\s\p{P}\p{S}]/gu, "");
+		const instantConfirmHit =
+			awaitingConfirm &&
+			this.turnGate.text === "" &&
+			normFrag !== "" &&
+			(classifyOrderReply(fragment).action !== "unclear" ||
+				(this.pendingTaskConfirm !== null &&
+					/^(确认|好的?|可以|行|对|是的?|完成了?|满意|没问题|重做|重试|不满意|重新跑|改一版)$/.test(normFrag)));
+		if (instantConfirmHit) {
+			if (!this.turnGate.push(fragment, { elapsedSilenceMs: 0, extraDelayMs: 0 })) return;
+			this.awaitingFirstUtterance = false;
+			this.patch({ partial: "", pending: this.turnGate.text, pendingDueAt: this.turnGate.deadline });
+			this.turnGate.flush("confirm");
+			return;
+		}
+
+		// 仅补偿 ASR 推理耗时（且最多扣减 35% 静音阈值，绝不扣掉 VAD hangover 把 500ms 压成 80ms）；
+		// 若当前片段明显像半句话（如「分析专家」或以连词/介词结尾），额外给 450ms 换气想词宽限。
+		const previewText = `${this.turnGate.text}${fragment}`.trim();
+		const likelyIncomplete = this.stopSilenceMs < 1500 && this.isLikelyIncompleteFragment(previewText);
+		let elapsedSilenceMs = 0;
+		let extraDelayMs = 0;
+		if (likelyIncomplete) {
+			extraDelayMs = 450;
+		} else if (meta?.endedAt && !this.isUserStillSpeaking()) {
+			const asrDelay = Math.max(0, Date.now() - meta.endedAt);
+			elapsedSilenceMs = Math.min(asrDelay, Math.floor(this.stopSilenceMs * 0.35));
+		}
+		if (!this.turnGate.push(fragment, { elapsedSilenceMs, extraDelayMs })) return;
 		this.awaitingFirstUtterance = false;
 		// 先 push 再 armIdle：`armIdle` 要按"本轮在攒"抬高下限，
 		// 否则休眠静默会和静音提交撞在同一刻，睡着就把整轮丢了。
@@ -2247,7 +2570,12 @@ export class VoiceController {
 	 */
 	async trySmallTalk(text) {
 		if (this.smallTalkEnabled() !== true) return false;
-		const hit = classifySmallTalk(text);
+		const hit = classifySmallTalk(text, {
+			now: new Date(),
+			lastAnswer: this.snapshot.answer,
+			workers: this.config.routing?.workers ?? [],
+			pendingDelegations: this.snapshot.pendingDelegations ?? 0,
+		});
 		if (hit === null) return false;
 
 		this.smallTalkLog.push({ at: Date.now(), id: hit.id, matched: hit.matched, text: String(text).slice(0, 60) });
@@ -2257,7 +2585,7 @@ export class VoiceController {
 		// 叠在一起念，用户听到的是两句话混着说。
 		if (hit.action === "stop") this.speaker.cancel();
 
-		await this.speakAside(hit.reply);
+		await this.speakAside(hit.reply, { interruptible: true });
 
 		// `sleep`：念完再睡（`sleep()` 会 cancel 播报，先睡就等于没念）。
 		// 判据用 `machine.get()` 现读：`speakAside()` 期间用户可能已经打断。
@@ -2277,6 +2605,15 @@ export class VoiceController {
 	 * @returns 是否真的提交了（没有攒下内容时为 `false`）。
 	 */
 	submitTurn() {
+		if (this.asideSpeaking) {
+			this.asideSpeaking = false;
+			this.asideInterruptible = false;
+			this.engine.setBargeMode?.(false);
+			this.speaker.cancel();
+			this.notice("已停下，请讲。", "info");
+			this.patch({ partial: "" });
+			return true;
+		}
 		if (!this.turnGate.pending) return false;
 		this.turnGate.flush("manual");
 		return true;
@@ -2457,64 +2794,84 @@ export class VoiceController {
 
 		let text = raw;
 		let via = "off";
-		if (this.config.polish.enabled) {
-			try {
-				const result = await polish(raw, typeof options.resumeHint === "string" ? options.resumeHint : "");
-				if (generation !== this.generation) return;
-				if (typeof result?.text === "string" && result.text.trim() !== "") {
-					text = result.text.trim();
-					via = typeof result.via === "string" ? result.via : "llm";
-				}
-			} catch (error) {
-				// 润色失败不影响主链路：原话照发，但要让用户知道这次没润色。
-				warn("润色不可用", error);
-				this.notice("润色服务不可用，已按原话发送。", "warn");
-			}
-		}
-		this.patch({ heard: text, polishVia: via });
-
-		// ── 两层架构第一层：意图路由（润色之后、提交之前）──────────────
-		//
-		// 为什么在润色之后：路由模型拿到的是干净指令，分类质量更高。
-		// 为什么尊重"用户手动切换"：用户用跨会话功能**点名**了目标会话时，
-		// 那是比自动路由更强的意图表达 —— 路由让位，直到用户切回常驻。
-		//
-		// V1.3 起这里**不再切会话**：非 general 的 worker 走 /delegate 后台
-		// 执行，客户端留在根会话；worker 完成后由宿主汇总要点入队，再经
-		// /reports 按完成先后依次播报（见下面的轮询器）。
-		// 降级链：路由失败/关闭 → 进根 agent「小凤」；委托失败 → 也进根 agent。
-		// V2.4.8：意图识别出结果后**不立刻派单**，先念回一张工单等用户确认。
-		// 派单是有副作用的动作（后台专家真的会动文件、跑命令），而语音识别
-		// 必然有字错；靠一次识别就落地，派错的代价远大于多问一句。
-		let task = text;
+		let task = raw;
 		let workerId = "";
 		let workerLabel = "";
 		let routeVia = "";
-		if (
+		const canRoute =
 			this.config.routing?.enabled === true &&
 			Array.isArray(this.config.routing.workers) &&
 			this.config.routing.workers.length > 0 &&
-			!(this.session.mode === "switched" && this.session.routerPinned !== true)
-		) {
+			!(this.session.mode === "switched" && this.session.routerPinned !== true);
+		const resumeHint = typeof options.resumeHint === "string" ? options.resumeHint : "";
+
+		if (this.config.polish.enabled && canRoute && this.routeFn === route) {
+			// 合并润色 + 路由为一次 LLM 调用，节省整整一跳远程往返（实测省 0.5–2.0s）。
 			try {
-				const outcome = await this.routeFn(text);
+				const outcome = await polishAndRoute(raw, resumeHint);
 				if (generation !== this.generation) return;
-				if (typeof outcome?.task === "string" && outcome.task.trim() !== "") task = outcome.task.trim();
+				if (typeof outcome?.polished === "string" && outcome.polished.trim() !== "") {
+					text = outcome.polished.trim();
+					via = typeof outcome.polishVia === "string" ? outcome.polishVia : "llm";
+				}
+				if (typeof outcome?.task === "string" && outcome.task.trim() !== "") {
+					task = outcome.task.trim();
+				} else {
+					task = text;
+				}
 				const routedId = typeof outcome?.worker === "string" ? outcome.worker : "general";
 				const worker =
 					this.config.routing.workers.find((row) => row.id === routedId) ??
 					this.config.routing.workers.find((row) => row.id === "general");
-				routeVia = typeof outcome.via === "string" ? outcome.via : "llm";
+				routeVia = typeof outcome?.routeVia === "string" ? outcome.routeVia : typeof outcome?.via === "string" ? outcome.via : "llm";
 				if (worker !== undefined) {
 					workerId = worker.id;
 					workerLabel = worker.label ?? "";
 				}
 			} catch (error) {
-				warn("意图路由不可用，按原目标发送", error);
+				warn("联合润色路由不可用，回落分步/原话", error);
+				this.notice("润色路由服务异常，已按原话发送。", "warn");
 				routeVia = "error";
 			}
+			this.patch({ heard: text, polishVia: via, routedWorker: "", routeVia });
+		} else {
+			if (this.config.polish.enabled) {
+				try {
+					const result = await polish(raw, resumeHint);
+					if (generation !== this.generation) return;
+					if (typeof result?.text === "string" && result.text.trim() !== "") {
+						text = result.text.trim();
+						via = typeof result.via === "string" ? result.via : "llm";
+					}
+				} catch (error) {
+					// 润色失败不影响主链路：原话照发，但要让用户知道这次没润色。
+					warn("润色不可用", error);
+					this.notice("润色服务不可用，已按原话发送。", "warn");
+				}
+			}
+			this.patch({ heard: text, polishVia: via });
+			task = text;
+			if (canRoute) {
+				try {
+					const outcome = await this.routeFn(text);
+					if (generation !== this.generation) return;
+					if (typeof outcome?.task === "string" && outcome.task.trim() !== "") task = outcome.task.trim();
+					const routedId = typeof outcome?.worker === "string" ? outcome.worker : "general";
+					const worker =
+						this.config.routing.workers.find((row) => row.id === routedId) ??
+						this.config.routing.workers.find((row) => row.id === "general");
+					routeVia = typeof outcome.via === "string" ? outcome.via : "llm";
+					if (worker !== undefined) {
+						workerId = worker.id;
+						workerLabel = worker.label ?? "";
+					}
+				} catch (error) {
+					warn("意图路由不可用，按原目标发送", error);
+					routeVia = "error";
+				}
+			}
+			this.patch({ routedWorker: "", routeVia });
 		}
-		this.patch({ routedWorker: "", routeVia });
 
 		// V2.4.8 工单闸：**只对真专家**出工单等二次确认（用户裁定收窄）。
 		// 通用（general）与无路由（语音助手自己处理）直接派单 —— 那两条路径
@@ -2600,6 +2957,7 @@ export class VoiceController {
 		order.createdAt = Date.now();
 		this.armOrderTimer(order);
 		this.armIdle();
+		this.syncConfirmVadMode();
 	}
 
 	/** 按配置渲染工单朗读文案（同时用作界面文字，保证"看到的等于听到的"）。 */
@@ -2639,7 +2997,7 @@ export class VoiceController {
 	 *
 	 * @param text - 朗读文本。
 	 */
-	async speakAside(text) {
+	async speakAside(text, options = {}) {
 		const content = String(text ?? "").trim();
 		if (content === "") return;
 		// 用户已停用语音就不该突然开口（旁白是异步的，中间可能被停掉）。
@@ -2647,20 +3005,71 @@ export class VoiceController {
 		this.notice(content, "info");
 		// 记在前、念在后：记晚了，被自己录回来的那句就永远补不上。
 		this.echoGuard.remember(content);
-		// 文本级防线对**整句**有效，但对短碎片（「确认吗」3 字）无效 ——
-		// 所以朗读期间直接关麦，从物理上断掉这条路（见上面长注释）。
 		const micWasOpen = this.machine.get() === STATES.ACTIVE;
-		if (micWasOpen) this.engine.stop();
+		const wantInterruptible = options?.interruptible === true && micWasOpen && this.bargeEnabled();
+		// 可打断模式（规则库回复、SQLite 任务列表播报、派单回执等）：
+		// 保持麦克风开启并切入播报期插话档（与常规 SPEAKING 同级防回声 + 随时可语音打断）。
+		const canLiveBarge = wantInterruptible && this.engine?.wanted === true;
+		// 不可打断模式（工单/追加的「确认吗」短问句，防自我确认）：
+		// 直采 PCM 引擎采用热静音不拆流；旧引擎则停麦 + armEchoGuard。
+		const canSoftMute =
+			!canLiveBarge &&
+			micWasOpen &&
+			this.engine?.wanted === true &&
+			typeof this.engine?.setSoftMuted === "function" &&
+			typeof this.engine?.reset === "function";
+
+		if (canLiveBarge) {
+			this.engine.reset?.();
+			this.engine.setSoftMuted?.(false);
+			this.engine.setWakeMode?.(false);
+			this.engine.setBargeMode?.(true);
+			this.bargeArmUntil = Date.now() + 260;
+		} else if (canSoftMute) {
+			this.engine.reset();
+			this.engine.setSoftMuted(true);
+		} else if (micWasOpen) {
+			this.engine.stop();
+		}
 		this.asideSpeaking = true;
+		this.asideInterruptible = canLiveBarge;
+		let speakRes = null;
 		try {
-			await this.speaker.speak(content);
+			speakRes = await this.speaker.speak(content);
 		} catch (error) {
 			warn("旁白播报失败", error?.message ?? error);
 		} finally {
+			const wasInterrupted = !this.asideSpeaking;
 			this.asideSpeaking = false;
-			// 与「播报完回正在听」同一手法：留 700ms 静默再开麦，避开
-			// `onend` 早于音频放完的那段余响。
-			if (micWasOpen) this.armEchoGuard();
+			this.asideInterruptible = false;
+			if (canLiveBarge) {
+				this.engine.setBargeMode?.(false);
+				if (!wasInterrupted) {
+					const exactWebAudio = speakRes?.reason === "local-wav" || speakRes?.reason === "http";
+					const guardMs = exactWebAudio ? 120 : 350;
+					this.engine.clearPreRoll?.();
+					if (typeof this.engine.muteFor === "function") this.engine.muteFor(guardMs);
+				}
+				this.syncConfirmVadMode();
+			} else if (canSoftMute) {
+				// WebAudio 精确播完仅留 120ms 房间余响，SAPI5 退路留 450ms；立即切确认短句快档。
+				const exactWebAudio = speakRes?.reason === "local-wav" || speakRes?.reason === "http";
+				const guardMs = exactWebAudio ? 120 : 450;
+				this.engine.reset();
+				this.engine.setSoftMuted(false);
+				this.engine.muteFor?.(guardMs);
+				this.syncConfirmVadMode();
+				clearTimeout(this.echoTimer);
+				const generation = this.generation;
+				this.echoTimer = setTimeout(() => {
+					this.echoTimer = null;
+					if (this.disposed || generation !== this.generation) return;
+					this.engine.muteFor?.(0);
+					this.syncConfirmVadMode();
+				}, guardMs);
+			} else if (micWasOpen) {
+				this.armEchoGuard();
+			}
 		}
 	}
 
@@ -2814,11 +3223,13 @@ export class VoiceController {
 	}
 
 	/** 用户确认 → 真的派单。 */
-	async confirmWorkOrder(order) {		clearTimeout(this.orderTimer);
+	async confirmWorkOrder(order) {
+		clearTimeout(this.orderTimer);
 		this.orderTimer = null;
 		order.state = "confirmed";
 		this.pendingWorkOrder = null;
 		this.patch({ pendingWorkOrder: null });
+		this.syncConfirmVadMode();
 		this.recordWorkOrder("dispatched", { id: order.id, workerId: order.workerId, workerLabel: order.workerLabel, via: order.routeVia });
 		// 工单撤了，休眠计时回到正常档（问工单时被抬高了）。
 		this.armIdle();
@@ -2833,7 +3244,7 @@ export class VoiceController {
 		} catch (error) {
 			this.recordWorkOrder("error", { id: order.id, message: String(error?.message ?? error) });
 			warn("工单派单失败", error?.message ?? error);
-			this.notice("这次派单没成功，请再说一次。", "warn");
+			void this.speakAside("这次派单没成功，请再说一次。");
 		}
 	}
 
@@ -2844,6 +3255,7 @@ export class VoiceController {
 		order.state = "cancelled";
 		this.pendingWorkOrder = null;
 		this.patch({ pendingWorkOrder: null });
+		this.syncConfirmVadMode();
 		this.recordWorkOrder("cancelled", { id: order.id, task: order.task });
 		this.armIdle();
 		void this.speakAside(ORDER_CANCELLED_TEXT);
@@ -2856,6 +3268,7 @@ export class VoiceController {
 		order.state = "expired";
 		this.pendingWorkOrder = null;
 		this.patch({ pendingWorkOrder: null });
+		this.syncConfirmVadMode();
 		this.recordWorkOrder("expired", { id: order.id, task: order.task, workerLabel: order.workerLabel });
 		this.armIdle();
 		void this.speakAside(ORDER_EXPIRED_TEXT);
@@ -2878,6 +3291,7 @@ export class VoiceController {
 		order.state = action === "dropped" ? "dropped" : "superseded";
 		this.pendingWorkOrder = null;
 		this.patch({ pendingWorkOrder: null });
+		this.syncConfirmVadMode();
 		this.recordWorkOrder(action, { id: order.id, reason, task: order.task });
 	}
 
@@ -2928,15 +3342,15 @@ export class VoiceController {
 						pendingDelegations: this.snapshot.pendingDelegations + 1,
 						sessionTarget: this.session.describe(),
 					});
-					// V2.4 需求④：该专家当时没有活跃会话 → 宿主新开了一个。
-					// 必须说出来，否则用户不知道"任务跑哪去了"（新会话在
-					// 侧边栏里多出来一条，不提示会以为是系统乱建）。
-					this.notice(
+					// 收到用户确认并成功派单后**必须出声回执**（并报出任务短码），
+					// 避免静默提交导致用户以为没听见而反复说「确认」。
+					const codePart = Number.isSafeInteger(result.short) && result.short > 0 ? `任务${result.short}，` : "";
+					const ackSpeech =
 						result.openedSession === true
-							? `${workerLabel}当时没有活跃会话，已新开一个会话交给它处理。`
-							: `已交给${workerLabel}处理，完成后我会汇报要点。`,
-						"info",
-					);
+							? `好的，已建立${codePart}${workerLabel}当时没有活跃会话，已新开会话交给它处理，完成后我会向您汇报。`
+							: `好的，已建立${codePart}交给${workerLabel}处理，完成后我会向您汇报。`;
+					this.pushHistory("assistant", ackSpeech);
+					void this.speakAside(ackSpeech, { interruptible: true });
 					// 立刻探一次（worker 可能几百毫秒就完成），并启动轮询。
 					this.startReportPolling();
 					this.pollReports();
@@ -3650,11 +4064,12 @@ export class VoiceController {
 			this.taskConfirmTimer = null;
 			this.pendingTaskConfirm = null;
 			this.patch({ pendingTaskConfirm: null });
+			this.syncConfirmVadMode();
 			this.recordTaskConfirm("accepted", { id: pending.id, ok: payload?.ok === true, reason: payload?.reason ?? "" });
 			// 宿主回的是**已经写好**的收尾话（"好，XX 那边就算完成了"）。
 			// 客户端拼一句自己的会让"库里记的"和"用户听到的"失去对应关系。
 			const speech = String(payload?.speech ?? "").trim();
-			if (speech !== "") await this.speakAside(speech);
+			if (speech !== "") await this.speakAside(speech, { interruptible: true });
 			return true;
 		}
 
@@ -3663,9 +4078,10 @@ export class VoiceController {
 			this.taskConfirmTimer = null;
 			this.pendingTaskConfirm = null;
 			this.patch({ pendingTaskConfirm: null });
+			this.syncConfirmVadMode();
 			this.recordTaskConfirm("reopened", { id: pending.id, ok: payload?.ok === true, error: payload?.error ?? "" });
 			const speech = String(payload?.speech ?? "").trim();
-			if (speech !== "") await this.speakAside(speech);
+			if (speech !== "") await this.speakAside(speech, { interruptible: true });
 			return true;
 		}
 
@@ -3722,9 +4138,16 @@ export class VoiceController {
 
 		const speech = String(payload?.speech ?? "").trim();
 
-		if (kind === "query") {
-			this.recordTaskRef("query", { short: payload?.short, found: payload?.found === true });
-			if (speech !== "") await this.speakAside(speech);
+		if (kind === "query" || kind === "list") {
+			this.recordTaskRef(kind, {
+				short: payload?.short ?? null,
+				total: payload?.total ?? null,
+				found: payload?.found === true,
+			});
+			if (speech !== "") {
+				this.pushHistory("assistant", speech);
+				await this.speakAside(speech, { interruptible: true });
+			}
 			return true;
 		}
 
@@ -3768,7 +4191,10 @@ export class VoiceController {
 			if (this.disposed) return;
 			// 念完才开始计时（同工单闸/结果确认：念 4 秒却按念前算，窗口就白短）。
 			const current = this.pendingAppend;
-			if (current !== null && current.id === id && current.addition === addition) this.armAppendTimer(current);
+			if (current !== null && current.id === id && current.addition === addition) {
+				this.armAppendTimer(current);
+				this.syncConfirmVadMode();
+			}
 			return true;
 		}
 
@@ -4392,6 +4818,9 @@ export class VoiceController {
 		this.captureThread("手动打断");
 		this.bargeLog.push({ at: Date.now(), from: "manual", text: "手动打断" });
 		if (this.bargeLog.length > 12) this.bargeLog.shift();
+		this.lastBargeAt = Date.now();
+		this.engine.reset?.();
+		this.engine.muteFor?.(400);
 		this.machine.send(EVENTS.INTERRUPT);
 	}
 

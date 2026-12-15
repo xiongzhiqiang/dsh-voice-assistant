@@ -74,6 +74,54 @@ const FILLER_SORTED = [...FILLER_WORDS].sort((a, b) => b.length - a.length);
  *   - `sleep` → 回一句后进休眠（用户明确表示不用了）；
  *   - `stop`  → 掐掉正在念的播报，并出声确认（否则用户不知道听没听见）。
  */
+const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
+
+function formatTimeReply(now) {
+	const d = now instanceof Date ? now : new Date();
+	const hh = d.getHours();
+	const mm = d.getMinutes();
+	return mm === 0 ? `现在是${hh}点整。` : `现在是${hh}点${String(mm).padStart(2, "0")}分。`;
+}
+
+function formatDateReply(now, offsetDays = 0, label = "今天") {
+	const base = now instanceof Date ? new Date(now.getTime()) : new Date();
+	if (offsetDays !== 0) base.setDate(base.getDate() + offsetDays);
+	const y = base.getFullYear();
+	const m = base.getMonth() + 1;
+	const day = base.getDate();
+	const w = WEEKDAYS[base.getDay()];
+	return offsetDays === 0
+		? `${label}是${y}年${m}月${day}日，星期${w}。`
+		: `${label}是${m}月${day}日，星期${w}。`;
+}
+
+function formatWeekdayReply(now) {
+	const d = now instanceof Date ? now : new Date();
+	return `今天是星期${WEEKDAYS[d.getDay()]}，${d.getMonth() + 1}月${d.getDate()}日。`;
+}
+
+function formatExpertsReply(context) {
+	const workers = Array.isArray(context?.workers) ? context.workers : [];
+	const names = workers
+		.filter((w) => w && w.id !== "general")
+		.map((w) => String(w.label ?? w.id).trim())
+		.filter(Boolean);
+	if (names.length === 0) return "当前由我直接为您处理任务，您可以随时添加专业专家。";
+	return `当前可用的专家有：${names.join("、")}。有相关需求直接说就行。`;
+}
+
+function formatStatusReply(context) {
+	const pending = Number(context?.pendingDelegations ?? 0);
+	if (pending > 0) return `我在线待命中，当前有${pending}个专家任务正在后台运行。`;
+	return "我在线待命中，当前没有后台任务，您有什么需要请直接说。";
+}
+
+function formatRepeatReply(context) {
+	const last = typeof context?.lastAnswer === "string" ? context.lastAnswer.trim() : "";
+	if (last === "") return "刚才还没有播报内容，您请直接说需求。";
+	return last.length > 120 ? `${last.slice(0, 120)}。` : last;
+}
+
 export const SMALL_TALK_RULES = [
 	{
 		id: "greeting",
@@ -82,34 +130,138 @@ export const SMALL_TALK_RULES = [
 		phrases: ["你好", "您好", "哈喽", "嗨", "早上好", "中午好", "下午好", "晚上好"],
 	},
 	{
+		id: "greeting_extra",
+		action: "reply",
+		reply: "你好，小凤在线，请说。",
+		phrases: ["早安", "午安", "早", "hello", "hi", "有人吗", "小凤你好", "小凤在吗", "你好小凤"],
+	},
+	{
 		id: "thanks",
 		action: "reply",
 		reply: "不用客气。",
-		phrases: ["谢谢", "谢谢你", "多谢", "感谢", "辛苦了"],
+		phrases: ["谢谢", "谢谢你", "多谢", "感谢", "辛苦了", "太感谢了", "非常感谢", "谢谢小凤"],
 	},
 	{
 		id: "bye",
 		action: "reply",
 		reply: "再见，有需要再叫我。",
-		phrases: ["再见", "拜拜", "回见", "回头聊"],
+		phrases: ["再见", "拜拜", "回见", "回头聊", "下次见", "先这样", "没事了", "没什么事了"],
 	},
 	{
 		id: "identity",
 		action: "reply",
 		reply: "我是小凤，你的语音助手。",
-		phrases: ["你是谁", "你叫什么", "你叫什么名字", "你是什么"],
+		phrases: ["你是谁", "你叫什么", "你叫什么名字", "你是什么", "介绍一下你自己", "自我介绍一下"],
 	},
 	{
 		id: "ability",
 		action: "reply",
 		reply: "我能听懂你的指令，分派给合适的专家，完成后向你汇报。",
-		phrases: ["你能做什么", "你会做什么", "你有什么功能", "你都能干什么"],
+		phrases: ["你能做什么", "你会做什么", "你有什么功能", "你都能干什么", "你可以做什么", "你能帮我做什么"],
 	},
 	{
 		id: "attendance",
 		action: "reply",
 		reply: "我在，请说。",
-		phrases: ["你在吗", "在不在", "你在不在", "听得见吗", "听得到吗"],
+		phrases: ["你在吗", "在不在", "你在不在", "听得见吗", "听得到吗", "能听见吗", "能听清吗", "听清了吗"],
+	},
+	{
+		id: "time_now",
+		action: "reply",
+		reply: "现在时间已为您查看。",
+		render: (ctx) => formatTimeReply(ctx?.now),
+		phrases: ["现在几点", "几点了", "现在几点了", "当前时间", "现在什么时间", "报时", "报一下时间", "几点钟了"],
+	},
+	{
+		id: "date_today",
+		action: "reply",
+		reply: "今天的日期已为您查看。",
+		render: (ctx) => formatDateReply(ctx?.now, 0, "今天"),
+		phrases: ["今天几号", "今天几月几号", "今天日期", "今天是几号", "今天什么日子", "几号了", "今天几月几日"],
+	},
+	{
+		id: "weekday_today",
+		action: "reply",
+		reply: "今天星期已为您查看。",
+		render: (ctx) => formatWeekdayReply(ctx?.now),
+		phrases: ["今天星期几", "今天是星期几", "今天周几", "今天是周几", "今天礼拜几", "今天是礼拜几", "星期几", "周几", "礼拜几"],
+	},
+	{
+		id: "date_tomorrow",
+		action: "reply",
+		reply: "明天的日期已为您查看。",
+		render: (ctx) => formatDateReply(ctx?.now, 1, "明天"),
+		phrases: ["明天几号", "明天几月几号", "明天星期几", "明天周几", "明天是几号"],
+	},
+	{
+		id: "date_yesterday",
+		action: "reply",
+		reply: "昨天的日期已为您查看。",
+		render: (ctx) => formatDateReply(ctx?.now, -1, "昨天"),
+		phrases: ["昨天几号", "昨天星期几", "昨天周几"],
+	},
+	{
+		id: "experts_list",
+		action: "reply",
+		reply: "我可以帮您调度各位专业专家。",
+		render: (ctx) => formatExpertsReply(ctx),
+		phrases: ["有哪些专家", "有什么专家", "专家列表", "你有哪些专家", "谁能干活", "都有哪些专家"],
+	},
+	{
+		id: "assistant_status",
+		action: "reply",
+		reply: "我在线待命中，您请直接说。",
+		render: (ctx) => formatStatusReply(ctx),
+		phrases: ["当前状态", "你在干嘛", "你在做什么", "现在什么状态", "现在忙吗", "在忙吗"],
+	},
+	{
+		id: "repeat_last",
+		action: "reply",
+		reply: "刚才还没有播报内容，您请说。",
+		render: (ctx) => formatRepeatReply(ctx),
+		phrases: ["再说一遍", "没听清", "刚刚说什么", "刚才说什么", "重复一遍", "重说一遍", "你再说一遍", "再念一遍"],
+	},
+	{
+		id: "help_usage",
+		action: "reply",
+		reply: "直接说出需求就行，专业分析我会派给对应专家，播报时说停一下可以随时打断。",
+		phrases: ["怎么用", "怎么使用", "使用帮助", "帮助", "帮帮我", "怎么操作"],
+	},
+	{
+		id: "mic_test",
+		action: "reply",
+		reply: "能听清，麦克风和语音识别都很正常。",
+		phrases: ["测试", "测试一下", "语音测试", "试音", "麦克风测试"],
+	},
+	{
+		id: "praise",
+		action: "reply",
+		reply: "谢谢夸奖，有需要随时吩咐。",
+		phrases: ["真棒", "干得漂亮", "做得不错", "很不错", "太好了", "厉害", "真厉害", "不错", "干得好", "非常好", "太棒了"],
+	},
+	{
+		id: "apology",
+		action: "reply",
+		reply: "没关系的，您直接说就行。",
+		phrases: ["不好意思", "抱歉", "对不起", "打扰了", "不好意思打扰了"],
+	},
+	{
+		id: "ack_casual",
+		action: "reply",
+		reply: "好的，还有别的事随时说。",
+		phrases: ["明白了", "知道了", "懂了", "了解", "收到", "没问题", "我明白了", "我知道了", "我懂了", "行吧"],
+	},
+	{
+		id: "wait_a_sec",
+		action: "reply",
+		reply: "好的，我在这等您，想好了直接说。",
+		phrases: ["等一下", "等等", "稍等", "稍等一下", "等会儿", "等我一下", "让我看看", "让我想想"],
+	},
+	{
+		id: "comfort_chat",
+		action: "reply",
+		reply: "辛苦啦，休息一下，有需要随时叫我。",
+		phrases: ["累了", "好累", "有点累", "无聊", "好无聊", "太难了", "好困", "困了"],
 	},
 	{
 		id: "sleep",
@@ -172,7 +324,7 @@ function stripTrailingFillers(text) {
  * @param text - 整轮发言原文（已剥唤醒词）。
  * @returns `{ id, action, reply, matched }` 或 `null`（未命中 → 调用方走正常链路）。
  */
-export function classifySmallTalk(text) {
+export function classifySmallTalk(text, context = {}) {
 	const normalized = normalizeSmallTalk(text);
 	if (normalized === "") return null;
 	const stripped = stripTrailingFillers(normalized);
@@ -183,7 +335,16 @@ export function classifySmallTalk(text) {
 			if (key === "") continue;
 			// 整串命中（原样）或剥尾助词后命中（「你好呀」）。**不做子串包含**。
 			if (key === normalized || key === stripped) {
-				return { id: rule.id, action: rule.action, reply: rule.reply, matched: phrase };
+				let reply = rule.reply;
+				if (typeof rule.render === "function") {
+					try {
+						const dynamic = String(rule.render(context) ?? "").trim();
+						if (normalizeSmallTalk(dynamic).length >= 4) reply = dynamic;
+					} catch {
+						// 渲染异常回落静态文案
+					}
+				}
+				return { id: rule.id, action: rule.action, reply, matched: phrase };
 			}
 		}
 	}

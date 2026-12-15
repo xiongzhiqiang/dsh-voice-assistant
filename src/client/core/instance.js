@@ -199,6 +199,8 @@ export function setController(controller) {
 			}),
 			/** 回声抑制状态：`suppressed` 大于 0 说明确实拦下了自说自话。 */
 			echo: () => controller.echoGuard?.inspect() ?? null,
+			/** AEC 声学回声消除与尾音闸状态（NLMS / 回声包络 / 拦截帧数）。 */
+			aec: () => controller.aec?.inspect() ?? null,
 			/**
 			 * V2.6 文本级打断诊断面（名字避开既有的 `interrupt` 动作）。
 			 * `armRemainingMs` 大于 0 表示还在 500ms 武装延迟内。

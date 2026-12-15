@@ -36,7 +36,7 @@
  * `via` 字段把"这次到底走哪条"显式交给调用方，避免探测与识别各猜一次。
  */
 import { blobToPcm16Wav } from "../audio/wav.js";
-import { asrStatus, asrTranscribe, warn } from "../runtime.js";
+import { asrStatus, asrTranscribeWav, warn } from "../runtime.js";
 
 /**
  * 按优先级列出 `speech` 命名空间的所有可能取法（不筛方法）。
@@ -222,18 +222,19 @@ export function makeSpeechRecognizer(ctx, options = {}) {
 	return async (blob, _language, meta) => {
 		// 第二参数（引擎传的 `zh-CN`）故意不用：那是界面语言，不是识别语言；
 		// 识别语言由用户偏好决定（`asrPreference.language`）。
-		const language = resolveClipLanguage(resolveLanguage(), resolveWakeWord(), meta?.wake === true);
+		// 唤醒短片段、播报期短插话片段（< 2s）在 auto 模式下容易被误判为日/韩/英，钉中文更稳。
+		const isShortZhClip = meta?.wake === true || (meta?.barge === true && (meta?.durationMs ?? 0) < 2500);
+		const language = resolveClipLanguage(resolveLanguage(), resolveWakeWord(), isShortZhClip);
 		const via = resolveVia();
-		// V2.1：内置链 —— 归一化 WAV 后 POST 给本插件 API，全程不依赖 remote.speech。
+		// V2.1：内置链 —— 归一化 WAV 后二进制直传本插件 API，全程不走 base64 与 remote.speech。
 		if (via === "local") {
-			let payload;
+			let normalized;
 			try {
-				payload = (await blobToPcm16Wav(blob)).blob;
+				normalized = await blobToPcm16Wav(blob);
 			} catch (error) {
 				throw new Error(`asr-audio-format: ${error?.message ?? error}`);
 			}
-			const audioBase64 = await blobToBase64(payload);
-			const result = await asrTranscribe("sensevoice", audioBase64, language);
+			const result = await asrTranscribeWav("sensevoice", normalized.bytes, language);
 			if (typeof result?.text === "string") return result.text;
 			return "";
 		}

@@ -26,14 +26,12 @@ import { getController } from "../core/instance.js";
 import { h, useStore } from "./dom.js";
 import { positionStyle } from "./drag.js";
 import { useDrag } from "./useDrag.js";
+import { TianxiOrb } from "./TianxiOrb.js";
 import { engineOptions } from "../core/asr-preference.js";
 import { FOLLOW_CONFIG, formatSeconds, stopDurationOptions } from "../core/silence-preference.js";
 
 /** 长按判定时长（毫秒）。 */
 const LONG_PRESS_MS = 600;
-
-/** 球形图标路径（声波）。 */
-const GLYPH = "M12 3v18M8 7v10M16 7v10M4 10v4M20 10v4";
 
 /** 状态标签：把互动类型翻成用户一眼能懂的名字（需求④）。 */
 const LAST_KIND_LABEL = {
@@ -79,12 +77,11 @@ export function VoiceOrb() {
 		}
 	}, []);
 
-	// V1.6：拟人化音球形象 + 拖拽。拖拽一开始就取消长按判定，
+	// 天禧风格动态悬浮球 + 拖拽。拖拽一开始就取消长按判定，
 	// 避免"拖一下顺手弹出设置面板"这种恼人的误触。
-	const orbUrl = config?.ui?.avatars?.orb ?? "";
 	const drag = useDrag({
 		storageKey: "orb",
-		getSize: () => ({ w: 88, h: 88 }),
+		getSize: () => ({ w: 72, h: 72 }),
 		onDragStart: clearLongPress,
 	});
 	const dragStyle = drag.position !== null ? positionStyle(drag.position) : undefined;
@@ -215,28 +212,7 @@ export function VoiceOrb() {
 					}
 				},
 			},
-			h("span", { className: "xfv-halo" }),
-			orbUrl !== ""
-				? h("img", {
-						className: "xfv-orb-face",
-						src: orbUrl,
-						alt: "",
-						draggable: false,
-						"aria-hidden": "true",
-					})
-				: h(
-						"svg",
-						{
-							className: "xfv-glyph",
-							viewBox: "0 0 24 24",
-							fill: "none",
-							strokeWidth: 1.9,
-							strokeLinecap: "round",
-							"aria-hidden": "true",
-						},
-						h("path", { d: GLYPH, stroke: "currentColor" }),
-					),
-			h("span", { className: "xfv-dot" }),
+			h(TianxiOrb, { status }),
 		),
 	);
 }

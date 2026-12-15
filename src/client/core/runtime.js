@@ -18,7 +18,7 @@ const FALLBACK = {
 	language: "zh-CN",
 	sleep: { idleTimeoutMs: 60000, keepWakeWord: true, chime: true },
 	asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
-	tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1" },
+	tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1", localReady: false },
 	polish: { enabled: true, style: "clean", timeoutMs: 8000, available: false, model: "" },
 	session: { mode: "dedicated", requestedMode: "dedicated", title: "小凤语音会话", workspace: "", label: "小凤 · 常驻助手" },
 	agent: { enabled: false, sessionId: "", personaActive: false, steer: true },
@@ -200,6 +200,20 @@ export async function route(text) {
 }
 
 /**
+ * 联合请求润色 + 意图路由（单次 LLM 往返）。
+ * @param text - 原始转录文本。
+ * @param context - 可选话头断点背景。
+ */
+export async function polishAndRoute(text, context = "") {
+	const response = await request("/polish-and-route", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(typeof context === "string" && context !== "" ? { text, context } : { text }),
+	});
+	return response.json();
+}
+
+/**
  * V2.1：探测本项目内置识别后端（SenseVoice / Whisper）是否就绪。
  *
  * 不依赖任何 DSH 插件是否安装 —— 这是插件自己的 HTTP API。
@@ -223,6 +237,24 @@ export async function asrTranscribe(engine, audioBase64, language = "auto") {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ engine, audioBase64, language }),
+	});
+	return response.json();
+}
+
+/**
+ * 二进制 WAV 直传内置识别：省去浏览器 base64 编码与 JSON 包裹开销。
+ *
+ * @param engine - `sensevoice` / `whisper`。
+ * @param wavBytes - 16 kHz 单声道 PCM16 WAV 字节。
+ * @param language - 语言提示。
+ * @returns `{ text, via, engine }`。
+ */
+export async function asrTranscribeWav(engine, wavBytes, language = "auto") {
+	const query = new URLSearchParams({ engine: String(engine ?? ""), language: String(language ?? "auto") });
+	const response = await request(`/asr/local?${query.toString()}`, {
+		method: "POST",
+		headers: { "content-type": "audio/wav" },
+		body: wavBytes,
 	});
 	return response.json();
 }
@@ -538,6 +570,25 @@ export async function synthesize(text) {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ text }),
+	});
+	return { blob: await response.blob() };
+}
+
+/**
+ * 请求本机 WAV 合成（Windows SAPI5 宿主直出 WAV，供 WebAudio 播放与信号级回音相减）。
+ * @param text - 要念的文本。
+ * @param options - `{ rate?, voice? }`。
+ * @returns `{ blob }`。
+ */
+export async function synthesizeLocal(text, options = {}) {
+	const response = await request("/tts/local", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({
+			text,
+			rate: options.rate ?? 1,
+			voice: options.voice ?? "",
+		}),
 	});
 	return { blob: await response.blob() };
 }

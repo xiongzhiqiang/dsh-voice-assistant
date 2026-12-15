@@ -47,6 +47,7 @@ import { createSessionManager } from "./lib/session-manager.js";
 import { labelAgentSession, registerGlobalMemory, registerTaskMemory, ensureSessionNotArchived } from "./lib/identity.js";
 import { PLUGIN_VERSION } from "./lib/version.js";
 import { createLocalAsr } from "./lib/asr/runtime.js";
+import { createLocalTts } from "./lib/tts-local.js";
 import { describeEnvDeclarations } from "./lib/env-check.js";
 import { createTaskStore } from "./lib/task-store.js";
 
@@ -133,6 +134,16 @@ export function apply(ctx, config = {}) {
 	 */
 	const localAsr = createLocalAsr(normalized, ctx.logger);
 	ctx.effect(() => () => localAsr.dispose(), "voice-assistant: 内置识别服务生命周期");
+	/**
+	 * 本机 WAV 语音合成（Windows SAPI5 常驻子进程，懒启动）：
+	 * 让浏览器走 AudioContext 播放语音，从而激活 Chromium WebRTC AEC3 并喂入精确参考波形给信号级回音相减。
+	 */
+	const localTts = createLocalTts(ctx.logger);
+	ctx.effect(() => () => localTts.dispose(), "voice-assistant: 本机 WAV TTS 生命周期");
+	if (normalized.asr.local.enabled && (normalized.asr.engine === "sensevoice" || normalized.asr.engine === "auto")) {
+		// 非阻塞后台预热：消除第一句说话时加载 SenseVoice 模型的冷启动卡顿。
+		void localAsr.warmup("sensevoice");
+	}
 
 	/**
 	 * V2.5（需求变更）：环境准备**归专家**，宿主不再代跑检测。
@@ -382,6 +393,8 @@ export function apply(ctx, config = {}) {
 			sessions: sessionStore ? summarizeSessions(sessionStore.list()) : {},
 			/** V2.1 内置识别：静态自省（模型是否校验通过走 /asr/status，避免 health 里哈希几百 MB）。 */
 			asrLocal: localAsr.state(),
+			/** 本机 WAV TTS 自省（供信号级回音消除参考通路）。 */
+			ttsLocal: localTts.status(),
 			/**
 			 * V2.5（需求变更）环境自省：**哪些专家声明了环境、各自要准备什么**。
 			 *
@@ -406,6 +419,7 @@ export function apply(ctx, config = {}) {
 				localAsrEnabled: normalized.asr.local.enabled,
 				asrHttpReady: normalized.asr.http.baseURL !== "",
 				ttsHttpReady: normalized.tts.http.baseURL !== "",
+				ttsLocalReady: localTts.available === true,
 				agentAvailable: agentRef !== null,
 				memoryActive,
 				/** V2.5 需求 2：任务进度段是否进了助手上下文（`false` 时看 reason）。 */
@@ -722,7 +736,7 @@ export function apply(ctx, config = {}) {
 		// 2) 本机 API。注册失败（前缀冲突）只告警：语音球仍能工作，
 		//    只是润色退化为规则清理、上游 ASR/TTS 不可用。
 		try {
-			const dispose = installApiRoutes(scope, normalized, state, delegation, interactions, expertManager, sessionManager, localAsr, taskStore);
+			const dispose = installApiRoutes(scope, normalized, state, delegation, interactions, expertManager, sessionManager, localAsr, taskStore, localTts);
 			scope.effect(() => dispose, "voice-assistant: 本机 API");
 		} catch (error) {
 			scope.logger?.warn?.(`voice-assistant: API 路由注册失败，将退化为纯浏览器语音链路 —— ${error?.message ?? error}`);

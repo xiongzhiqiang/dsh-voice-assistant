@@ -166,6 +166,32 @@ export function audioToPcm16Wav(input) {
 	const wav = new Uint8Array(WAV_HEADER_BYTES + outputFrameCount * 2);
 	const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
 	writeWavHeader(view, WHISPER_SAMPLE_RATE, outputFrameCount);
+
+	// Fast-path: already single-channel 16 kHz (direct PCM capture or 16 kHz buffer).
+	if (source.channelData.length === 1 && source.sampleRate === WHISPER_SAMPLE_RATE && outputFrameCount === source.frameCount) {
+		const samples = source.channelData[0];
+		for (let frame = 0; frame < outputFrameCount; frame += 1) {
+			view.setInt16(WAV_HEADER_BYTES + frame * 2, pcm16Sample(samples[frame]), true);
+		}
+		return wav;
+	}
+
+	// Fast-path: single-channel resampling without per-sample array allocations/averages.
+	if (source.channelData.length === 1 && outputFrameCount > 1) {
+		const samples = source.channelData[0];
+		const lastIdx = source.frameCount - 1;
+		const scale = lastIdx / (outputFrameCount - 1);
+		for (let frame = 0; frame < outputFrameCount; frame += 1) {
+			const pos = frame * scale;
+			const lower = Math.floor(pos);
+			const upper = lower < lastIdx ? lower + 1 : lastIdx;
+			const v0 = finiteSample(samples[lower]);
+			const sample = upper === lower ? v0 : v0 + (finiteSample(samples[upper]) - v0) * (pos - lower);
+			view.setInt16(WAV_HEADER_BYTES + frame * 2, pcm16Sample(sample), true);
+		}
+		return wav;
+	}
+
 	for (let frame = 0; frame < outputFrameCount; frame += 1) {
 		view.setInt16(WAV_HEADER_BYTES + frame * 2, pcm16Sample(resampledSampleAt(source, frame, outputFrameCount)), true);
 	}
@@ -216,10 +242,19 @@ export function isPcm16Mono16kWav(bytes) {
  * @returns `{ blob, mimeType }`；`mimeType` 恒为 `audio/wav`。
  */
 export async function blobToPcm16Wav(blob, options = {}) {
+	// Fast-path: direct PCM capture already produces a canonical 16 kHz mono PCM16 WAV Blob;
+	// skip creating/closing a temporary AudioContext + decodeAudioData on every utterance.
+	const rawBuffer = await blob.arrayBuffer();
+	const rawBytes = new Uint8Array(rawBuffer);
+	if (isPcm16Mono16kWav(rawBytes)) {
+		const wavBlob = blob.type === "audio/wav" ? blob : new Blob([rawBytes], { type: "audio/wav" });
+		return { blob: wavBlob, mimeType: "audio/wav", bytes: rawBytes };
+	}
+
 	const create = options.createAudioContext ?? createBrowserAudioContext;
 	const context = create();
 	try {
-		const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+		const decoded = await context.decodeAudioData(rawBuffer);
 		const wav = audioToPcm16Wav(decoded);
 		return { blob: new Blob([wav], { type: "audio/wav" }), mimeType: "audio/wav", bytes: wav };
 	} finally {

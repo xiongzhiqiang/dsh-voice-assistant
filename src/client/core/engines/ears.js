@@ -46,7 +46,7 @@
  * 保证"它自己的录音按钮能用"⇔"我们发出去的也能用"。
  */
 import { blobToPcm16Wav } from "../audio/wav.js";
-import { asrStatus, asrTranscribe, warn } from "../runtime.js";
+import { asrStatus, asrTranscribeWav, warn } from "../runtime.js";
 
 /**
  * 取 dsh-ears 的远程命名空间。
@@ -360,14 +360,13 @@ export function makeEarsRecognizer(ctx, options = {}) {
 		const via = resolveVia();
 		// V2.1 内置链：Whisper 只吃 16k 单声道 PCM16 WAV，必须归一化。
 		if (via === "local") {
-			let payload;
+			let normalized;
 			try {
-				payload = (await blobToPcm16Wav(blob)).blob;
+				normalized = await blobToPcm16Wav(blob);
 			} catch (error) {
 				throw new Error(`asr-audio-format: ${error?.message ?? error}`);
 			}
-			const audioBase64 = await blobToBase64(payload);
-			const result = await asrTranscribe("whisper", audioBase64, "zh");
+			const result = await asrTranscribeWav("whisper", normalized.bytes, "zh");
 			if (typeof result?.text === "string") return result.text;
 			return "";
 		}

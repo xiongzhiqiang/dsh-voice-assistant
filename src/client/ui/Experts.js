@@ -57,12 +57,19 @@ function avatarUrl(config, workerId) {
 	return "";
 }
 
-/** 从 label 取一个字做字母头像（如「小因 · 基因分析」→「因」）。 */
+/** 从 label 取一个字做字母头像兜底（如「小因 · 基因分析」→「因」）。 */
 function initialOf(label) {
 	const text = typeof label === "string" ? label : "?";
 	const parts = text.split(/\s*[·・]\s*/);
 	const name = parts[0] ?? text;
-	return name.slice(0, 1) || "?";
+	return name.slice(-1) || name.slice(0, 1) || "?";
+}
+
+/** 桌宠下方展示的简洁称谓（如「小因 · 基因分析」原样展示，过长时截断）。 */
+function captionOf(label) {
+	const text = typeof label === "string" ? label.trim() : "";
+	if (text === "") return "专家";
+	return text.length > 12 ? `${text.slice(0, 12)}…` : text;
 }
 
 /**
@@ -141,7 +148,7 @@ function ExpertAvatar({ worker, url, order, onToggleMin }) {
 				: h("span", { className: "xfv-expert-initial" }, initialOf(worker.label)),
 			h("span", { className: "xfv-expert-status" }),
 		),
-		h("div", { className: "xfv-expert-name" }, initialOf(worker.label)),
+		h("div", { className: "xfv-expert-name" }, captionOf(worker.label)),
 		hover && busy
 			? h(
 					"div",

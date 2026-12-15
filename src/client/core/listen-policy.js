@@ -63,6 +63,7 @@ export function applyListeningPolicy(engine, policy, options = {}) {
 	if (engine === null || engine === undefined) return policy;
 	const target = policy ?? { listen: false, wake: false };
 	engine.setWakeMode?.(target.wake === true);
+	if (options.barge !== undefined) engine.setBargeMode?.(options.barge === true);
 	if (target.listen) {
 		const pending = options.echoGuardPending === true;
 		if (engine.wanted !== true && !pending) engine.start?.();

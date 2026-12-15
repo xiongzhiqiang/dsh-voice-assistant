@@ -57,86 +57,43 @@ function css(accent) {
 	}
 }
 
-/* ── 语音球 ─────────────────────────────────────────────────────── */
+/* ── 语音球（天禧风格动态流体悬浮球，纯动态表达状态，不用颜色区分状态） ── */
 .xfv-orb {
 	pointer-events: auto;
 	position: relative;
-	width: 58px;
-	height: 58px;
+	width: 68px;
+	height: 68px;
 	border-radius: 50%;
-	border: 1px solid var(--xfv-border);
-	background: var(--xfv-surface);
-	box-shadow: var(--xfv-shadow);
+	border: none;
+	background: transparent;
+	box-shadow: none;
+	overflow: visible;
 	display: grid;
 	place-items: center;
 	cursor: pointer;
-	transition: transform 160ms ease, box-shadow 160ms ease;
+	transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), filter 180ms ease;
 	-webkit-user-select: none;
 	user-select: none;
 	padding: 0;
 	color: inherit;
 }
-.xfv-orb:hover { transform: translateY(-1px) scale(1.03); }
-.xfv-orb:active { transform: scale(0.97); }
-.xfv-orb:focus-visible { outline: 2px solid var(--xfv-accent); outline-offset: 3px; }
+.xfv-orb:hover { transform: translateY(-2px) scale(1.06); }
+.xfv-orb:active { transform: scale(0.95); }
+.xfv-orb:focus-visible { outline: 2px solid var(--xfv-accent); outline-offset: 4px; }
 
-.xfv-glyph { width: 24px; height: 24px; display: block; }
-.xfv-glyph path, .xkv-glyph line { stroke: var(--xfv-accent); }
-
-/* V1.6：拟人化音球形象。铺满球体，随状态轻微起伏。 */
-.xfv-orb-face {
-	width: 100%;
-	height: 100%;
-	object-fit: contain;
-	display: block;
+.xfv-tianxi-canvas {
+	position: absolute;
+	left: 50%;
+	top: 50%;
+	width: 96px;
+	height: 96px;
+	transform: translate(-50%, -50%);
 	pointer-events: none;
 	user-select: none;
-	-webkit-user-drag: none;
-	filter: drop-shadow(0 2px 5px rgba(47, 107, 255, 0.28));
-	transition: transform 220ms ease;
+	filter: drop-shadow(0 6px 16px rgba(14, 52, 184, 0.36));
 }
-.xfv-orb:hover .xfv-orb-face { transform: translateY(-1px) scale(1.04); }
-.xfv-root[data-status="speaking"] .xfv-orb-face { animation: xfv-bob 1.1s ease-in-out infinite; }
-.xfv-root[data-status="thinking"] .xfv-orb-face { animation: xfv-bob 1.8s ease-in-out infinite; }
-@keyframes xfv-bob {
-	0%, 100% { transform: translateY(0) scale(1); }
-	50%      { transform: translateY(-3px) scale(1.03); }
-}
-
-/* 状态指示灯：球体右下角的小点 */
-.xfv-dot {
-	position: absolute;
-	right: 3px;
-	bottom: 3px;
-	width: 12px;
-	height: 12px;
-	border-radius: 50%;
-	border: 2px solid var(--xfv-surface);
-	background: #98a2b3;
-	transition: background 200ms ease;
-}
-.xfv-root[data-status="standby"] .xfv-dot { background: #12b76a; }
-.xfv-root[data-status="active"] .xfv-dot { background: var(--xfv-accent); }
-.xfv-root[data-status="thinking"] .xfv-dot { background: #f79009; }
-.xfv-root[data-status="speaking"] .xfv-dot { background: #7a5af8; }
-.xfv-root[data-status="sleeping"] .xfv-dot { background: #667085; }
-
-/* 呼吸环：仅在"正在听"和"播报中"出现，给一个不刺眼的活动感 */
-.xfv-halo {
-	position: absolute;
-	inset: -6px;
-	border-radius: 50%;
-	border: 2px solid var(--xfv-accent);
-	opacity: 0;
-	pointer-events: none;
-}
-.xfv-root[data-status="active"] .xfv-halo { animation: xfv-breathe 1.8s ease-out infinite; }
-.xfv-root[data-status="speaking"] .xfv-halo { animation: xfv-breathe 1.4s ease-out infinite; border-color: #7a5af8; }
-
-@keyframes xfv-breathe {
-	0%   { opacity: 0.55; transform: scale(0.92); }
-	70%  { opacity: 0;    transform: scale(1.18); }
-	100% { opacity: 0;    transform: scale(1.18); }
+.xfv-orb:hover .xfv-tianxi-canvas {
+	filter: drop-shadow(0 8px 20px rgba(24, 76, 232, 0.48));
 }
 
 /* ── 字幕气泡 ────────────────────────────────────────────────────── */
@@ -515,10 +472,14 @@ function css(accent) {
 .xfv-expert[data-busy="true"] .xfv-expert-status { background: #f79009; }
 .xfv-expert-name {
 	text-align: center;
-	font-size: 14px;
-	line-height: 1.3;
-	margin-top: 3px;
-	color: var(--xfv-sub, #5b6472);
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.35;
+	margin-top: 4px;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	color: var(--xfv-ink, #171a21);
 	text-shadow: 0 1px 3px rgba(255, 255, 255, 0.95), 0 1px 2px rgba(255, 255, 255, 0.9);
 }
 
@@ -567,8 +528,8 @@ function css(accent) {
 
 /* 减少动效偏好：关掉所有动画，避免前庭不适 */
 @media (prefers-reduced-motion: reduce) {
-	.xfv-halo, .xfv-bubble, .xfv-orb-face, .xfv-expert, .xfv-expert-figure { animation: none; }
-	.xfv-orb, .xfv-orb-face, .xfv-expert-figure { transition: none; }
+	.xfv-bubble, .xfv-expert, .xfv-expert-figure { animation: none; }
+	.xfv-orb, .xfv-tianxi-canvas, .xfv-expert-figure { transition: none; }
 }
 `;
 }

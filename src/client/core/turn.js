@@ -41,6 +41,9 @@ export class TurnGate {
 		this.silenceMs = Number.isFinite(options.silenceMs) && options.silenceMs > 0 ? options.silenceMs : SILENCE_SUBMIT_MS;
 		this.maxTurnMs = Number.isFinite(options.maxTurnMs) && options.maxTurnMs > 0 ? options.maxTurnMs : MAX_TURN_MS;
 		this.onCommit = typeof options.onCommit === "function" ? options.onCommit : () => {};
+		/** 可选回调：返回 true 表示用户此刻仍在开口或仍有语音段在途识别，静音到点时先顺延而不截断半句话。 */
+		this.shouldDefer = typeof options.shouldDefer === "function" ? options.shouldDefer : null;
+		this.deferMs = Number.isFinite(options.deferMs) && options.deferMs > 0 ? options.deferMs : 250;
 		// 片段之间的连接符。中文没有词间空格，直接相接最自然
 		// （"帮我打开D盘" + "再建个文件夹" → "帮我打开D盘再建个文件夹"），
 		// 断句交给润色层。
@@ -94,7 +97,7 @@ export class TurnGate {
 	 * @param fragment - 片段文本。
 	 * @returns 是否被接收（`false` 表示空或重复被丢弃）。
 	 */
-	push(fragment) {
+	push(fragment, options = {}) {
 		const text = typeof fragment === "string" ? fragment.trim() : "";
 		if (text === "") return false;
 		const last = this.fragments[this.fragments.length - 1];
@@ -102,7 +105,13 @@ export class TurnGate {
 
 		if (this.startedAt === null) this.startedAt = this.now();
 		this.fragments.push(text);
-		this.arm();
+		const elapsedSilenceMs = Number.isFinite(options?.elapsedSilenceMs) && options.elapsedSilenceMs > 0
+			? options.elapsedSilenceMs
+			: 0;
+		const extraDelayMs = Number.isFinite(options?.extraDelayMs) && options.extraDelayMs > 0
+			? options.extraDelayMs
+			: 0;
+		this.arm(elapsedSilenceMs, extraDelayMs);
 		return true;
 	}
 
@@ -140,7 +149,7 @@ export class TurnGate {
 	 * 延迟取 `min(silenceMs, 距硬上限的剩余时间)` —— 用一个定时器同时表达
 	 * 两个截止点，避免"静音计时"和"上限计时"同时存在、互相打断的复杂度。
 	 */
-	arm() {
+	arm(elapsedSilenceMs = 0, extraDelayMs = 0) {
 		this.clearTimer(this.timer);
 		this.timer = null;
 		this.dueAt = null;
@@ -154,14 +163,48 @@ export class TurnGate {
 			this.commit("cap");
 			return;
 		}
-		const delay = Math.min(this.silenceMs, remaining);
+		// 补偿 ASR 推理已消耗的部分静默时间；最少保留 80ms 给多片段相邻边界，
+		// 若当前片段明显未说完（extraDelayMs > 0），额外多等一拍避免截断半句话。
+		const effectiveSilence = elapsedSilenceMs > 0
+			? Math.max(Math.min(80, this.silenceMs), this.silenceMs - elapsedSilenceMs)
+			: this.silenceMs + extraDelayMs;
+		const delay = Math.min(effectiveSilence, remaining);
 		this.dueAt = now + delay;
 		this.timer = this.setTimer(() => {
 			this.timer = null;
 			this.dueAt = null;
 			const spent = this.now() - (this.startedAt ?? this.now());
-			// 到点时再判一次：若硬上限更早到，按 cap 归因（便于排障区分）。
-			this.commit(spent >= this.maxTurnMs ? "cap" : "silence");
+			if (spent >= this.maxTurnMs) {
+				this.commit("cap");
+				return;
+			}
+			// 用户正开口说下半句或还有在途转写段：先顺延再提交，绝不在半句话中途抢答。
+			if (this.shouldDefer !== null && this.shouldDefer() === true) {
+				this.armDefer(Math.min(this.deferMs, Math.max(50, this.maxTurnMs - spent)));
+				return;
+			}
+			this.commit("silence");
+		}, delay);
+	}
+
+	/** 用户仍在说话或识别在途时的短顺延计时。 */
+	armDefer(delay) {
+		this.clearTimer(this.timer);
+		const now = this.now();
+		this.dueAt = now + delay;
+		this.timer = this.setTimer(() => {
+			this.timer = null;
+			this.dueAt = null;
+			const spent = this.now() - (this.startedAt ?? this.now());
+			if (spent >= this.maxTurnMs) {
+				this.commit("cap");
+				return;
+			}
+			if (this.shouldDefer !== null && this.shouldDefer() === true) {
+				this.armDefer(Math.min(this.deferMs, Math.max(50, this.maxTurnMs - spent)));
+				return;
+			}
+			this.commit("silence");
 		}, delay);
 	}
 

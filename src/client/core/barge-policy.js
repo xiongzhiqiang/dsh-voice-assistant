@@ -43,7 +43,7 @@
  * 合成一个的后果是：为了打断而收紧的下限会连带影响普通提交
  * （把用户正常的短指令吞掉），那是更坏的方向。
  */
-import { normalizeForEcho } from "./echo.js";
+import { normalizeForEcho, longestCommonSubstringLen, positionalMatchRatio, phoneticEchoRatio } from "./echo.js";
 import { ECHO_WINDOW_MS } from "./constants.js";
 
 /**
@@ -96,6 +96,29 @@ export const BARGE_CUES = [
 	"停", "停下", "停一下", "先停", "等等", "等一下", "等一等", "先别", "打住",
 	"别念了", "别说了", "停止播报", "安静", "闭嘴",
 ];
+
+/**
+ * 打断意图词（V2.8）：短但语义明确是改口/重来/纠正，豁免字数门槛（仍过重叠率闸）。
+ * 绝不收工单闸确认类词（好/好的/确认/可以/对/是的）。
+ */
+export const BARGE_INTENTS = [
+	"换一个", "换一下", "换个", "换种", "换个说法", "换一个说法", "换一种", "换个方式",
+	"重来", "重做", "重讲", "重新来", "重新说", "再来一遍", "重说", "再说一遍",
+	"讲正事", "说正事", "讲重点", "说重点", "讲要点", "说要点", "言归正传",
+	"不对", "错了", "不是", "不是这样", "说得不对", "讲错了", "说错了",
+	"说别的", "说点别的", "讲别的", "说其他的", "别扯了", "别跑题", "跑题了", "别废话",
+	"下一个", "下一条", "跳过", "略过", "pass",
+];
+
+/**
+ * 常见环境噪声被 SenseVoice 误识别成的英文短词/语气词：
+ * 虽然净字符 ≥ 4（如 "Yeah" / "Okay" / "Right"），但绝不是中文语音助手的有效打断。
+ */
+const BARGE_NOISE_PHRASES = new Set([
+	"yeah", "okay", "right", "well", "thankyou", "thanks", "hello", "hey",
+	"hmm", "hmmm", "uhuh", "uhhuh", "haha", "hahaha", "bye", "byebye",
+	"sorry", "please", "what", "wait", "good", "nice", "fine", "sure",
+]);
 
 /**
  * 从配置里读打断字数门槛（宿主可调，默认 `BARGE_MIN_CHARS`）。
@@ -162,7 +185,16 @@ function overlapRatio(probe, spoken, options) {
 export function isBargeCue(text) {
 	const probe = normalizeForEcho(text);
 	if (probe === "") return false;
-	return BARGE_CUES.some((cue) => normalizeForEcho(cue) === probe);
+	return [...BARGE_CUES, ...BARGE_INTENTS].some((cue) => normalizeForEcho(cue) === probe);
+}
+
+/** 区分叫停提示词（cue）与改口意图词（intent）。 */
+export function bargeCueKind(text) {
+	const probe = normalizeForEcho(text);
+	if (probe === "") return "";
+	if (BARGE_CUES.some((cue) => normalizeForEcho(cue) === probe)) return "cue";
+	if (BARGE_INTENTS.some((cue) => normalizeForEcho(cue) === probe)) return "intent";
+	return "";
 }
 
 /**
@@ -171,22 +203,54 @@ export function isBargeCue(text) {
  * @param text - 识别到的片段原文。
  * @param spoken - 助手最近说过的话 `Array<{ text, at }>`（`echoGuard.spoken`）。
  * @param options - `{ minChars, now, windowMs, overlapRatio }`。
- * @returns `{ worthy, reason, chars, ratio }`。
- *   `reason` ∈ `"" | "empty" | "too-short" | "echo-ish"`。
+ * @returns `{ worthy, reason, chars, ratio, cueKind }`。
+ *   `reason` ∈ `"" | "empty" | "too-short" | "echo-ish" | "noise-filler"`。
  *   `worthy === true` 时调用方才允许真的打断。
  */
 export function isBargeWorthy(text, spoken, options = {}) {
 	const minChars = Number.isFinite(options.minChars) ? Math.max(1, Math.floor(options.minChars)) : BARGE_MIN_CHARS;
 	const limit = Number.isFinite(options.overlapRatio) ? options.overlapRatio : BARGE_OVERLAP_RATIO;
 	const probe = normalizeForEcho(text);
-	if (probe.length === 0) return { worthy: false, reason: "empty", chars: 0, ratio: 0 };
-	// 提示词豁免字数门槛，但**不豁免**重叠率 —— 助手自己念到「停」
-	// 被录回来时，重叠率会把它拦下（见 BARGE_CUES 的注释）。
-	const cue = isBargeCue(text);
-	if (!cue && probe.length < minChars) return { worthy: false, reason: "too-short", chars: probe.length, ratio: 0 };
-	const ratio = overlapRatio(probe, Array.isArray(spoken) ? spoken : [], options);
-	if (ratio >= limit) {
-		return { worthy: false, reason: "echo-ish", chars: probe.length, ratio: Number(ratio.toFixed(3)) };
+	if (probe.length === 0) return { worthy: false, reason: "empty", chars: 0, ratio: 0, cueKind: "" };
+	// 提示词（叫停）与意图词（改口）都豁免字数门槛，但**不豁免**重叠率 ——
+	// 助手自己念到「停」被录回来时，重叠率会把它拦下（见 BARGE_CUES 的注释）。
+	const cueKind = bargeCueKind(text);
+	if (cueKind === "" && probe.length < minChars) {
+		return { worthy: false, reason: "too-short", chars: probe.length, ratio: 0, cueKind: "" };
 	}
-	return { worthy: true, reason: "", chars: probe.length, ratio: Number(ratio.toFixed(3)) };
+	if (cueKind === "" && BARGE_NOISE_PHRASES.has(probe)) {
+		return { worthy: false, reason: "noise-filler", chars: probe.length, ratio: 0, cueKind: "" };
+	}
+	const spokenList = Array.isArray(spoken) ? spoken : [];
+	const ratio = overlapRatio(probe, spokenList, options);
+	if (ratio >= limit) {
+		return { worthy: false, reason: "echo-ish", chars: probe.length, ratio: Number(ratio.toFixed(3)), cueKind };
+	}
+	// 播报期防自停增强：抓「庭亭举头望明月」（连续回声子串占比 ≥55%）与「取各日期去战」（1–2 字同音错写回声）。
+	if (probe.length >= 4 && spokenList.length > 0) {
+		const now = typeof options.now === "number" ? options.now : Date.now();
+		const windowMs = Number.isFinite(options.windowMs) ? options.windowMs : ECHO_WINDOW_MS;
+		const posLimit = probe.length >= 5 ? 0.65 : 0.75;
+		for (const entry of spokenList) {
+			if (entry === null || typeof entry !== "object") continue;
+			if (typeof entry.at === "number" && now - entry.at > windowMs) continue;
+			const cand = normalizeForEcho(entry.text);
+			if (cand.length < 4) continue;
+			const lcs = longestCommonSubstringLen(probe, cand);
+			if (lcs >= 4 && lcs / probe.length >= 0.55) {
+				return { worthy: false, reason: "echo-ish", chars: probe.length, ratio: Number((lcs / probe.length).toFixed(3)), cueKind };
+			}
+			const pos = positionalMatchRatio(probe, cand);
+			if (pos >= posLimit) {
+				return { worthy: false, reason: "echo-ish", chars: probe.length, ratio: Number(pos.toFixed(3)), cueKind };
+			}
+			// 拼音同音对齐：抓「会话里干」→「绘画里干」（4/4 拼音全中但字面仅 2/4）防止播报中途自停
+			const pyLimit = probe.length >= 5 ? 0.75 : 0.85;
+			const pyRatio = phoneticEchoRatio(probe, cand);
+			if (pyRatio >= pyLimit) {
+				return { worthy: false, reason: "echo-ish", chars: probe.length, ratio: Number(pyRatio.toFixed(3)), cueKind };
+			}
+		}
+	}
+	return { worthy: true, reason: "", chars: probe.length, ratio: Number(ratio.toFixed(3)), cueKind };
 }

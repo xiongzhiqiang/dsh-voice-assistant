@@ -31,6 +31,10 @@ const check = (name, actual, expected) => {
 
 // ── 素材白名单与路径净化 ──────────────────────────────────────────────
 check("已知专家 id 原样返回", avatarName("bioinfo"), "bioinfo");
+check("基因专家映射到 genetic", avatarName("genetic"), "genetic");
+check("病理专家映射到 pathology", avatarName("pathology"), "pathology");
+check("报告专家映射到 report-writer", avatarName("report-writer"), "report-writer");
+check("时空专家映射到 spatial", avatarName("spatial"), "spatial");
 check("未知 id 回落到 general", avatarName("chem"), "general");
 check("空 id 回落到 general", avatarName(""), "general");
 check("非字符串 id 回落到 general", avatarName(null), "general");
@@ -42,6 +46,10 @@ check("非白名单文件被拒", avatarFileFromPath("/avatars/README.png"), nul
 check("非 png 被拒", avatarFileFromPath("/avatars/orb.svg"), null);
 check("多段路径被拒", avatarFileFromPath("/avatars/x/orb.png"), null);
 check("素材 URL 拼法", avatarUrl("/api", "coder"), "/api/avatars/coder.png");
+check("基因专家素材 URL", avatarUrl("/api", "genetic"), "/api/avatars/genetic.png");
+check("病理专家素材 URL", avatarUrl("/api", "pathology"), "/api/avatars/pathology.png");
+check("报告专家素材 URL", avatarUrl("/api", "report-writer"), "/api/avatars/report-writer.png");
+check("时空专家素材 URL", avatarUrl("/api", "spatial"), "/api/avatars/spatial.png");
 check("未知 id 的 URL 也安全", avatarUrl("/api", "../secret"), "/api/avatars/general.png");
 
 // 打包清单必须含 assets/ —— 漏了它 junction 安装看不出问题、
@@ -55,9 +63,9 @@ check("files 清单含 assets/", pkg.files.includes("assets/"), true);
 check("版本号与 lib/version.js 一致", pkg.version, PLUGIN_VERSION);
 check("版本号形如 x.y.z", /^\d+\.\d+\.\d+$/.test(pkg.version), true);
 
-// 六张素材必须都真实存在且带 alpha（抠过图），否则运行期会出白底方块。
+// 十张素材（6 张兼容旧角色 + 4 张专业医生/科学家卡通）必须都真实存在且带 alpha（抠过图），否则运行期会出白底方块。
 const ASSET_DIR = join(process.cwd(), "assets", "characters");
-for (const name of ["general", "bioinfo", "coder", "researcher", "operator", "orb"]) {
+for (const name of ["general", "bioinfo", "coder", "researcher", "operator", "orb", "genetic", "pathology", "report-writer", "spatial"]) {
 	const file = join(ASSET_DIR, `${name}.png`);
 	const exists = existsSync(file);
 	check(`${name}.png 素材存在`, exists, true);
