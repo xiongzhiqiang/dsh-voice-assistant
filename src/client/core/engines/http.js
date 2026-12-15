@@ -478,7 +478,7 @@ export class HttpAsrEngine {
 		).catch(() => {});
 	}
 
-	/** 开始一段录音（不再受上一轮识图在途阻塞，避免漏掉下一句开头）。 */
+	/** 开始一段录音（不再受上一轮识别在途阻塞，避免漏掉下一句开头）。 */
 	beginSegment(threshold = 0) {
 		if (this.inSpeech) return;
 		if (!this.pcmMode && this.recorder !== null) return;
@@ -496,9 +496,6 @@ export class HttpAsrEngine {
 			this.preRollSamples = 0;
 			return;
 		}
-
-		const segChunks = [];
-		this.chunks = segChunks;
 		try {
 			this.recorder = new globalThis.MediaRecorder(this.stream, { mimeType: this.pickMimeType() });
 		} catch (error) {
@@ -506,17 +503,46 @@ export class HttpAsrEngine {
 			this.inSpeech = false;
 			return;
 		}
+		// ⚠️ V2.8：`ondataavailable` 必须**闭包固定**本段自己的容器数组，
+		// 不能写 `this.chunks.push(...)`。原因：`recorder.stop()` 时浏览器
+		// 还会补发**最后一次** `dataavailable`，而那一刻 `endSegment()`
+		// 已经把 `this.chunks` 换成了新数组（识别在途时新段可能已经开始）——
+		// 补发的那块数据会落到**下一段**去，本段快照反而是空的。
+		// 闭包固定之后，无论何时补发都落回本段，与快照天然一致。
+		const segChunks = [];
+		this.chunks = segChunks;
 		this.recorder.ondataavailable = (event) => {
 			if (event.data && event.data.size > 0) segChunks.push(event.data);
 		};
-		// 捕获本段能量快照与独立容器：无论 endSegment 还是 MediaRecorder 自停，
-		// 出站闸都拿得到判据，且后续新段不会覆盖本段补发数据。
+		// 兜底回调：MediaRecorder 自己停（异常/资源回收）走这条；正常路径由 endSegment 覆写同步快照。
 		const segmentEpoch = this.epoch;
-		this.recorder.onstop = () => this.onSegmentReady({ ...this.segStats, segChunks, epoch: segmentEpoch, endedAt: Date.now() });
+		this.recorder.onstop = () =>
+			this.onSegmentReady({
+				chunks: segChunks,
+				stats: { ...this.segStats, epoch: segmentEpoch, endedAt: Date.now() },
+			});
 		this.recorder.start();
 	}
 
-	/** 结束当前段。 */
+	/**
+	 * 结束当前段。
+	 *
+	 * ⚠️ `onstop` 是**异步**回调，而 V2.8 起新段可以在识别在途时立刻开始
+	 * （`beginSegment` 不再被 `busy` 挡）。于是"段结束"与"新段开始"之间
+	 * 存在一个窗口：若不在**这一刻**把本段的音频与统计取走，等到 `onstop`
+	 * 真正触发时，`this.chunks` / `this.segStats` 已被新段接管 ——
+	 * 段 A 的 `onSegmentReady` 会读到段 B 的空数组，**一句话凭空消失**
+	 * （比"延迟"隐蔽得多：流水里连 dropped 都不打）。
+	 *
+	 * 所以这里做三件事，顺序是刻意的：
+	 *   1. 先把 `recorder` 置空（新段才能起，且 `recorder !== null` 闸生效）；
+	 *   2. **同步**锁住本段的容器与统计成一份快照，并让实例字段指向新对象；
+	 *   3. 覆写 `onstop` 带上快照，再 `stop()`。
+	 *
+	 * 第 2 步的 `this.chunks = snapshot.chunks` **不是清空而是原地保留**：
+	 * 那个数组已被本段的 `ondataavailable` 闭包捕获，`stop()` 的补发会
+	 * 继续往里推。清空它（`this.chunks = []`）会让补发的数据丢给下一段。
+	 */
 	endSegment() {
 		this.inSpeech = false;
 		this.quietFrames = 0;
@@ -571,6 +597,8 @@ export class HttpAsrEngine {
 		const recorder = this.recorder;
 		if (recorder === null) return;
 		this.recorder = null;
+		const snapshot = { chunks: this.chunks, stats: { ...this.segStats } };
+		recorder.onstop = () => this.onSegmentReady(snapshot);
 		try {
 			recorder.stop();
 		} catch {
@@ -605,15 +633,25 @@ export class HttpAsrEngine {
 		return "";
 	}
 
-	/** 一段录完：出站闸过滤并入队转写。 @param stats - 本段 RMS 能量与可选预编码 WAV。 */
-	async onSegmentReady(stats) {
+	/**
+	 * 一段录完：出站闸过滤并入队转写。
+	 * 兼容 `{ chunks, stats }` 同步快照与裸 `stats`（含预编码 WAV）。
+	 * @param snapshot - `{ chunks, stats }` 或裸 `stats`，可省略。
+	 */
+	async onSegmentReady(snapshot) {
+		const hasChunks = snapshot !== null && typeof snapshot === "object" && Array.isArray(snapshot.chunks);
+		const stats = hasChunks ? snapshot.stats : snapshot;
 		const wake = this.profile === VAD_PROFILE.wake;
 		const barge = typeof stats?.barge === "boolean" ? stats.barge : this.bargeMode;
 		const segmentEpoch = stats?.epoch ?? this.epoch;
 		let blob = stats?.preEncodedBlob ?? null;
 		if (blob === null) {
-			const chunks = Array.isArray(stats?.segChunks) ? stats.segChunks : this.chunks;
-			if (!Array.isArray(stats?.segChunks)) this.chunks = [];
+			const chunks = hasChunks
+				? snapshot.chunks
+				: Array.isArray(stats?.segChunks)
+					? stats.segChunks
+					: this.chunks;
+			if (!hasChunks && !Array.isArray(stats?.segChunks)) this.chunks = [];
 			if (chunks.length === 0) return;
 			blob = new Blob(chunks, { type: chunks[0].type || "audio/webm" });
 			if (blob.size < this.profile.minBlobBytes) {
@@ -662,47 +700,67 @@ export class HttpAsrEngine {
 
 		const durationMs = stats?.durationMs ?? (this.segmentStart > 0 ? Math.max(0, Date.now() - this.segmentStart) : 0);
 		const endedAt = stats?.endedAt ?? Date.now();
+		const started = Date.now();
 		this.pendingCount += 1;
 		this.busy = true;
 
-		const run = async () => {
-			const started = Date.now();
+		// 立即发起识别请求（避免多段连续说话时客户端串行等待网络/上传，宿主 runtime.next 负责串行推理），
+		// 再通过 recognizeChain 严格按说话先后顺序交付 onSegment / onFinal，并用 try/finally 确保 pendingCount 绝不泄漏。
+		const reqPromise = (async () => {
+			if (segmentEpoch !== this.epoch) return { stale: true };
 			try {
+				this.options.onPartial?.("（识别中…）");
+			} catch (partialErr) {
+				warn("onPartial 回调异常", partialErr);
+			}
+			const text = await this.recognize(blob, this.options.language ?? "zh-CN", {
+				wake,
+				barge,
+				durationMs,
+			});
+			return { stale: false, text, elapsedMs: Date.now() - started };
+		})().then(
+			(res) => ({ ok: true, res }),
+			(error) => ({ ok: false, error }),
+		);
+
+		const deliver = async () => {
+			try {
+				const outcome = await reqPromise;
 				if (segmentEpoch !== this.epoch) return;
-				try {
-					this.options.onPartial?.("（识别中…）");
-				} catch (partialErr) {
-					warn("onPartial 回调异常", partialErr);
+				if (outcome.ok) {
+					if (outcome.res.stale) return;
+					const trimmed = typeof outcome.res.text === "string" ? outcome.res.text.trim() : "";
+					this.options.onSegment?.({
+						bytes: blob.size,
+						ms: outcome.res.elapsedMs,
+						text: trimmed,
+						wake,
+						barge,
+						...diagnostics,
+					});
+					if (trimmed !== "") {
+						this.options.onFinal?.(trimmed, {
+							endedAt,
+							durationMs,
+							asrMs: outcome.res.elapsedMs,
+							wake,
+							barge,
+						});
+					}
+				} else {
+					const error = outcome.error;
+					this.options.onSegment?.({
+						bytes: blob.size,
+						ms: Date.now() - started,
+						text: "",
+						wake,
+						barge,
+						error: String(error?.message ?? error),
+					});
+					warn("转写失败", error);
+					this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
 				}
-				const text = await this.recognize(blob, this.options.language ?? "zh-CN", {
-					wake,
-					barge,
-					durationMs,
-				});
-				if (segmentEpoch !== this.epoch) return;
-				const trimmed = typeof text === "string" ? text.trim() : "";
-				const elapsedMs = Date.now() - started;
-				this.options.onSegment?.({
-					bytes: blob.size,
-					ms: elapsedMs,
-					text: trimmed,
-					wake,
-					barge,
-					...diagnostics,
-				});
-				if (trimmed !== "") this.options.onFinal?.(trimmed, { endedAt, durationMs, asrMs: elapsedMs, wake, barge });
-			} catch (error) {
-				if (segmentEpoch !== this.epoch) return;
-				this.options.onSegment?.({
-					bytes: blob.size,
-					ms: Date.now() - started,
-					text: "",
-					wake,
-					barge,
-					error: String(error?.message ?? error),
-				});
-				warn("转写失败", error);
-				this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
 			} finally {
 				this.pendingCount = Math.max(0, this.pendingCount - 1);
 				this.busy = this.pendingCount > 0;
@@ -716,7 +774,7 @@ export class HttpAsrEngine {
 			}
 		};
 
-		const chained = this.recognizeChain.then(run, run);
+		const chained = this.recognizeChain.then(deliver, deliver);
 		this.recognizeChain = chained.then(() => {}, () => {});
 		return chained;
 	}

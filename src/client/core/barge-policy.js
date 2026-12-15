@@ -28,6 +28,27 @@
  *      识别把播报内容转写成同音异形字（"查询"→"查寻"）时，整串既不含
  *      原句、原句也不含整串，双向包含失配，但它显然就是回音。
  *
+ * ## ⚠️ V2.8 的教训：门槛的失败方向是**双向**的（不能只调数字）
+ *
+ * V2.7 上线后用户实测反馈：「播报的时候打不断」。原话举例的打断语是
+ * **「换一个」「讲正事」** —— 都是 **3 个净字符**，正好被 `bargeMinChars=4`
+ * 判成 `too-short`，而且那片段在播报分支里**直接 return**，连受理都没有
+ * （用户看到「已停下，请讲」都没有 —— 助手照念不误）。
+ *
+ * 这里的错不是"门槛太高"，而是**判据只按长度分类**：它把"短"一律当成
+ * "没意义"。可"短"与"没意义"根本不是一回事 —— 噪声幻觉是「嗯。」「对。」
+ * 这类**语气碎片**（1–2 字，谁都不需要它表达什么），而
+ * 「重来」「不对」是 2 字、**语义完整且明确**的指令。
+ *
+ * 所以修法不是把 4 调到 2（那会把噪声族一起放进来，退回被环境打穿的
+ * V2.6 状态），而是**再加一张"打断意图词表"**：整串恰好命中即豁免字数
+ * 门槛，仍要过重叠率闸。这与 `BARGE_CUES` 同一机制，区别只是语义 ——
+ * `BARGE_CUES` 是"叫停正在念的"，`BARGE_INTENTS` 是"换个说法 / 重来 / 纠正"。
+ *
+ * 守则（写进项目铁律 27）：**任何"低于门槛就丢弃"的闸都要问一句
+ * "用户真这么说的最短一句是什么？"** —— 合法短句要么进白名单豁免，
+ * 要么改判据，**不能只把数字调小**。
+ *
  * ## ⚠️ 诚实的边界：这挡不住"旁人正在说一句完整的话"
  *
  * 判据是**纯文本**的，拿不到声学信息（没有 AEC、没有声纹）。一个旁人说了
@@ -98,15 +119,23 @@ export const BARGE_CUES = [
 ];
 
 /**
- * 打断意图词（V2.8）：短但语义明确是改口/重来/纠正，豁免字数门槛（仍过重叠率闸）。
+ * 打断**意图词**：短，但语义明确就是"换个说法 / 重来 / 纠正我"（V2.8）。
  * 绝不收工单闸确认类词（好/好的/确认/可以/对/是的）。
+ *
+ * @see BARGE_CUES - 叫停类提示词（同一豁免机制的另一半）。
  */
 export const BARGE_INTENTS = [
+	// 「换个说法 / 换个东西」—— 播报里最常被用来催重新讲的表达。
 	"换一个", "换一下", "换个", "换种", "换个说法", "换一个说法", "换一种", "换个方式",
+	// 「重来」族。
 	"重来", "重做", "重讲", "重新来", "重新说", "再来一遍", "重说", "再说一遍",
+	// 「讲正事 / 讲重点」—— 用户在嫌助手跑偏或啰嗦。
 	"讲正事", "说正事", "讲重点", "说重点", "讲要点", "说要点", "言归正传",
+	// 「不对 / 错了」—— 用户在纠正。
 	"不对", "错了", "不是", "不是这样", "说得不对", "讲错了", "说错了",
+	// 「打住 / 别扯了 / 说别的」。
 	"说别的", "说点别的", "讲别的", "说其他的", "别扯了", "别跑题", "跑题了", "别废话",
+	// 「下一个 / 跳过去」。
 	"下一个", "下一条", "跳过", "略过", "pass",
 ];
 
@@ -174,13 +203,17 @@ function overlapRatio(probe, spoken, options) {
 }
 
 /**
- * 这个片段是不是一条打断提示词（`BARGE_CUES` 整串命中）。
+ * 这个片段是不是一条打断提示词（`BARGE_CUES` 或 `BARGE_INTENTS` 整串命中）。
+ *
+ * 两类合起来问同一个问题：**"这句话短，但语义明确是打断"** ——
+ * `BARGE_CUES` 是叫停正在念的，`BARGE_INTENTS` 是改口/重来/纠正。
+ * 两者共用同一条豁免通道（`isBargeWorthy` 里的字数门槛），所以判据合一。
  *
  * 仅做**整串**比较（与 `small-talk.js` / `work-order.js` 同一纪律）：
  * 子串包含会让「停一下再继续查」被判成纯叫停，用户真正的语义丢失。
  *
  * @param text - 片段原文。
- * @returns 是否命中提示词表。
+ * @returns 是否命中提示词表或意图表。
  */
 export function isBargeCue(text) {
 	const probe = normalizeForEcho(text);
@@ -188,7 +221,12 @@ export function isBargeCue(text) {
 	return [...BARGE_CUES, ...BARGE_INTENTS].some((cue) => normalizeForEcho(cue) === probe);
 }
 
-/** 区分叫停提示词（cue）与改口意图词（intent）。 */
+/**
+ * 这个片段命中的是哪一类豁免（诊断用，便于区分"叫停"与"改口"）。
+ *
+ * @param text - 片段原文。
+ * @returns `"cue"` / `"intent"` / `""`。
+ */
 export function bargeCueKind(text) {
 	const probe = normalizeForEcho(text);
 	if (probe === "") return "";
@@ -204,7 +242,8 @@ export function bargeCueKind(text) {
  * @param spoken - 助手最近说过的话 `Array<{ text, at }>`（`echoGuard.spoken`）。
  * @param options - `{ minChars, now, windowMs, overlapRatio }`。
  * @returns `{ worthy, reason, chars, ratio, cueKind }`。
- *   `reason` ∈ `"" | "empty" | "too-short" | "echo-ish" | "noise-filler"`。
+ *   `reason` ∈ `"" | "empty" | "too-short" | "echo-ish" | "noise-filler"`；
+ *   `cueKind` ∈ `"" | "cue" | "intent"`（走了哪一类豁免，诊断用）。
  *   `worthy === true` 时调用方才允许真的打断。
  */
 export function isBargeWorthy(text, spoken, options = {}) {

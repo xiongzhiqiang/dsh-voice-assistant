@@ -260,6 +260,27 @@ export async function asrTranscribeWav(engine, wavBytes, language = "auto") {
 }
 
 /**
+ * V2.8：预热内置识别的子进程（把冷启动提前）。
+ *
+ * @param engine - `sensevoice` / `whisper`；不传则宿主按配置推断。
+ * @returns `{ ok, engine, ms, pid?, already?, error? }`；链路不通时 `null`。
+ */
+export async function asrWarm(engine = "") {
+	try {
+		const body = engine === "" ? {} : { engine };
+		const response = await request("/asr/warm", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(body),
+		});
+		return await response.json();
+	} catch (error) {
+		warn("ASR 预热失败（不影响识别，只是首句仍慢）", error?.message ?? error);
+		return null;
+	}
+}
+
+/**
  * V1.3：把任务委托给 worker 后台执行（当场返回，不切会话）。
  * @param worker - worker id。
  * @param task - 路由改写后的任务文本。
