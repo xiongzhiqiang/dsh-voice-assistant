@@ -1,12 +1,12 @@
 /**
  * 诊断：内置 SenseVoice 前端的 Silero VAD 会不会把「短唤醒词片段」整段吞掉。
  *
- * 背景：浏览器侧 VAD 已经把「小凤」切成一个 0.4–0.6 秒的 webm 片段，
+ * 背景：浏览器侧 VAD 已经把「壹号」切成一个 0.4–0.6 秒的 webm 片段，
  * 转成 PCM16 WAV 后 POST 给 /asr/local。但宿主 worker 又用 Silero VAD
  * **再切一次句**（minSpeechDuration 0.25 / minSilenceDuration 0.5），
  * drian() 只在 VAD 吐出 segment 时才 recognize.decode()。
  * 若短片段尾部静音不足 0.5s，segment 永不闭合 → texts 为空 → 返回空文本
- * → 客户端 onFinal 不触发 → 用户喊「小凤」完全没反应。
+ * → 客户端 onFinal 不触发 → 用户喊「壹号」完全没反应。
  *
  * 本脚本直接加载 vendor 的 sherpa-onnx-node，用与 worker.js 完全相同的
  * 参数复现 transcriber，对同一段音频对比：

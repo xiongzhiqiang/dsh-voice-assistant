@@ -141,7 +141,7 @@ try {
 	// ── ① 状态接线：待机/休眠/唤醒的 VAD 档位与麦克风 ─────────────────
 	const initial = await evaluate(`JSON.stringify(__xfvDebug.wakeInfo())`);
 	check("默认常听唤醒词（keepWakeWord=true）", initial.keepWakeWord === true, JSON.stringify(initial));
-	check("唤醒词是「小凤」", initial.word === "小凤", initial.word);
+	check("唤醒词是「壹号」", initial.word === "壹号", initial.word);
 	check("别名表非空", Array.isArray(initial.aliases) && initial.aliases.length > 0, JSON.stringify(initial.aliases));
 
 	// 真实 start()：走完整 onTransition（含 engine.start / setWakeMode）。
@@ -157,11 +157,11 @@ try {
 	// ── ② 匹配层：standby 下 feed 各种识别写法是否真唤醒 ───────────────
 	// 判命中用 trace 增量（forceState 不触发订阅者，snapshot().status 会漂移）。
 	const hitVariants = [
-		"小凤", "小风", "晓凤", "小枫", "小丰", "小峰", "校风",
-		"小鳳", "晓峰", "小锋", "小奉", "小缝", "小蜂", "小封", "曉鳳", "小鳯",
-		"小凤。", "小凤，帮我看看", "嗯，小凤", "小凤凰", "小凤小凤", "小 凤", "小凤啊",
+		"壹号", "一号", "1号", "壹號", "伊号", "依号", "医号",
+		"易号", "亿号", "义号", "一好", "一浩", "一豪", "壹好", "一號", "1號",
+		"壹号。", "壹号，帮我看看", "嗯，壹号", "壹号助手", "壹号壹号", "壹 号", "壹号啊",
 	];
-	const missVariants = ["今天天气怎么样", "小缝纫机", "晓feng", "打开文件夹"];
+	const missVariants = ["今天天气怎么样", "一号楼电梯", "易hao", "打开文件夹"];
 	let hitFail = 0;
 	let missFail = 0;
 	for (const text of hitVariants) {
@@ -174,7 +174,7 @@ try {
 		const hit = Array.isArray(r.added) && r.added.some((t) => String(t).includes(">active:wake"));
 		if (!hit) hitFail += 1;
 	}
-	check(`standby 下 ${hitVariants.length} 种「小凤」写法全部能唤醒`, hitFail === 0, `${hitFail} 条未命中`);
+	check(`standby 下 ${hitVariants.length} 种「壹号」写法全部能唤醒`, hitFail === 0, `${hitFail} 条未命中`);
 	for (const text of missVariants) {
 		const r = await evaluate(`(async () => {
 			const before = __xfvDebug.trace().length;
@@ -191,14 +191,14 @@ try {
 	const sleepingWake = await evaluate(`(async () => {
 		const before = __xfvDebug.trace().length;
 		__xfvDebug.forceState('sleeping');
-		await __xfvDebug.feed('小凤');
+		await __xfvDebug.feed('壹号');
 		return JSON.stringify({ added: __xfvDebug.trace().slice(before), status: __xfvDebug.wakeInfo().status });
 	})()`);
-	check("休眠态喊「小凤」能唤醒", sleepingWake.added.some((t) => String(t).includes(">active")) || sleepingWake.status === "active", JSON.stringify(sleepingWake));
+	check("休眠态喊「壹号」能唤醒", sleepingWake.added.some((t) => String(t).includes(">active")) || sleepingWake.status === "active", JSON.stringify(sleepingWake));
 	const sleepingFuzzy = await evaluate(`(async () => {
 		const before = __xfvDebug.trace().length;
 		__xfvDebug.forceState('sleeping');
-		await __xfvDebug.feed('曉峰');
+		await __xfvDebug.feed('易號');
 		return JSON.stringify({ added: __xfvDebug.trace().slice(before) });
 	})()`);
 	check("休眠态繁体/同音写法也能唤醒", sleepingFuzzy.added.some((t) => String(t).includes(">active")), JSON.stringify(sleepingFuzzy));

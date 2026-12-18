@@ -4,7 +4,7 @@
  * ## 一条指令的完整生命周期
  *
  * ```
- * 待机 ──「小凤」──▶ 已唤醒（提示音）
+ * 待机 ──「壹号」──▶ 已唤醒（提示音）
  *                     │
  *                     ├─ 听到指令 ─▶ 润色(宿主) ─▶ 写入会话 ─▶ 思考中
  *                     │                                        │
@@ -23,14 +23,14 @@
  * 语音输入 60 秒才休眠"这条需求才成立。
  *
  * 历史：播完曾经落到 `standby`，而 `standby` **不参与**休眠计时 ——
- * 于是每答完一轮都得重新喊「小凤」，多轮对话被硬切成一句一唤醒。
+ * 于是每答完一轮都得重新喊「壹号」，多轮对话被硬切成一句一唤醒。
  * 见 `machine.js` 顶部对这一格的长注释。
  *
  * 休眠期间唯一的入向信号是**会话事件**：agent 跑完一轮（`turn/end`）就播报，
  * 实现需求 5 的"被 agent 消息唤醒后播报"。这一点不依赖麦克风，
  * 所以休眠真的可以关掉音频设备。
  *
- * V1.3 起多一条入向信号：**worker 汇报**。小凤路由到专家后留在根会话，只把
+ * V1.3 起多一条入向信号：**worker 汇报**。壹号路由到专家后留在根会话，只把
  * 任务交给 `/delegate`；专家完成后由宿主汇总要点入队，客户端经 `/reports`
  * 按完成先后逐条播报。全过程不切会话、不旁听中间输出。
  *
@@ -707,7 +707,7 @@ export class VoiceController {
 		/**
 		 * 上一次「唤醒应答」出声的时刻（V2.4.7，毫秒时间戳；0 = 还没念过）。
 		 *
-		 * 用来吃掉**同一句唤醒的重复判定**：内置 ASR 的 VAD 可能把「小凤」
+		 * 用来吃掉**同一句唤醒的重复判定**：内置 ASR 的 VAD 可能把「壹号」
 		 * 切成两段（两段都识别出唤醒词），流式引擎的中间结果与最终结果也各
 		 * 命中一次。不去重的话用户会听到**两遍**应答，像助手卡在重复自己。
 		 */
@@ -739,7 +739,7 @@ export class VoiceController {
 		 * 待机时的识别结果**完全不显示**：没命中唤醒词就等于"什么都没发生"，
 		 * 用户只能反馈"唤不醒"，而排查要区分三种完全不同的原因 ——
 		 * ① 这段根本没录到（没有条目）；② 录到了但被字节下限丢掉（dropped）；
-		 * ③ 送出去识别了，但听到的是「晓峰」「小」之类（text 有值但没命中）。
+		 * ③ 送出去识别了，但听到的是「易号」「一」之类（text 有值但没命中）。
 		 * 三者修法完全不同，所以必须在同一条线上可分辨。
 		 */
 		this.asrLog = [];
@@ -849,7 +849,7 @@ export class VoiceController {
 	 * 实际有效期永远被压到 60 秒，用户走开一次就再也确认不了。
 	 *
 	 * 不丢也不会漏：休眠态麦克风本来就是开着的（`keepWakeWord` 默认
-	 * 开），用户喊一声"小凤"就能接着说；而**过期这件事交给窗口本身**
+	 * 开），用户喊一声"壹号"就能接着说；而**过期这件事交给窗口本身**
 	 * —— `armTaskConfirmTimer` 一直在跑（休眠只清 `idleTimer`/
 	 * `echoTimer`，不动这个），`tryResolveTaskConfirm` 里还会再核一次
 	 * 时限。所以"睡了一觉的旧确认"活不过 `confirmWindowMs`。
@@ -964,7 +964,7 @@ export class VoiceController {
 			try {
 				listener();
 			} catch (error) {
-				console.error("[小凤] 订阅者异常", error);
+				console.error("[壹号] 订阅者异常", error);
 			}
 		}
 	}
@@ -1280,7 +1280,7 @@ export class VoiceController {
 		// 而唤醒短档只在**状态迁移**时下发过一次。换引擎却几乎总发生在待机中：
 		// 异步探测完成（`speech.available` 首帧是 false，几秒后才 true），
 		// 或者用户就在面板里选了「本地 SenseVoice」。
-		// 结果：新引擎拿常规档听「小凤」→ 短片段被 2000 字节下限丢掉 →
+		// 结果：新引擎拿常规档听「壹号」→ 短片段被 2000 字节下限丢掉 →
 		// 一声不响。Web Speech 不走这套 VAD，所以表现为
 		// 「浏览器能唤醒、本地 SenseVoice 不行」——看着像识别不准，其实是
 		// 音频根本没送到识别后端。详见 `listen-policy.js` 顶部。
@@ -1504,7 +1504,7 @@ export class VoiceController {
 		this.generation += 1;
 
 		// V2.4.2：待机与「常听唤醒词的休眠」都用短档 VAD（300ms 收尾 /
-		// 600 字节下限），让两个字的「小凤」尽快成段、不被当噪声丢掉；
+		// 600 字节下限），让两个字的「壹号」尽快成段、不被当噪声丢掉；
 		// active / thinking / speaking 恢复常规档，避免把整句指令切碎。
 		// Web Speech 引擎没有这个方法，用可选调用兼容。
 		//
@@ -1852,7 +1852,7 @@ export class VoiceController {
 	 * 待机态不显示识别结果，所以"唤不醒"在界面上永远只有一个表现：没反应。
 	 * 但真实原因至少三种 —— 音频没录到、被字节下限丢掉、识别成别的字。
 	 * 这个自检绕过 VAD（直接录 3 秒整段送去识别），把①③两类一次问清：
-	 * 录到的音频能不能被识别成「小凤」，以及模型实际吐出的原文。
+	 * 录到的音频能不能被识别成「壹号」，以及模型实际吐出的原文。
 	 *
 	 * 它不替代真机链路（VAD 部分不在内），但能把"模型听成什么"这个
 	 * 一直是黑洞的环节摊开。
@@ -1930,7 +1930,7 @@ export class VoiceController {
 		const status = this.machine.get();
 		const text_ = String(text ?? "");
 		// 回声过滤必须放在最前：待机时的回声虽然不提交，但它可能**含唤醒词**
-		// （助手念"小凤…"时），会把机器从待机唤醒 —— 那就等于自己喊自己。
+		// （助手念"壹号…"时），会把机器从待机唤醒 —— 那就等于自己喊自己。
 		if (this.config.turn?.echoGuard !== false && this.echoGuard.check(text_).echo) return;
 		if (status === STATES.STANDBY || status === STATES.SLEEPING) {
 			// 休眠常听唤醒词时（keepWakeWord），中间结果与待机同样处理。
@@ -1946,8 +1946,8 @@ export class VoiceController {
 			return;
 		}
 		if (status === STATES.ACTIVE && !this.isInterruptibleSpeaking()) {
-			// 唤醒词在已唤醒状态下也吸收掉（"小凤，小凤帮我…"）。
-			const hit = findWake(text_, { ...this.wakeOptions(), inline: true });
+			// 唤醒词在已唤醒状态下仅剥离句首前缀（"壹号，帮我…"），不误伤句中「5月1号」「1号样本」。
+			const hit = findWake(text_, { ...this.wakeOptions(), inline: false });
 			this.patch({ partial: hit.hit ? hit.rest : text_ });
 			this.armIdle();
 		}
@@ -2048,7 +2048,7 @@ export class VoiceController {
 			if (this.config.turn?.echoGuard !== false && this.echoGuard.check(content).echo) return;
 			if (detectEcho(content, this.echoGuard.spoken, { minLength: 2 }).echo) return;
 		}
-		const hit = findWake(content, { ...this.wakeOptions(), inline: true });
+		const hit = findWake(content, { ...this.wakeOptions(), inline: false });
 		const fragment = (hit.hit ? hit.rest : content).trim();
 		if (!directCue) {
 			const worthy = isBargeWorthy(fragment, this.echoGuard.spoken, {
@@ -2164,7 +2164,7 @@ export class VoiceController {
 			// standby 走同一条判定。SLEEPING + WAKE → ACTIVE 在状态机里已有。
 			//
 			// 内置 ASR 没有实时中间结果，唤醒就落在**这一段最终结果**上：
-			// VAD 短档（300ms 收尾 / 600 字节下限）保证「小凤」两个字不会
+			// VAD 短档（300ms 收尾 / 600 字节下限）保证「壹号」两个字不会
 			// 被当作噪声碎片丢掉，也不必等 700ms 才收尾。
 			const hit = findWake(content, this.wakeOptions());
 			if (!hit.hit) return; // 待机/休眠时的日常说话不理会。
@@ -2180,8 +2180,8 @@ export class VoiceController {
 
 		if (status === STATES.ACTIVE && !asideBarge) {
 			this.armIdle();
-			// 已唤醒状态仍需剥掉可能的唤醒词前缀。
-			const hit = findWake(content, { ...this.wakeOptions(), inline: true });
+			// 已唤醒状态只剥句首唤醒词前缀，避免「分析1号切片」「5月1号」句中数字编号被误截。
+			const hit = findWake(content, { ...this.wakeOptions(), inline: false });
 			const fragment = (hit.hit ? hit.rest : content).trim();
 			if (fragment === "") {
 				// 已唤醒时又单独喊了一次唤醒词：同样出声应答（V2.4.7）。
@@ -2219,8 +2219,8 @@ export class VoiceController {
 		// 两种语义的分界线是"这句话是在补充当前任务，还是换了个话题" —— 机器
 		// 判不准，所以交给配置。默认走 steer（更保守：不杀任务）。
 		if (status === STATES.THINKING && this.thinkListeningEnabled() && Date.now() >= this.thinkArmUntil) {
-			// 先剥唤醒词：思考期用户可能又喊了一次（"小凤，不对"）。
-			const hit = findWake(content, { ...this.wakeOptions(), inline: true });
+			// 先剥句首唤醒词：思考期用户可能又喊了一次（"壹号，不对"）。
+			const hit = findWake(content, { ...this.wakeOptions(), inline: false });
 			const fragment = (hit.hit ? hit.rest : content).trim();
 			if (fragment === "") return;
 
@@ -2287,7 +2287,7 @@ export class VoiceController {
 				}
 			}
 			if (!directStopCue) {
-				const bargeHit = findWake(content, { ...this.wakeOptions(), inline: true });
+				const bargeHit = findWake(content, { ...this.wakeOptions(), inline: false });
 				const bargeProbe = (bargeHit.hit ? bargeHit.rest : content).trim();
 				const worthy = isBargeWorthy(bargeProbe, this.echoGuard.spoken, {
 					minChars: bargeMinChars(this.config),
@@ -2298,7 +2298,7 @@ export class VoiceController {
 					return;
 				}
 			}
-			const hit = findWake(content, { ...this.wakeOptions(), inline: true });
+			const hit = findWake(content, { ...this.wakeOptions(), inline: false });
 			const fragment = (hit.hit ? hit.rest : content).trim();
 			if (fragment.length < 2 && !isBargeCue(fragment)) return;
 			this.commitBargeInterrupt(fragment, { from: "asr", pushToTurnGate: true, meta });
@@ -2448,7 +2448,7 @@ export class VoiceController {
 	pushFragment(fragment, meta = null) {
 		// 用户已经说出来了：把还没念完的唤醒应答掐掉。
 		// 应答只有几秒，但它**和用户的指令在抢同一段时间** ——
-		// 不掐的话，「小凤」之后紧接的那半句会在应答的尾音里被掩盖。
+		// 不掐的话，「壹号」之后紧接的那半句会在应答的尾音里被掩盖。
 		if (this.wakeAckSpeaking) {
 			this.wakeAckSpeaking = false;
 			this.speaker.cancel();
@@ -2670,7 +2670,7 @@ export class VoiceController {
 	 * 唤醒匹配参数。
 	 *
 	 * `fuzzy`（读音等价容错）**只在待机/休眠态开**：那两个状态等的就是
-	 * 唤醒词，识别器把「小凤」写成「小鳳」「晓峰」时也该唤醒；而 `active`
+	 * 唤醒词，识别器把「壹号」写成「壹號」「易号」时也该唤醒；而 `active`
 	 * 里调 `findWake` 是为了剥掉正文里可能带的前缀，此时若开 fuzzy，
 	 * 会把「小缝纫机」这类正常中文当成唤醒词切掉 —— 那是帮倒忙。
 	 */
@@ -2699,7 +2699,7 @@ export class VoiceController {
 	 *
 	 * 走 `SPEAKING` 会在应答期间关麦（"播报时关麦"那条约束），但唤醒应答
 	 * 之后**紧接着**就该是用户的指令：内置 ASR 的唤醒短档只要求 300ms 静默
-	 * 就收尾，所以「小凤，帮我打开…」很容易被切成两段，而第二段（用户的
+	 * 就收尾，所以「壹号，帮我打开…」很容易被切成两段，而第二段（用户的
 	 * 真正指令）正好落在应答期间 —— 关麦就等于**把用户刚说的话吞掉**，
 	 * 比"没有应答"严重得多。
 	 *
@@ -2730,7 +2730,7 @@ export class VoiceController {
 			return;
 		}
 		const now = Date.now();
-		// 同一句唤醒可能被判两次（VAD 把「小凤」切成两段、流式引擎的中间结果
+		// 同一句唤醒可能被判两次（VAD 把「壹号」切成两段、流式引擎的中间结果
 		// 与最终结果各命中一次）。不去重就会听到**两遍**应答。
 		if (now - this.lastWakeAckAt < WAKE_ACK_DEDUPE_MS) {
 			record("deduped");
@@ -3412,7 +3412,7 @@ export class VoiceController {
 			}
 			this.patch({ routedWorker: "", routeVia });
 		} else if (workerId === "general") {
-			// general = 根 agent「小凤」：**回家**（回常驻绑定），不 pin。
+			// general = 根 agent「壹号」：**回家**（回常驻绑定），不 pin。
 			if (this.session.usingPersistent() && this.session.mode !== "persistent") {
 				await this.session.switchToPersistent();
 			}
@@ -4402,7 +4402,7 @@ export class VoiceController {
 	 * 拉一次宿主侧的专家会话清单（含 status）。
 	 *
 	 * 与 `listSessions()`（DSH 会话投影，用于"语音去向"）是**两件事**：
-	 * 那个是"小凤的语音投到哪个 DSH 会话"，这个是"每位专家名下有哪些会话、
+	 * 那个是"壹号的语音投到哪个 DSH 会话"，这个是"每位专家名下有哪些会话、
 	 * 各自什么状态"。需求④只关心后者，所以单独一个读写面。
 	 *
 	 * @returns `{ [workerId]: {sessions, activeSessionId, digestCount} }`；失败返回 `{}`。
@@ -4478,7 +4478,7 @@ export class VoiceController {
 			return false;
 		}
 		this.patch({ sessionId: this.session.sessionId });
-		this.notice("已切回小凤常驻助手。", "info");
+		this.notice("已切回壹号常驻助手。", "info");
 		return true;
 	}
 

@@ -221,7 +221,7 @@ console.log("── 4. Controller 播报期插话行为 ──");
 			asr: { engine: "webspeech", httpReady: false, maxSegmentMs: 15000 },
 			tts: { engine: "browser", rate: 1, voice: "" },
 			language: "zh-CN",
-			wake: { word: "小凤", aliases: [], ackEnabled: false, inlineCommand: true },
+			wake: { word: "壹号", aliases: [], ackEnabled: false, inlineCommand: true },
 			sleep: { chime: false, idleTimeoutMs: 60000 },
 			polish: { enabled: false },
 			routing: { enabled: false, workers: [] },
@@ -346,7 +346,7 @@ console.log("── 6. 联合润色路由与快速模型选择 ──");
 {
 	let calls = 0;
 	const workers = [
-		{ id: "general", label: "小凤", description: "总控调度" },
+		{ id: "general", label: "壹号", description: "总控调度" },
 		{ id: "coder", label: "小码", description: "写代码改脚本" },
 	];
 	const ctx = {
@@ -480,7 +480,7 @@ console.log("── 8. 日常通用对话规则库 ──");
 		now: fixedNow,
 		lastAnswer: "分析已经完成，发现了两个致病突变。",
 		workers: [
-			{ id: "general", label: "小凤" },
+			{ id: "general", label: "壹号" },
 			{ id: "genetic", label: "小因 · 基因分析" },
 			{ id: "pathology", label: "小理 · 病理分析" },
 		],
@@ -522,7 +522,7 @@ console.log("── 9. 抗环境音打断、专家路由与工单确认闭环 �
 
 	// 9c) 联合润色路由必须给足 maxTokens（>=1024）防止思考模型截断，且失败时按点名专家兜底
 	const workers = [
-		{ id: "general", label: "小凤 · 通用", description: "总控" },
+		{ id: "general", label: "壹号 · 通用", description: "总控" },
 		{ id: "pathology", label: "小理 · 病理分析", description: "病理切片分析" },
 		{ id: "genetic", label: "小因 · 基因分析", description: "基因组学分析" },
 	];
@@ -557,7 +557,7 @@ console.log("── 9. 抗环境音打断、专家路由与工单确认闭环 �
 			asr: { engine: "webspeech", httpReady: false, maxSegmentMs: 15000 },
 			tts: { engine: "browser", rate: 1, voice: "" },
 			language: "zh-CN",
-			wake: { word: "小凤", aliases: [], ackEnabled: false, inlineCommand: true },
+			wake: { word: "壹号", aliases: [], ackEnabled: false, inlineCommand: true },
 			sleep: { chime: false, idleTimeoutMs: 60000 },
 			polish: { enabled: false },
 			routing: { enabled: true, workers, reportPollMs: 60000 },
@@ -642,7 +642,7 @@ console.log("── 10. 防自停与打断后播报尾音回声剥离 ──");
 			asr: { engine: "webspeech", httpReady: false, maxSegmentMs: 15000 },
 			tts: { engine: "browser", rate: 1, voice: "" },
 			language: "zh-CN",
-			wake: { word: "小凤", aliases: [], ackEnabled: false, inlineCommand: true },
+			wake: { word: "壹号", aliases: [], ackEnabled: false, inlineCommand: true },
 			sleep: { chime: false, idleTimeoutMs: 60000 },
 			polish: { enabled: false },
 			routing: { enabled: false, workers: [] },
@@ -724,7 +724,7 @@ console.log("── 11. 防只听半句话就抢答 ──");
 			asr: { engine: "webspeech", httpReady: false, maxSegmentMs: 15000 },
 			tts: { engine: "browser", rate: 1, voice: "" },
 			language: "zh-CN",
-			wake: { word: "小凤", aliases: [], ackEnabled: false, inlineCommand: true },
+			wake: { word: "壹号", aliases: [], ackEnabled: false, inlineCommand: true },
 			sleep: { chime: false, idleTimeoutMs: 60000 },
 			polish: { enabled: false },
 			routing: { enabled: false, workers: [] },
@@ -787,7 +787,7 @@ console.log("── 12. 拼音级同音回声拦截 ──");
 			asr: { engine: "webspeech", httpReady: false, maxSegmentMs: 15000 },
 			tts: { engine: "browser", rate: 1, voice: "" },
 			language: "zh-CN",
-			wake: { word: "小凤", aliases: [], ackEnabled: false, inlineCommand: true },
+			wake: { word: "壹号", aliases: [], ackEnabled: false, inlineCommand: true },
 			sleep: { chime: false, idleTimeoutMs: 60000 },
 			polish: { enabled: false },
 			routing: { enabled: false, workers: [] },
@@ -982,13 +982,13 @@ console.log("── 15. 语音确认快响应与 SQLite 任务查询 ──");
 			asr: { engine: "webspeech", httpReady: false, maxSegmentMs: 15000 },
 			tts: { engine: "browser", rate: 1, voice: "" },
 			language: "zh-CN",
-			wake: { word: "小凤", aliases: [], ackEnabled: false, inlineCommand: true },
+			wake: { word: "壹号", aliases: [], ackEnabled: false, inlineCommand: true },
 			sleep: { chime: false, idleTimeoutMs: 60000 },
 			polish: { enabled: false },
 			routing: {
 				enabled: true,
 				workers: [
-					{ id: "general", label: "小凤", sessionId: "" },
+					{ id: "general", label: "壹号", sessionId: "" },
 					{ id: "pathology", label: "小理 · 病理分析", sessionId: "s-path" },
 				],
 			},
@@ -1088,7 +1088,7 @@ console.log("── 16. 规则库/任务列表长播报可打断 ──");
 			asr: { engine: "webspeech", httpReady: false, maxSegmentMs: 15000 },
 			tts: { engine: "browser", rate: 1, voice: "" },
 			language: "zh-CN",
-			wake: { word: "小凤", aliases: [], ackEnabled: false, inlineCommand: true },
+			wake: { word: "壹号", aliases: [], ackEnabled: false, inlineCommand: true },
 			sleep: { chime: false, idleTimeoutMs: 60000 },
 			polish: { enabled: false },
 			routing: { enabled: false, workers: [] },
@@ -1232,7 +1232,7 @@ console.log("── 17. Speaker.cancel 防悬挂与状态恢复 ──");
 // ── 18. 端到端回归：唤醒后 ACTIVE 态 onPartial 不崩溃 + reset 后 pendingCount 绝不泄漏 ──
 console.log("── 18. 唤醒后 ACTIVE 识别闭环与 pendingCount 防泄漏 ──");
 {
-	const texts = ["小凤", "现在几点了", "你是谁"];
+	const texts = ["壹号", "现在几点了", "你是谁"];
 	let recIndex = 0;
 	const spoken = [];
 	const segments = [];
@@ -1243,7 +1243,7 @@ console.log("── 18. 唤醒后 ACTIVE 识别闭环与 pendingCount 防泄漏 
 			asr: { engine: "webspeech", httpReady: false, maxSegmentMs: 15000 },
 			tts: { engine: "browser", rate: 1, voice: "" },
 			language: "zh-CN",
-			wake: { word: "小凤", aliases: [], ackEnabled: false, inlineCommand: true },
+			wake: { word: "壹号", aliases: [], ackEnabled: false, inlineCommand: true },
 			sleep: { chime: false, idleTimeoutMs: 60000 },
 			polish: { enabled: false },
 			routing: { enabled: false, workers: [] },
@@ -1282,9 +1282,9 @@ console.log("── 18. 唤醒后 ACTIVE 识别闭环与 pendingCount 防泄漏 
 	const dummyBlob = new Blob([new Uint8Array(1200)], { type: "audio/wav" });
 	const goodStats = { max: 0.12, min: 0.01, speechFrames: 4, preEncodedBlob: dummyBlob, durationMs: 600, endedAt: Date.now() };
 
-	// ① 待机喊「小凤」唤醒到 ACTIVE
+	// ① 待机喊「壹号」唤醒到 ACTIVE
 	await realEngine.onSegmentReady({ ...goodStats, epoch: realEngine.epoch });
-	check("待机喊小凤成功唤醒到 ACTIVE", ctrl.machine.get(), STATES.ACTIVE);
+	check("待机喊壹号成功唤醒到 ACTIVE", ctrl.machine.get(), STATES.ACTIVE);
 
 	// ② ACTIVE 态第一句话：必须完整走完 onPartial -> recognize -> onFinal -> TurnGate -> smallTalk，绝不抛 ReferenceError
 	await realEngine.onSegmentReady({ ...goodStats, epoch: realEngine.epoch });

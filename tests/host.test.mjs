@@ -21,13 +21,13 @@ const check = (name, actual, expected) => {
 
 // ── 配置归一化 ────────────────────────────────────────────────────────
 const empty = normalizeConfig(undefined);
-check("默认唤醒词", empty.wake.word, "小凤");
+check("默认唤醒词", empty.wake.word, "壹号");
 check("默认休眠", empty.sleep.idleTimeoutMs, 60000);
 check("默认 ASR 引擎", empty.asr.engine, "auto");
-check("别名剔除唤醒词本身", normalizeConfig({ wake: { word: "小凤", aliases: ["小凤", "小风"] } }).wake.aliases, ["小风"]);
+check("别名剔除唤醒词本身", normalizeConfig({ wake: { word: "壹号", aliases: ["壹号", "一号"] } }).wake.aliases, ["一号"]);
 
 const messy = normalizeConfig({
-	wake: { word: "  小凤  ", aliases: "小风" },
+	wake: { word: "  壹号  ", aliases: "一号" },
 	language: "",
 	sleep: { idleTimeoutMs: "500", keepWakeWord: "true" },
 	asr: { engine: "HTTP", http: { baseURL: "http://x/v1/", apiKey: "k" } },
@@ -36,7 +36,7 @@ const messy = normalizeConfig({
 	session: { mode: "weird" },
 	ui: { accent: "red", position: "top" },
 });
-check("唤醒词去空白", messy.wake.word, "小凤");
+check("唤醒词去空白", messy.wake.word, "壹号");
 check("空语言兜底", messy.language, "zh-CN");
 check("休眠下界夹取", messy.sleep.idleTimeoutMs, 5000);
 // V2.4.2 起默认 true；「字符串 true」仍不算布尔，落回**新默认值** true。
@@ -141,7 +141,7 @@ check("下发配置包含硬上限", clientTurn.maxTurnMs, 300000);
 
 // ── V2.4.7 唤醒应答（喊到唤醒词后出声回一句）──────────────────────────
 //
-// 报障原文：「"hi，小凤"唤醒后，语音助手只在语音球面板上打字"我在，请说"，
+// 报障原文：「"hi，壹号"唤醒后，语音助手只在语音球面板上打字"我在，请说"，
 // 没有播报语音。」根因是唤醒分支自 V1.0 起只 `notice()` + 提示音，
 // **从不走 `speaker.speak()`** —— 属能力缺失。
 //
@@ -161,7 +161,7 @@ check("应答文案非字符串时回落默认", normalizeConfig({ wake: { ackTe
 const clientWake = clientConfig(normalizeConfig({ wake: { ackEnabled: false, ackText: "甲" } })).wake;
 check("下发配置带上应答开关", clientWake.ackEnabled, false);
 check("下发配置带上应答文案", clientWake.ackText, "甲");
-check("下发配置仍带唤醒词与别名", [clientWake.word, clientWake.aliases.length], ["小凤", 5]);
+check("下发配置仍带唤醒词与别名", [clientWake.word, clientWake.aliases.length], ["壹号", 5]);
 // 「看到的」必须等于「听到的」：界面提示与朗读共用同一句文案，
 // 两处各写一份必然漂移（改文案时漏一处，用户看到和听到的就不一样）。
 check("应答文案长度够到回声防线下限（4 字）", wakeDefault.ackText.replace(/[^\p{Script=Han}a-z0-9]/giu, "").length >= 4, true);
@@ -174,7 +174,7 @@ check("应答文案长度够到回声防线下限（4 字）", wakeDefault.ackTe
 // 下面钉的是这两件事的配置面与作用域行为。
 
 // 标注：默认有值、可关（空串 = 不改名）。
-check("常驻会话标注默认非空", normalizeConfig({}).session.label, "小凤 · 常驻助手");
+check("常驻会话标注默认非空", normalizeConfig({}).session.label, "壹号 · 常驻助手");
 // 「留空即关闭」必须真的能关掉 —— 早期用 text() 兜底会让空串被静默换成默认名，
 // 于是配置里写的关闭开关形同虚设（注释承诺与实际行为不符）。
 check("标注可显式关成空串（交回自动标题）", normalizeConfig({ session: { label: "" } }).session.label, "");
@@ -325,7 +325,7 @@ check("非字符串输入", quickClean(null), "");
 check("正常校对不算跑偏", looksLikeRewrite("嗯 那个 帮我 看下 这个 报错", "帮我看下这个报错。"), false);
 check("补标点不算跑偏", looksLikeRewrite("现在几点", "现在几点？"), false);
 check("短句补标点不算跑偏", looksLikeRewrite("你好", "你好。"), false);
-check("同音纠错不算跑偏", looksLikeRewrite("打开小风这个文件夹", "打开小凤这个文件夹。"), false);
+check("同音纠错不算跑偏", looksLikeRewrite("打开一号这个文件夹", "打开壹号这个文件夹。"), false);
 check("模型自我介绍算跑偏", looksLikeRewrite("用一句话介绍你自己", "我是中文语音转写的校对器，负责把口语转写整理成通顺的书面表达。"), true);
 check("扩写成公司介绍算跑偏", looksLikeRewrite("介绍一下深度求索", "深度求索是一家专注于人工智能技术研发的公司，主要做自然语言处理和深度学习相关的研究与应用。"), true);
 check("对招呼作出回应算跑偏", looksLikeRewrite("你好", "你好，请问有什么可以帮你的吗？"), true);
@@ -415,7 +415,7 @@ check("客户端 worker 无 persona", clientRouting.workers.every((w) => !("pers
 check("客户端拿到各专家的技能名", clientRouting.workers.find((w) => w.id === "bioinfo").skills, ["somatic-mutation-report"]);
 check("客户端配置不含技能正文", JSON.stringify(clientRouting).includes("AMP/ASCO/CAP"), false);
 check("委托超时默认 5 分钟", routingDefault.routing.jobTimeoutMs, 300000);
-// 需求③连带：路由降级会把临床/生医/科研指令落到小凤身上（它按设计不聊这类
+// 需求③连带：路由降级会把临床/生医/科研指令落到壹号身上（它按设计不聊这类
 // 话题），用户听到的是一句职责说明而不是真执行。冷启动首调实测约 6.0s，
 // 所以默认超时必须**明显高于**它，留出余量。
 // V2.6 由 10s 收到 8s（而不是需求里提的 6s）：8s 相对冷启动 6s 仍有 33% 余量，
@@ -441,7 +441,7 @@ check("null 输出返回 null", parseRouteOutput(null, known, "原文"), null);
 //
 // 这条需求有**两层**落点，缺一层就会破：persona 管"已经落到 general 的话
 // 该怎么说"，路由清单管"压根别把这类话落到 general"。只改 persona 而
-// 路由把临床问题判成"问答"送给小凤，它就只能自己硬聊 —— 正是要制止的行为。
+// 路由把临床问题判成"问答"送给壹号，它就只能自己硬聊 —— 正是要制止的行为。
 {
 	const { DEFAULT_PERSONA } = await import("../lib/agent.js");
 	const general = DEFAULT_WORKERS.find((w) => w.id === "general");
@@ -454,9 +454,9 @@ check("null 输出返回 null", parseRouteOutput(null, known, "原文"), null);
 	// 反面断言：绝不能让模型理解成"拒绝此类请求"。这类请求恰恰是本助手
 	// 最该接的活（派给专家），写成拒绝就把核心功能砍了。
 	check("persona 明确不要因为敏感就拒绝", /不要因为话题敏感就拒绝或敷衍/.test(DEFAULT_PERSONA), true);
-	// 反向断言：**不能**让小凤去"派单"。它没有那个工具（派单发生在客户端，
+	// 反向断言：**不能**让壹号去"派单"。它没有那个工具（派单发生在客户端，
 	// 在它收到消息之前），写进去只会诱发假承诺或自己上手聊。
-	check("persona 不让小凤去派单（它没有这个工具）", /把任务派给/.test(DEFAULT_PERSONA), false);
+	check("persona 不让壹号去派单（它没有这个工具）", /把任务派给/.test(DEFAULT_PERSONA), false);
 	check("persona 改为可兑现的动作（请用户说明具体需求）", /请他说明具体要做什么/.test(DEFAULT_PERSONA), true);
 	check("persona 仍保留输出形态约束", /输出形态约束/.test(DEFAULT_PERSONA), true);
 	// V2.4.5：职责收窄。助手只理解/识别/分发/跟进/汇总，动手活归专家。

@@ -118,7 +118,7 @@ const { ctx, routes, injections, injected } = makeCtx({
 });
 let applyError = null;
 try {
-	plugin.apply(ctx, { wake: { word: "小凤" }, asr: { engine: "http", http: { baseURL: "", apiKey: "SECRET" } } });
+	plugin.apply(ctx, { wake: { word: "壹号" }, asr: { engine: "http", http: { baseURL: "", apiKey: "SECRET" } } });
 } catch (error) {
 	applyError = error;
 }
@@ -137,7 +137,7 @@ check("下发用 global 形态", table[0]?.kind === "global", table[0]?.kind);
 check("全局变量名正确", table[0]?.name === "__VOICE_ASSISTANT_CONFIG__", table[0]?.name);
 const published = JSON.stringify(table[0]?.value ?? {});
 check("下发内容不含密钥", !published.includes("SECRET"));
-check("下发内容含唤醒词", table[0]?.value?.wake?.word === "小凤", table[0]?.value?.wake?.word);
+check("下发内容含唤醒词", table[0]?.value?.wake?.word === "壹号", table[0]?.value?.wake?.word);
 
 const handler = routes[0].handler;
 

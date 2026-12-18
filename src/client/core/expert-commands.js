@@ -139,7 +139,7 @@ export function formatCommandSpeech(result, kind) {
 	const error = String(result?.error ?? "");
 	const map = {
 		"invalid-id": "专家名字只能用字母、数字和横线。",
-		"reserved-id": "小凤是默认助手，不能删。",
+		"reserved-id": "壹号是默认助手，不能删。",
 		"label-required": "请说清楚新专家叫什么。",
 		"description-required": "请说清楚新专家负责什么。",
 		"no-expert-dir": "还没配置专家目录，暂时不能增删。",

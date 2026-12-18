@@ -404,7 +404,7 @@ try {
 
 	// ── 5. 控制台必须干净 ──────────────────────────────────────────────
 	// 排除与插件无关的资源噪声（favicon / 401 首页探测）。
-	const relevant = errors.filter((e) => /xfv|voice|小凤|session|专家/i.test(String(e))
+	const relevant = errors.filter((e) => /xfv|voice|壹号|session|专家/i.test(String(e))
 		&& !/favicon|401|Unauthorized|Failed to load resource/i.test(String(e)));
 	check("无插件相关 JS 异常", relevant.length === 0, relevant.slice(0, 3).join(" | "));
 } catch (error) {

@@ -335,7 +335,7 @@ export function setController(controller) {
 			 *
 			 * V2.4.4 的报障就是这个：`swapEngine()` 建了新引擎，却只在
 			 * **状态迁移**时下发过唤醒短档，于是新引擎拿常规档（2000 字节
-			 * 下限）听「小凤」，短片段被静默丢掉。探针必须能主动触发这条路径。
+			 * 下限）听「壹号」，短片段被静默丢掉。探针必须能主动触发这条路径。
 			 */
 			selectAsr: (engine, language) => controller.selectAsr(engine, language),
 			/**

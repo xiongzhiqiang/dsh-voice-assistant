@@ -18,7 +18,7 @@
  * 本探针不改产品代码：用 CDP `Runtime.getProperties` 从 `__xfvDebug.feed`
  * 的闭包里按**形状**取出 controller（不依赖压缩后的变量名），然后：
  *   ① 造一段真实形状的 webm/opus Blob（就是 VAD 会产出的东西）；
- *   ② hook recognize 返回「小凤」，走真实 `onSegmentReady()`，
+ *   ② hook recognize 返回「壹号」，走真实 `onSegmentReady()`，
  *      断言 `onFinal → handleFinal → standby>active:wake` 接线完好；
  *   ③ 不 hook，跑真实 recognize，抓 `/asr/local` 响应，断言
  *      「短音频真的跑过 decode（segments>=1）」且真的发过请求。
@@ -197,13 +197,13 @@ try {
 				result.blob = { size: blob.size, type: blob.type };
 			} catch (e) { result.blob = { error: String(e?.message ?? e) }; }
 
-			// ① 接线层：hook recognize 返回「小凤」，走真实 onSegmentReady。
+			// ① 接线层：hook recognize 返回「壹号」，走真实 onSegmentReady。
 			//    这是 V2.4.2 探针完全没覆盖的一段（它们直接 feed 到 handleFinal）。
 			const origRecognize = eng.recognize;
 			const origHandleFinal = ctrl.handleFinal;
 			const finalCalls = [];
 			ctrl.handleFinal = function (text) { finalCalls.push(String(text)); return origHandleFinal.call(ctrl, text); };
-			eng.recognize = async function () { return '小凤'; };
+			eng.recognize = async function () { return '壹号'; };
 			ctrl.machine.state = 'standby';
 			const before = globalThis.__xfvDebug.trace().length;
 			eng.chunks = blob ? [blob] : [];
@@ -254,7 +254,7 @@ try {
 	try { out = JSON.parse(r?.result?.value); } catch { out = {}; }
 
 	check("造出真实形状的 webm Blob（>600B，不会被短档丢掉）", Number(out.blob?.size) > 600, JSON.stringify(out.blob));
-	check("onSegmentReady 走通并调 onFinal", Array.isArray(out.chain?.finalCalls) && out.chain.finalCalls.includes("小凤"), JSON.stringify(out.chain));
+	check("onSegmentReady 走通并调 onFinal", Array.isArray(out.chain?.finalCalls) && out.chain.finalCalls.includes("壹号"), JSON.stringify(out.chain));
 	check("真实链路触发 standby>active:wake", (out.chain?.traceAdded ?? []).some((t) => String(t).includes(">active:wake")), JSON.stringify(out.chain?.traceAdded));
 	check("onSegmentReady 无异常", out.chain?.error === null, String(out.chain?.error));
 

@@ -121,7 +121,7 @@ function makeController({ barge = true, steer = true, steerWhileThinking = false
 			asr: { engine: "none", httpReady: false, maxSegmentMs: 15000 },
 			tts: { engine: "browser", rate: 1, voice: "" },
 			language: "zh-CN",
-			wake: { word: "小凤", aliases: [], ackEnabled: false, inlineCommand: true },
+			wake: { word: "壹号", aliases: [], ackEnabled: false, inlineCommand: true },
 			sleep: { chime: false, idleTimeoutMs: 60000 },
 			polish: { enabled: false },
 			routing: { enabled: false, workers: [] },

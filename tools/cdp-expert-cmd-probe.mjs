@@ -95,7 +95,7 @@ try {
 		if (r?.exceptionDetails !== undefined) throw new Error(r.exceptionDetails.exception?.description ?? "evaluate 抛错");
 		return r?.result?.value;
 	};
-	// 真实链路：用户先喊"小凤"唤醒（一轮），再说指令（下一轮）。调试钩子 ask()
+	// 真实链路：用户先喊"壹号"唤醒（一轮），再说指令（下一轮）。调试钩子 ask()
 	// 把两步合并会让 wake 的异步换代撞上进指令的 generation 检查。所以先单独
 	// 唤醒并等稳定，再提交 —— 这也更忠实于真实交互。
 	await evaluate(`(async()=>{ const s=globalThis.__xfvDebug.snapshot(); if(s.status==='off') globalThis.__xfvDebug.start?.(); else if(s.status==='standby'||s.status==='sleeping') globalThis.__xfvDebug.wake(); return true; })()`);
@@ -124,7 +124,7 @@ try {
 	const ids2 = (health2.routing?.workers ?? []).map((w) => w.id);
 	check("语音删除命令真的移除了专家（health 可见）", !ids2.includes(TEST_ID), ids2.join(","));
 
-	const relevant = errors.filter((e) => /xfv|voice|小凤|expert|route/i.test(String(e)));
+	const relevant = errors.filter((e) => /xfv|voice|壹号|expert|route/i.test(String(e)));
 	check("无插件相关 JS 异常", relevant.length === 0, relevant.slice(0, 3).join(" | "));
 
 	// 清理临时专家文件。

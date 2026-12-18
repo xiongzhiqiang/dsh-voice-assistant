@@ -54,6 +54,10 @@ const HIT_CASES = [
 for (const [text, expectedId] of HIT_CASES) {
 	check(`命中「${text}」`, classifySmallTalk(text)?.id, expectedId);
 }
+check("身份自我介绍为壹号", classifySmallTalk("你是谁")?.reply, "我是壹号，你的语音助手。");
+for (const greet of ["你好壹号", "你好一号", "你好1号", "壹号在吗"]) {
+	check(`点名问候「${greet}」回壹号在线`, classifySmallTalk(greet)?.reply, "你好，壹号在线，请说。");
+}
 
 // 归一化要吃掉标点与空白（识别器最爱乱加）。
 for (const variant of ["你好。", "你好，", "你 好", "你好！"]) {
@@ -72,7 +76,7 @@ const MISS_CASES = [
 	"你好，帮我查一下任务 7",
 	"你好，把日志清理一下",
 	"谢谢，顺便把报告也生成了",
-	"你好小凤帮我看看磁盘",
+	"你好壹号帮我看看磁盘",
 	// 否定 / 疑问形态，绝不能剥成肯定。
 	"你好不好",
 	"你好吗",
@@ -173,7 +177,7 @@ function makeController({ smallTalk = true, confirmEnabled = false } = {}) {
 			asr: { engine: "none", httpReady: false, maxSegmentMs: 15000 },
 			tts: { engine: "browser", rate: 1, voice: "" },
 			language: "zh-CN",
-			wake: { word: "小凤", aliases: [], ackEnabled: false, inlineCommand: true },
+			wake: { word: "壹号", aliases: [], ackEnabled: false, inlineCommand: true },
 			sleep: { chime: false, idleTimeoutMs: 60000 },
 			polish: { enabled: false },
 			routing: { enabled: false, workers: [] },

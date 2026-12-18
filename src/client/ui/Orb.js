@@ -43,7 +43,7 @@ const LAST_KIND_LABEL = {
 /** 状态的简短操作提示。 */
 const HINTS = {
 	[STATES.OFF]: "单击启用语音",
-	[STATES.STANDBY]: "说「小凤」唤醒，或单击",
+	[STATES.STANDBY]: "说「壹号」唤醒，或单击",
 	// 播报结束也落在「正在听」，所以这句要能覆盖两种来路：刚唤醒、刚听完回答。
 	[STATES.ACTIVE]: "正在听，接着说就行；说完单击提交",
 	[STATES.THINKING]: "思考中，单击可打断",
@@ -422,7 +422,7 @@ function SessionsSection(props) {
  *
  * ## 为什么和上面的 `SessionsSection` 是两个组件
  *
- * `SessionsSection` 管的是**小凤自己的语音去向**（DSH 会话投影：切换到哪个
+ * `SessionsSection` 管的是**壹号自己的语音去向**（DSH 会话投影：切换到哪个
  * 会话去说话）。这里是**每位专家名下的会话状态机** —— 两套"会话"概念在
  * 数据源、操作、后果上都不同，硬合一个组件只会让两边都难懂。
  *
@@ -628,7 +628,7 @@ function SelfCheckRow(props) {
 		}
 	}, [controller]);
 
-	let hint = "点一下，说「小凤」";
+	let hint = "点一下，说「壹号」";
 	if (busy) hint = "正在录 3 秒…";
 	else if (result) {
 		if (result.ok === false) hint = `失败：${result.error}`;
@@ -750,7 +750,7 @@ function KeepWakeSection(props) {
 			"data-xfv": "keep-wake-toggle",
 			onChange: (event) => controller.setKeepWakeWord(event.target.checked),
 		}),
-		h("span", { className: "xfv-asr-hint" }, on ? "喊「小凤」随时唤醒（本地识别）" : "休眠时释放麦克风"),
+		h("span", { className: "xfv-asr-hint" }, on ? "喊「壹号」随时唤醒（本地识别）" : "休眠时释放麦克风"),
 	);
 }
 
@@ -825,7 +825,7 @@ function renderPanel(controller, snapshot, onClose) {
 		h(
 			"div",
 			{ className: "xfv-panel-head" },
-			h("span", { className: "xfv-title" }, "小凤 · 语音助手"),
+			h("span", { className: "xfv-title" }, "壹号 · 语音助手"),
 			h("button", { type: "button", className: "xfv-close", onClick: onClose, "aria-label": "关闭" }, "×"),
 		),
 		row("状态", snapshot.label),
@@ -840,7 +840,7 @@ function renderPanel(controller, snapshot, onClose) {
 			"专家路由",
 			controller.config.routing?.enabled === true
 				? snapshot.routedWorker === ""
-					? `开启（${(controller.config.routing.workers ?? []).length} 位专家；最近一条未分派/派给小凤）`
+					? `开启（${(controller.config.routing.workers ?? []).length} 位专家；最近一条未分派/派给壹号）`
 					: `开启 → ${snapshot.routedWorker}`
 				: "已关闭",
 		),
@@ -905,7 +905,7 @@ function renderPanel(controller, snapshot, onClose) {
 			"常驻会话标注",
 			controller.config.session?.label === ""
 				? "未设置（用自动标题）"
-				: `${controller.config.session?.label ?? "小凤 · 常驻助手"}（侧边栏可见）`,
+				: `${controller.config.session?.label ?? "壹号 · 常驻助手"}（侧边栏可见）`,
 		),
 		// 全局记忆：注册在根作用域的 prompt 段，对 DSH 全部会话生效。
 		row(
@@ -958,7 +958,7 @@ function renderPanel(controller, snapshot, onClose) {
 				{
 					type: "button",
 					className: "xfv-btn",
-					onClick: () => controller.say("你好，我是小凤。语音链路正常。"),
+					onClick: () => controller.say("你好，我是壹号。语音链路正常。"),
 				},
 				"试听",
 			),
@@ -991,7 +991,7 @@ function renderPanel(controller, snapshot, onClose) {
 						h(
 							"div",
 							{ className: "xfv-history-item", key: `${item.time}-${index}` },
-							h("b", null, item.role === "user" ? "你说：" : "小凤："),
+							h("b", null, item.role === "user" ? "你说：" : "壹号："),
 							item.text.length > 60 ? `${item.text.slice(0, 60)}…` : item.text,
 						),
 					),

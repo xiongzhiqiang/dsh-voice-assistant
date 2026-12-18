@@ -7,7 +7,7 @@
  * （`config.agent.sessionId`，由宿主半 `lib/agent.js` 在启动时建好）。
  * 语音链路不创建、也不需要打开任何 UI 会话 —— 用户对着电脑说话就行。
  * 拿不到常驻 agent（精简 profile、宿主创建失败）时降级为 `dedicated`：
- * 自建「小凤语音会话」，行为与旧版一致。
+ * 自建「壹号语音会话」，行为与旧版一致。
  *
  * ## 为什么 retain 而不是 binding
  *
@@ -318,7 +318,7 @@ export class VoiceSession {
 	describe() {
 		const id = this.sessionId;
 		if (id === null || id === undefined) return { mode: "", label: "尚未建立", id: null };
-		if (this.mode === "persistent") return { mode: this.mode, label: "小凤 · 常驻助手", id };
+		if (this.mode === "persistent") return { mode: this.mode, label: "壹号 · 常驻助手", id };
 		if (this.mode === "dedicated-fallback") return { mode: this.mode, label: "语音专用会话（常驻不可用，已降级）", id };
 		if (this.mode === "dedicated") return { mode: this.mode, label: "语音专用会话", id };
 		const row = this.listTargets().find((item) => item.id === id);

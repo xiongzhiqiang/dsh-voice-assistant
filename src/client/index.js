@@ -64,7 +64,7 @@ export function apply(ctx) {
  */
 function reportInstallFailure(error) {
 	const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
-	console.error("[小凤] 装配失败，语音球未挂载：", detail);
+	console.error("[壹号] 装配失败，语音球未挂载：", detail);
 }
 
 /**

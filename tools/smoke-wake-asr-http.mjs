@@ -9,7 +9,7 @@
  * V2.4.2 的所有验证都绕过了真正的断点：
  *   - `cdp-wake-probe` 用 `__xfvDebug.feed(text)` **注入文本**到 handleFinal；
  *   - `smoke-local-asr-http` 喂 **1 秒静音 WAV**，只断言「不报错 + via=local」。
- * 两者都不会发现：宿主 worker 对「小凤」这种 0.5–0.9s 短片段用 Silero VAD
+ * 两者都不会发现：宿主 worker 对「壹号」这种 0.5–0.9s 短片段用 Silero VAD
  * 二次切句 → 一个 segment 都不吐 → `decode()` 零次 → 返回 `text:""` →
  * 客户端 `onFinal` 不触发 → 用户喊破喉咙没反应。
  *

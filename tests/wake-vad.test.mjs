@@ -27,7 +27,7 @@ function makeEngine(options = {}) {
 	const engine = new HttpAsrEngine({
 		language: "zh-CN",
 		maxSegmentMs: 15000,
-		recognize: async () => "小凤",
+		recognize: async () => "壹号",
 		onFinal: (text) => finals.push(text),
 		onError: (error) => errors.push(String(error?.message ?? error)),
 		...options,
@@ -83,7 +83,7 @@ check("起音阈值不随档位变化（不放宽误唤醒口子）", engine.noi
 // ── 同样的短语音，两档分别「快收尾 / 不收尾」────────────────────────
 //
 // 关键：只喂 7 帧静音（350ms）。常规档要 14 帧才收尾，唤醒档 6 帧就收。
-// 这正是用户「喊完小凤要等好久」的差别。
+// 这正是用户「喊完壹号要等好久」的差别。
 function timeToFinal(wakeMode, quietFrames) {
 	const { engine: e, fakeRecorder } = makeEngine();
 	e.setWakeMode(wakeMode);
@@ -126,7 +126,7 @@ check("常规档：3000 字节正常片段仍送出", await recognizeShortBlob(f
 			void blob;
 			void language;
 			seen.push(meta?.wake === true);
-			return "小凤";
+			return "壹号";
 		},
 	});
 	globalThis.MediaRecorder = fakeRecorder;

@@ -2,7 +2,7 @@
  * V2.4.3 回归：短音频不再被宿主 Silero VAD 二次切句吞掉。
  *
  * 背景：客户端 `HttpAsrEngine` 已用 VAD 切好段，worker 又套一层 Silero VAD
- * （minSpeech 0.25 / minSilence 0.5）。「小凤」两字约 0.5–0.9s，VAD 一个
+ * （minSpeech 0.25 / minSilence 0.5）。「壹号」两字约 0.5–0.9s，VAD 一个
  * segment 都不吐 → `decode()` 零次 → 返回空文本 → `onFinal` 不触发 →
  * 唤醒判定没机会跑。V2.4.2 的探针全用 `feed()` 注入文本，正好绕过这一层，
  * 所以「23 种写法全命中」全绿但用户仍唤不醒。
@@ -34,7 +34,7 @@ const report = () => {
 
 console.log("── 短音频直推判定 ──");
 check("默认阈值 3 秒", DEFAULT_SHORT_UTTERANCE_SECONDS, 3);
-// 真实链路：浏览器 wake 档 300ms 收尾 + 「小凤」0.5s → 约 0.8s。
+// 真实链路：浏览器 wake 档 300ms 收尾 + 「壹号」0.5s → 约 0.8s。
 check("唤醒词片段 0.8s 走直推", shouldDecodeDirectly(0.8), true);
 check("0.5s 极短片段走直推", shouldDecodeDirectly(0.5), true);
 check("1.5s 短句仍走直推", shouldDecodeDirectly(1.5), true);

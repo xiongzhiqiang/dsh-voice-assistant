@@ -103,7 +103,7 @@ function fakeSherpa(vadSegments = 1) {
 		setConfig(config) { this.config = config; }
 		createStream() { state.createdStreams += 1; return { acceptWaveform() {} }; }
 		decode() { state.decodeCalls += 1; }
-		getResult() { return { text: "小凤" }; }
+		getResult() { return { text: "壹号" }; }
 	}
 	return { sherpa: { Vad: FakeVad, OfflineRecognizer: FakeRecognizer }, state };
 }
@@ -129,7 +129,7 @@ console.log("── 短音频：不再被 Silero VAD 吞掉 ──");
 	check("唤醒词 0.9s 走直推（mode=direct）", out.mode, "direct");
 	check("真的跑了 decode（不是 VAD 空转）", state.decodeCalls, 1);
 	check("短音频不碰 VAD", state.vadAccepts, 0);
-	check("返回非空文本", out.text, "小凤");
+	check("返回非空文本", out.text, "壹号");
 	check("segments 记为 1", out.segments, 1);
 	check("audioSeconds 正确", out.audioSeconds, 0.9);
 	check("inferenceSeconds 是有限数", Number.isFinite(out.inferenceSeconds), true);
@@ -143,7 +143,7 @@ console.log("── 长音频：仍保留 Silero VAD 切句 ──");
 	check("4s 长音频走 VAD（mode=vad）", out.mode, "vad");
 	check("VAD 被调用过", state.vadAccepts > 0, true);
 	check("VAD 吐段后跑了 decode", state.decodeCalls >= 1, true);
-	check("返回文本非空", out.text, "小凤");
+	check("返回文本非空", out.text, "壹号");
 }
 
 console.log("── VAD 零段兜底：绝不静默返回空文本 ──");
@@ -153,7 +153,7 @@ console.log("── VAD 零段兜底：绝不静默返回空文本 ──");
 	const out = transcribe(wav(4), "zh");
 	check("VAD 零段触发 fallback", out.mode, "fallback");
 	check("fallback 真的跑了 decode", state.decodeCalls, 1);
-	check("fallback 返回非空文本", out.text, "小凤");
+	check("fallback 返回非空文本", out.text, "壹号");
 }
 
 console.log("── 阈值可配置 ──");

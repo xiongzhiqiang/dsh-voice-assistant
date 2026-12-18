@@ -211,7 +211,7 @@ function build() {
 
 	const body = compiled.map((c) => c.chunk).join("\n\n");
 	const out = `/**
- * ${BUNDLE_ID} —— 「小凤」语音助手（客户端 bundle，自动生成，请勿手工编辑）
+ * ${BUNDLE_ID} —— 「壹号」语音助手（客户端 bundle，自动生成，请勿手工编辑）
  * 源码见 src/client/，由 build.mjs 从 ${compiled.length} 个模块构建。
  */
 window.__ModuleLoader__.load({

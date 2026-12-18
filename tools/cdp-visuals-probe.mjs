@@ -298,7 +298,7 @@ if (busyState?.busy === "true") {
 }
 
 // 6. 无 JS 异常
-const relevant = errors.filter((e) => /xfv|voice|小凤|orb|expert/i.test(e));
+const relevant = errors.filter((e) => /xfv|voice|壹号|orb|expert/i.test(e));
 check("无插件相关 JS 异常", relevant.length === 0, relevant.slice(0, 3).join(" | "));
 
 chrome.kill();

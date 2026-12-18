@@ -44,7 +44,7 @@ check("未知状态保持原状态", nextState("bogus", EVENTS.START), "bogus");
 	const path = [];
 	trace.subscribe((to, from, event) => path.push(`${from}>${to}:${event}`));
 	trace.send(EVENTS.START); // 启用
-	trace.send(EVENTS.WAKE); // 喊小凤
+	trace.send(EVENTS.WAKE); // 喊壹号
 	trace.send(EVENTS.COMMAND); // 提交指令
 	trace.send(EVENTS.AGENT_MESSAGE); // 回答落地 → 开念
 	trace.send(EVENTS.SPEAK_END); // 念完
@@ -95,45 +95,47 @@ console.error = originalError;
 check("坏订阅者不阻断广播", hit, 1);
 
 // ── 唤醒词 ────────────────────────────────────────────────────────────
-const wake = { word: "小凤", aliases: ["小风", "晓凤"], inline: true };
-check("句首唤醒", findWake("小凤帮我看下报错", wake).hit, true);
-check("唤醒后指令保留", findWake("小凤帮我看下报错", wake).rest, "帮我看下报错");
-check("同音别名命中", findWake("小风，打开文件夹", wake).hit, true);
-check("别名后指令去标点", findWake("小风，打开文件夹", wake).rest, "打开文件夹");
-check("识别多空格", findWake("小 凤 现在几点", wake).hit, true);
-check("句中唤醒（inline）", findWake("那个小凤你听得到吗", wake).hit, true);
-check("句中唤醒（非 inline 拒绝）", findWake("那个小凤你听得到吗", { ...wake, inline: false }).hit, false);
+const wake = { word: "壹号", aliases: ["一号", "1号"], inline: true };
+check("句首唤醒", findWake("壹号帮我看下报错", wake).hit, true);
+check("唤醒后指令保留", findWake("壹号帮我看下报错", wake).rest, "帮我看下报错");
+check("同音别名命中", findWake("一号，打开文件夹", wake).hit, true);
+check("阿拉伯数字别名命中", findWake("1号，打开文件夹", wake).hit, true);
+check("别名后指令去标点", findWake("一号，打开文件夹", wake).rest, "打开文件夹");
+check("识别多空格", findWake("壹 号 现在几点", wake).hit, true);
+check("句中唤醒（inline）", findWake("那个壹号你听得到吗", wake).hit, true);
+check("句中唤醒（非 inline 拒绝）", findWake("那个壹号你听得到吗", { ...wake, inline: false }).hit, false);
+check("已唤醒状态不误截句中数字编号", findWake("帮我分析5月1号的报告", { ...wake, inline: false }).hit, false);
 check("未命中", findWake("今天天气怎么样", wake).hit, false);
 check("空文本", findWake("", wake).hit, false);
 check("非字符串", findWake(null, wake).hit, false);
-check("只有唤醒词", findWake("小凤", wake).rest, "");
-check("长词优先：小凤凰先匹配（无此别名时退化为小凤）", findWake("小凤凰", { word: "小凤", aliases: ["小凤凰"], inline: true }).matched, "小凤凰");
+check("只有唤醒词", findWake("壹号", wake).rest, "");
+check("长词优先：壹号助手先匹配（无此别名时退化为壹号）", findWake("壹号助手", { word: "壹号", aliases: ["壹号助手"], inline: true }).matched, "壹号助手");
 
-const norm = normalizeWithMap("小 凤，A1");
-check("归一化", norm.normalized, "小凤a1");
+const norm = normalizeWithMap("壹 号，A1");
+check("归一化", norm.normalized, "壹号a1");
 check("下标映射长度一致", norm.map.length, norm.normalized.length);
-check("映射指回原文", "小 凤，A1"[norm.map[0]], "小");
+check("映射指回原文", "壹 号，A1"[norm.map[0]], "壹");
 
-// ── V2.4.2 读音等价容错（真机诊断：SenseVoice 把「小凤」写成繁体/同音字）──
+// ── V2.4.2 读音等价容错（真机诊断：SenseVoice 把「壹号」写成繁体/同音字）──
 //
-// 这批复现的是真浏览器探针里**全部唤不醒**的写法，逐条钉住 hit / via /
+// 这批复现的是真浏览器探针里的同音/繁体写法，逐条钉住 hit / via /
 // rest 三个产出字段 —— 只断言 hit 的话，rest 把原文吃掉的回归照样能过。
 const fuzzyWake = { ...wake, fuzzy: true };
-check("音节归一：小凤与晓峰同 key", phoneticKey("小凤"), phoneticKey("晓峰"));
-check("繁体「小鳳」命中（fuzzy）", findWake("小鳳", fuzzyWake).via, "homophone");
-check("繁体「小鳳」rest 为空", findWake("小鳳", fuzzyWake).rest, "");
-for (const variant of ["晓峰", "小锋", "小奉", "小缝", "小蜂", "小封", "曉鳳", "小峯", "小鋒", "小鳯"]) {
+check("音节归一：壹号与易号同 key", phoneticKey("壹号"), phoneticKey("易号"));
+check("繁体「壹號」命中（fuzzy）", findWake("壹號", fuzzyWake).via, "homophone");
+check("繁体「壹號」rest 为空", findWake("壹號", fuzzyWake).rest, "");
+for (const variant of ["易号", "伊号", "依号", "医号", "一好", "壹好", "一浩", "一豪", "一號", "1號"]) {
 	check(`同音变体「${variant}」命中`, findWake(variant, fuzzyWake).hit, true);
 }
-check("带语气词「小凤啊」走精确路径", findWake("小凤啊", fuzzyWake).via, "literal");
-check("fuzzy 关闭时繁体不命中（active 态不剥正文）", findWake("小鳳", wake).hit, false);
+check("带语气词「壹号啊」走精确路径", findWake("壹号啊", fuzzyWake).via, "literal");
+check("fuzzy 关闭时繁体不命中（active 态不剥正文）", findWake("壹號", wake).hit, false);
 // 两道防误唤醒闸：整段长度 > 唤醒词长度+1 一律不走 fuzzy。
-check("「小缝纫机」不被误唤醒", findWake("小缝纫机", fuzzyWake).hit, false);
-check("「校风建设」不走 fuzzy（别名精确匹配另算）", findWake("校风建设", { ...fuzzyWake, aliases: [] }).hit, false);
+check("「一号楼电梯」不被误唤醒", findWake("一号楼电梯", { ...fuzzyWake, aliases: [] }).hit, false);
+check("「医院挂号」不走 fuzzy", findWake("医院挂号", { ...fuzzyWake, aliases: [] }).hit, false);
 check("「今天天气怎么样」不被误唤醒", findWake("今天天气怎么样", fuzzyWake).hit, false);
-check("拼音混写「晓feng」不被误唤醒", findWake("晓feng", fuzzyWake).hit, false);
+check("拼音混写「易hao」不被误唤醒", findWake("易hao", fuzzyWake).hit, false);
 check("未命中时 via 为空串", findWake("今天天气怎么样", fuzzyWake).via, "");
-check("精确匹配优先于 fuzzy（小凤走 literal）", findWake("小凤", fuzzyWake).via, "literal");
+check("精确匹配优先于 fuzzy（壹号走 literal）", findWake("壹号", fuzzyWake).via, "literal");
 
 // ── V2.4.2 休眠常听开关的三态持久化（null = 没选过，用配置默认）────────
 const memStore = (() => {
@@ -192,9 +194,9 @@ check(
 		type: "assistant/message",
 		seq: 34,
 		time: 1,
-		data: { turn: 5, step: 1, message: { content: [{ type: "text", text: "我是小凤" }] } },
+		data: { turn: 5, step: 1, message: { content: [{ type: "text", text: "我是壹号" }] } },
 	}),
-	"我是小凤",
+	"我是壹号",
 );
 check(
 	"data 包裹且被打断时不播",
@@ -729,7 +731,7 @@ function makeSwitchBridge(ctx, collected = []) {
 	await bridge.ensure({ open: false });
 	check("跨会话：默认为常驻模式", bridge.mode, "persistent");
 	check("跨会话：retain 了常驻 id", ctx.__retained, ["session-voice-assistant-root"]);
-	check("跨会话：describe 给出人话标签", bridge.describe().label, "小凤 · 常驻助手");
+	check("跨会话：describe 给出人话标签", bridge.describe().label, "壹号 · 常驻助手");
 }
 
 // 3) switchTo 必须**重置水位线与时间地板**（本节的核心断言）。
@@ -983,7 +985,7 @@ await (async () => {
 	// 需求：「播报完没有语音输入 60 秒才进入休眠」。
 	//
 	// 反面（修之前）是播完落到 `standby` —— `standby` **不参与计时**，
-	// 于是症状是"每轮都要重新喊小凤"并且**永不休眠**。两个极端同时出现，
+	// 于是症状是"每轮都要重新喊壹号"并且**永不休眠**。两个极端同时出现，
 	// 而且方向相反，光看状态名（`standby` 看起来像"待机、挺正常"）
 	// 完全看不出问题。所以这里断言三件事，缺一不可：
 	//
@@ -1011,7 +1013,7 @@ await (async () => {
 
 // ── V2.4.7 唤醒应答：喊到唤醒词后必须**出声**回应 ──────────────────────
 //
-// 报障：「"hi，小凤"唤醒后，语音助手只在语音球面板上打字"我在，请说"，
+// 报障：「"hi，壹号"唤醒后，语音助手只在语音球面板上打字"我在，请说"，
 // 没有播报语音。」
 //
 // 根因：唤醒分支自 V1.0 起只 `notice()`（界面文字）+ `chime()`（提示音），
@@ -1043,8 +1045,8 @@ await (async () => {
 			ctx,
 			config: {
 				wake: {
-					word: "小凤",
-					aliases: ["小风"],
+					word: "壹号",
+					aliases: ["一号"],
 					inlineCommand: true,
 					ackEnabled: true,
 					ackText: "嗯，我在，您请说。",
@@ -1073,7 +1075,7 @@ await (async () => {
 	// ① 待机喊唤醒词 → 真的出声，且文本 = 配置里的应答文案。
 	{
 		const { controller, notices, spoken, transitions } = makeWakeController();
-		await controller.handleFinal("小凤");
+		await controller.handleFinal("壹号");
 		check("唤醒应答：状态进入「正在听」", controller.machine.get(), STATES.ACTIVE);
 		check("唤醒应答：确实调了播报器（这是本次修复的核心）", spoken, ["嗯，我在，您请说。"]);
 		check("唤醒应答：界面提示与朗读同一句（看到的等于听到的）", notices.at(-1)?.[0], "嗯，我在，您请说。");
@@ -1092,7 +1094,7 @@ await (async () => {
 	// ①也会因为别的原因（例如提示文本恰好一致）而假绿。
 	{
 		const { controller, notices, spoken } = makeWakeController({ ackEnabled: false });
-		await controller.handleFinal("小凤");
+		await controller.handleFinal("壹号");
 		check("关掉应答：不出声", spoken, []);
 		check("关掉应答：界面提示仍在（退回旧行为）", notices.at(-1)?.[0], "嗯，我在，您请说。");
 		check("关掉应答：仍能唤醒", controller.machine.get(), STATES.ACTIVE);
@@ -1102,7 +1104,7 @@ await (async () => {
 	// ③ 自定义文案必须被真的念出来（防止文案只在配置里生效、播报仍写死）。
 	{
 		const { controller, spoken } = makeWakeController({ ackText: "在的，请讲。" });
-		await controller.handleFinal("小凤");
+		await controller.handleFinal("壹号");
 		check("自定义应答文案被真的念出来", spoken, ["在的，请讲。"]);
 		controller.dispose();
 	}
@@ -1113,7 +1115,7 @@ await (async () => {
 	// （应答期间不关麦，但尾音会掩盖他同时说出的字）。
 	{
 		const { controller, spoken } = makeWakeController();
-		await controller.handleFinal("小凤，帮我打开项目文件夹");
+		await controller.handleFinal("壹号，帮我打开项目文件夹");
 		check("带指令唤醒：不出声应答", spoken, []);
 		check("带指令唤醒：片段进了轮次门槛（指令没丢）", controller.turnGate.text, "帮我打开项目文件夹");
 		check("带指令唤醒：仍进入「正在听」", controller.machine.get(), STATES.ACTIVE);
@@ -1129,12 +1131,12 @@ await (async () => {
 		controller.dispose();
 	}
 
-	// ⑥ 同一句唤醒被重复判定（VAD 把「小凤」切成两段 / 流式引擎中间+最终
+	// ⑥ 同一句唤醒被重复判定（VAD 把「壹号」切成两段 / 流式引擎中间+最终
 	//    结果各命中一次）时，只应答**一次** —— 否则用户会听到两遍。
 	{
 		const { controller, spoken } = makeWakeController({ ackEnabled: true });
-		await controller.handleFinal("小凤"); // 第一段
-		await controller.handleFinal("小凤"); // 重复判定（ACTIVE 分支）
+		await controller.handleFinal("壹号"); // 第一段
+		await controller.handleFinal("壹号"); // 重复判定（ACTIVE 分支）
 		check("重复判定同一句唤醒：只应答一次", spoken.length, 1);
 		controller.dispose();
 	}
@@ -1865,7 +1867,7 @@ await (async () => {
 			ctx,
 			config: {
 				confirm: { enabled: true, timeoutMs: 20000, template: "", maxTaskChars: 60, ...confirmConfig },
-				wake: { word: "小凤", aliases: [], inlineCommand: true, ackEnabled: true, ackText: "嗯，我在，您请说。" },
+				wake: { word: "壹号", aliases: [], inlineCommand: true, ackEnabled: true, ackText: "嗯，我在，您请说。" },
 				asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
 				tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1" },
 				answers: { questionTimeoutMs: 60000, chime: false, repeatOnce: false },
@@ -1878,7 +1880,7 @@ await (async () => {
 				routing: {
 					enabled: true,
 					workers: [
-						{ id: "general", label: "小凤", sessionId: "" },
+						{ id: "general", label: "壹号", sessionId: "" },
 						{ id: "file-expert", label: "文件专家", sessionId: "" },
 					],
 					reportPollMs: 3000,
@@ -2151,7 +2153,7 @@ await (async () => {
 			config: {
 				confirm: { enabled: true, timeoutMs: 20000, template: "", maxTaskChars: 60 },
 				tasks: { announce: true, confirmWindowMs: 600000, ...tasksConfig },
-				wake: { word: "小凤", aliases: [], inlineCommand: true, ackEnabled: false, ackText: "" },
+				wake: { word: "壹号", aliases: [], inlineCommand: true, ackEnabled: false, ackText: "" },
 				asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
 				tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1" },
 				answers: { questionTimeoutMs: 60000, chime: false, repeatOnce: false },
@@ -2161,7 +2163,7 @@ await (async () => {
 				agent: { enabled: false, sessionId: "", steer: false },
 				session: { mode: "dedicated" },
 				polish: { enabled: false, style: "", timeoutMs: 8000 },
-				routing: { enabled: true, workers: [{ id: "general", label: "小凤", sessionId: "" }], reportPollMs: 3000 },
+				routing: { enabled: true, workers: [{ id: "general", label: "壹号", sessionId: "" }], reportPollMs: 3000 },
 				interactions: { enabled: false },
 			},
 			io: {
@@ -2473,7 +2475,7 @@ await (async () => {
 			config: {
 				confirm: { enabled: true, timeoutMs: 20000, template: "", maxTaskChars: 60 },
 				tasks: { announce: true, confirmWindowMs: 600000 },
-				wake: { word: "小凤", aliases: [], inlineCommand: true, ackEnabled: false, ackText: "" },
+				wake: { word: "壹号", aliases: [], inlineCommand: true, ackEnabled: false, ackText: "" },
 				asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
 				tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1" },
 				answers: { questionTimeoutMs: 60000, chime: false, repeatOnce: false },
@@ -2483,7 +2485,7 @@ await (async () => {
 				agent: { enabled: false, sessionId: "", steer: false },
 				session: { mode: "dedicated" },
 				polish: { enabled: false, style: "", timeoutMs: 8000 },
-				routing: { enabled: true, workers: [{ id: "general", label: "小凤", sessionId: "" }], reportPollMs: 3000, delegate: async () => ({ ok: false, error: "stub" }) },
+				routing: { enabled: true, workers: [{ id: "general", label: "壹号", sessionId: "" }], reportPollMs: 3000, delegate: async () => ({ ok: false, error: "stub" }) },
 				interactions: { enabled: false },
 			},
 			io: {
@@ -2533,7 +2535,7 @@ await (async () => {
 		const { controller, calls } = makeRefController({ ok: true, kind: "none", short: null, rest: "", matched: "" });
 		controller.config.confirm.enabled = false;
 		controller.config.routing.workers = [
-			{ id: "general", label: "小凤", sessionId: "" },
+			{ id: "general", label: "壹号", sessionId: "" },
 			{ id: "coder", label: "阿码", sessionId: "" },
 		];
 		controller.routeFn = async () => ({ task: "帮我跑个比对", worker: "coder", via: "stub" });
@@ -2700,7 +2702,7 @@ await (async () => {
 		));
 		// 工单闸开着（默认），新指令会走到 `askWorkOrder`。
 		controller.config.routing.workers = [
-			{ id: "general", label: "小凤", sessionId: "" },
+			{ id: "general", label: "壹号", sessionId: "" },
 			{ id: "coder", label: "阿码", sessionId: "" },
 		];
 		controller.routeFn = async () => ({ task: "另一件事：跑个新比对", worker: "coder", via: "stub" });
@@ -2725,7 +2727,7 @@ await (async () => {
 		const { controller } = makeRefController(() => { throw new Error("ECONNREFUSED"); });
 		controller.config.confirm.enabled = false;
 		controller.config.routing.workers = [
-			{ id: "general", label: "小凤", sessionId: "" },
+			{ id: "general", label: "壹号", sessionId: "" },
 			{ id: "coder", label: "阿码", sessionId: "" },
 		];
 		controller.routeFn = async () => ({ task: "任务7 追加：换成 hg38", worker: "coder", via: "stub" });

@@ -116,7 +116,7 @@ check("校验：skills 非数组被忽略", normalizeExpertInput({ id: "chem", l
 	const merged3 = mergeWorkerSources(null, null, [dir], null);
 	check("目录里的 general.json 被忽略", merged3.items.some((i) => i.id === "general"), false);
 	const cfg = normalizeConfig({ routing: { expertDirs: [dir] } });
-	check("配置里 general 仍是系统锚点", cfg.routing.workers[0].label, "小凤 · 通用");
+	check("配置里 general 仍是系统锚点", cfg.routing.workers[0].label, "壹号 · 通用");
 	check("删光后不会复活任何内置领域专家", cfg.routing.workers.map((w) => w.id), ["general"]);
 
 	// 目录全部不可读时才回退内联来源（兼容旧配置）。
@@ -161,7 +161,7 @@ check("哈希 id 合法", EXPERT_ID_RE.test(deriveExpertId("化学分析")), tru
 // ── ⑧ 播报文案 ──────────────────────────────────────────────────────────
 check("成功播报用 speech", formatCommandSpeech({ ok: true, speech: "好了。" }, "add"), "好了。");
 check("非法 id 播报", formatCommandSpeech({ ok: false, error: "invalid-id" }, "add"), "专家名字只能用字母、数字和横线。");
-check("保留 id 播报", formatCommandSpeech({ ok: false, error: "reserved-id" }, "remove"), "小凤是默认助手，不能删。");
+check("保留 id 播报", formatCommandSpeech({ ok: false, error: "reserved-id" }, "remove"), "壹号是默认助手，不能删。");
 check("未知错误按命令类型兜底", formatCommandSpeech({ ok: false, error: "weird" }, "remove"), "没删成，请说出要删的专家名字。");
 
 // ── ⑦ V1.8 专家会话命令解析 ──────────────────────────────────────────

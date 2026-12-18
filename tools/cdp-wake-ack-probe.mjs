@@ -6,7 +6,7 @@
  *
  * ## 为什么必须有这一支
  *
- * 报障：「喊了『小凤』，语音球上只打字『我在，请说』，**不出声**」。
+ * 报障：「喊了『壹号』，语音球上只打字『我在，请说』，**不出声**」。
  * 根因是唤醒分支自 V1.0 起从不调用 `speaker.speak()` —— 而这类"少了一通
  * 调用"的缺陷，**单测覆盖不到真实链路**（`tests/client-core.test.mjs` 里
  * 的替身 speaker 只能证明"controller 调了那个替身"，证不了在真浏览器里
@@ -17,7 +17,7 @@
  *   ① 从 `__xfvDebug.feed` 的闭包里按形状取出真实 controller（不依赖
  *      压缩后的变量名，与 `cdp-wake-chain-probe.mjs` 同一手法）；
  *   ② 包一层 `controller.speaker.speak` 记录真实调用（**只记录、不改行为**，
- *      原函数照常执行到 `speechSynthesis`），再 `feed('小凤')` 走真实
+ *      原函数照常执行到 `speechSynthesis`），再 `feed('壹号')` 走真实
  *      `handleFinal` → `wakeAck()` → `speaker.speak()`；
  *   ③ 断言四件事：**真的调了播报器**（这是本次修复的核心）、界面提示与
  *      语音**同句**、状态**没经过 `speaking`**（关麦会吞掉用户的后半句
@@ -199,7 +199,7 @@ try {
 			// 走真实 handleFinal（唤醒分支），不是直接调 wakeAck —— 否则测的
 			// 又是"模块对了"，而不是"接线对了"。
 			ctrl.machine.state = 'standby';
-			await ctrl.handleFinal('小凤');
+			await ctrl.handleFinal('壹号');
 			/**
 			 * handleFinal 里是 void this.wakeAck()（不 await），而
 			 * wakeAck() 内部的 speaker.speak() 会一直等到真的念完。
@@ -227,8 +227,8 @@ try {
 			logStart = ctrl.wakeAckLog.length;
 			ctrl.lastWakeAckAt = 0;
 			ctrl.machine.state = 'standby';
-			await ctrl.handleFinal('小凤');
-			await ctrl.handleFinal('小凤');
+			await ctrl.handleFinal('壹号');
+			await ctrl.handleFinal('壹号');
 			await new Promise(function (r) { setTimeout(r, 4500); });
 			out.repeat = { spoken: spoken.slice(), ackLog: ctrl.wakeAckLog.slice(logStart) };
 
@@ -241,7 +241,7 @@ try {
 			ctrl.lastWakeAckAt = 0;
 			ctrl.machine.state = 'standby';
 			ctrl.turnGate?.reset?.();
-			await ctrl.handleFinal('小凤，帮我打开项目文件夹');
+			await ctrl.handleFinal('壹号，帮我打开项目文件夹');
 			await new Promise(function (r) { setTimeout(r, 1200); });
 			out.inline = {
 				spoken: spoken.slice(),
@@ -277,7 +277,7 @@ try {
 	 * 状态断言：`standby>active:wake` —— **过程中没经过 `speaking`**。
 	 *
 	 * 这不是"顺便看看"，而是本次最关键的取舍：一旦走 `speaking` 就会触发
-	 * "播报时关麦"，而唤醒短档 300ms 静音即收尾，「小凤，帮我打开…」会被
+	 * "播报时关麦"，而唤醒短档 300ms 静音即收尾，「壹号，帮我打开…」会被
 	 * 切成两段、后半句正好落进应答期被吞掉。所以这条断言在**打桩版本里
 	 * 也是绿的**（见文件头的负向对照说明）—— 它的作用是防止后人"顺手"
 	 * 把应答改成走 SPEAKING 而悄悄吞掉用户指令。

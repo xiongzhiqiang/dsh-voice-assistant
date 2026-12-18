@@ -149,7 +149,7 @@ check("首页可达", page.status === 200, page.status ?? page.error?.message);
 const html = page.status === 200 ? await page.text() : "";
 
 check("首帧注入了配置全局", html.includes("__VOICE_ASSISTANT_CONFIG__"));
-check("首帧配置含唤醒词", html.includes("小凤"));
+check("首帧配置含唤醒词", html.includes("壹号"));
 check("客户端模块进了 boot manifest", html.includes("dsh-voice-assistant/client.js"), "清单里没有本包");
 
 // 3. 取回真实批量脚本，确认模块内容被服务

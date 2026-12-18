@@ -32,7 +32,7 @@ function stub() {
 	const controller = {
 		machine,
 		config: {
-			wake: { word: "小凤", aliases: ["小风", "晓凤"], inlineCommand: true, ackEnabled: true, ackText: "嗯，我在，您请说。" },
+			wake: { word: "壹号", aliases: ["一号", "1号"], inlineCommand: true, ackEnabled: true, ackText: "嗯，我在，您请说。" },
 			sleep: { keepWakeWord: true },
 		},
 		engine: { profile: { onset: 2, hangover: 6, minBlobBytes: 600 }, wanted: true, setWakeMode() {} },
@@ -87,7 +87,7 @@ try {
 	check("诊断面报出常听开关", info.keepWakeWord, true);
 	check("诊断面报出 VAD 档位", info.profile?.hangover, 6);
 	check("诊断面报出麦克风状态", info.engineWanted, true);
-	check("诊断面报出唤醒词", info.word, "小凤");
+	check("诊断面报出唤醒词", info.word, "壹号");
 
 	// 「停止时长」新增钩子：动作是函数、诊断是对象，且不能互相同名覆盖。
 	const stop = debug.stopDuration();

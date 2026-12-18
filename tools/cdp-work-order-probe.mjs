@@ -320,7 +320,7 @@ try {
 			reset();
 			ctrl.machine.state = 'standby';
 			ctrl.turnGate?.reset?.();
-			await ctrl.handleFinal('小凤，帮我把 D 盘的报表整理一下');
+			await ctrl.handleFinal('壹号，帮我把 D 盘的报表整理一下');
 			const inlineText = ctrl.turnGate?.text ?? '';
 			await ctrl.handleTurnCommit({ text: inlineText, reason: 'silence' });
 			out.inline = {

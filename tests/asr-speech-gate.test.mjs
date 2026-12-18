@@ -167,7 +167,7 @@ console.log("── 判据自证：r1Std 真的在起作用（负向对照内置
 }
 
 console.log("── worker 集成：门控拦下时 decode 一次都不跑 ──");
-function fakeSherpa(text = "小凤") {
+function fakeSherpa(text = "壹号") {
 	const state = { decodeCalls: 0, vadAccepts: 0 };
 	class FakeVad {
 		constructor() { this.queue = []; }
@@ -199,7 +199,7 @@ const config = (extra = {}) => ({
 	maxAudioBytes: 4 * 1024 * 1024,
 	...extra,
 });
-const run = (samples, extra, decodedText = "小凤") => {
+const run = (samples, extra, decodedText = "壹号") => {
 	const { sherpa, state } = fakeSherpa(decodedText);
 	const out = createSensevoiceTranscriber(config(extra), sherpa)(wav(samples), "zh");
 	return { out, state };
@@ -226,7 +226,7 @@ console.log("── worker 集成：真语音绝不误杀 ──");
 	const { out, state } = run(speech(600, 300));
 	check("短唤醒词仍走直推 decode", out.mode, "direct");
 	check("短唤醒词 decode 1 次", state.decodeCalls, 1);
-	check("短唤醒词文本非空", out.text, "小凤");
+	check("短唤醒词文本非空", out.text, "壹号");
 	check("短唤醒词不带 gate 字段", out.gate, undefined);
 }
 {
@@ -262,10 +262,10 @@ for (const t of ["。", "嗯。", "我。", "没。", "呃。", "", "  ", "…",
 for (const t of ["The.", "you", "yes", "no", "OK", "oh", "uh", "and"]) {
 	check(`英文幻觉「${t}」被拒（V2.4.7）`, hasMeaningfulText(t), false);
 }
-for (const t of ["小凤", "打开D盘", "帮我写一份报告", "你好", "把 D 盘的文件整理一下", "Thank you very much"]) {
+for (const t of ["壹号", "打开D盘", "帮我写一份报告", "你好", "把 D 盘的文件整理一下", "Thank you very much"]) {
 	check(`有效「${t}」放行`, hasMeaningfulText(t), true);
 }
-check("最小字符数可配置", [hasMeaningfulText("小凤", 3), hasMeaningfulText("小凤", 2)], [false, true]);
+check("最小字符数可配置", [hasMeaningfulText("壹号", 3), hasMeaningfulText("壹号", 2)], [false, true]);
 check("不含汉字的长度阈值可配置",
 	[hasMeaningfulText("The.", 2, 3), hasMeaningfulText("The.", 2, 4)],
 	[true, false]);
@@ -280,8 +280,8 @@ for (const t of ["。", "嗯。", "我。", "没。"]) {
 	check(`decode 吐「${t}」→ 确实跑过 decode`, state.decodeCalls, 1);
 }
 {
-	const { out } = run(speech(600, 300), undefined, "小凤");
-	check("有效文本不被文本闸误杀", [out.mode, out.text], ["direct", "小凤"]);
+	const { out } = run(speech(600, 300), undefined, "壹号");
+	check("有效文本不被文本闸误杀", [out.mode, out.text], ["direct", "壹号"]);
 }
 {
 	// 应急开关必须同时关掉两层；否则「关闭门控」仍会吞掉单字结果。

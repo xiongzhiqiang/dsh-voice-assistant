@@ -61,7 +61,7 @@ function makeEngine(options = {}) {
 		maxSegmentMs: 15000,
 		recognize: async () => {
 			stat.recognize += 1;
-			return "小凤";
+			return "壹号";
 		},
 		onFinal: (text) => stat.finals.push(text),
 		onSegment: (info) => stat.segments.push(info),
@@ -131,7 +131,7 @@ console.log("── 真语音：必须照常送识别 ──");
 	feed(engine, [...alternating(20, 0.05, 0.03), ...steady(40, 0)]);
 	await settle();
 	check("真语音：发起 1 次识别", stat.recognize, 1);
-	check("真语音：拿到最终文本", stat.finals, ["小凤"]);
+	check("真语音：拿到最终文本", stat.finals, ["壹号"]);
 	check("真语音：片段未被丢弃", stat.segments.some((s) => s.dropped !== true), true);
 	check("真语音：动态范围远大于阈值", stat.segments.find((s) => s.dropped !== true)?.dynamicRange >= 1.6, true);
 }
@@ -144,7 +144,7 @@ console.log("── 兼容性：直接注入 blob 的路径不受闸影响 ─�
 	await engine.onSegmentReady(); // 无 stats：自检/单测的注入路径
 	await settle();
 	check("直接注入 blob（无 VAD 统计）仍送识别", stat.recognize, 1);
-	check("直接注入 blob 仍拿到文本", stat.finals, ["小凤"]);
+	check("直接注入 blob 仍拿到文本", stat.finals, ["壹号"]);
 }
 
 console.log("── VAD 档位参数没被改动（保护唤醒修复）──");

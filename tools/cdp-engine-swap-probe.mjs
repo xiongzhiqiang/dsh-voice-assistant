@@ -5,7 +5,7 @@
  *
  * 唤醒短档（300ms 收尾 / 600 字节下限）只在**状态迁移**时下发过一次；
  * `swapEngine()` 建了新引擎却只恢复"之前是否在听"，**没重新下发档位**。
- * 新引擎于是用构造时的常规档（700ms / 2000 字节）听「小凤」——
+ * 新引擎于是用构造时的常规档（700ms / 2000 字节）听「壹号」——
  * 0.4–0.6 秒的片段被 2000 字节下限直接丢掉，而且**不报错**。
  *
  * 换引擎几乎总发生在待机中：
@@ -222,9 +222,9 @@ try {
 				const btn = document.querySelector('[data-xfv="self-check"]');
 				return btn?.parentElement?.querySelector('.xfv-asr-hint')?.textContent ?? "";
 			})()`);
-			if (typeof hint === "string" && hint !== "" && hint !== "点一下，说「小凤」" && !hint.includes("正在录")) break;
+			if (typeof hint === "string" && hint !== "" && hint !== "点一下，说「壹号」" && !hint.includes("正在录")) break;
 		}
-		check("点自检后给了结果反馈（不再只有\"没反应\"）", typeof hint === "string" && hint !== "点一下，说「小凤」" && !hint.includes("正在录"), String(hint));
+		check("点自检后给了结果反馈（不再只有\"没反应\"）", typeof hint === "string" && hint !== "点一下，说「壹号」" && !hint.includes("正在录"), String(hint));
 	}
 	await evaluate(`(() => { document.querySelector('.xfv-panel .xfv-close')?.click(); return true; })()`);
 	await sleep(300);

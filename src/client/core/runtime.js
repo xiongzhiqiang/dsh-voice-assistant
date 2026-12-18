@@ -14,13 +14,13 @@ import { API_PREFIX } from "./constants.js";
 
 /** 宿主缺失时的兜底配置（字段与 `lib/config.js` 的 clientConfig 对齐）。 */
 const FALLBACK = {
-	wake: { word: "小凤", aliases: ["小风", "晓凤", "小枫"], inlineCommand: true },
+	wake: { word: "壹号", aliases: ["一号", "1号", "壹號", "伊号", "依号"], inlineCommand: true },
 	language: "zh-CN",
 	sleep: { idleTimeoutMs: 60000, keepWakeWord: true, chime: true },
 	asr: { engine: "webspeech", httpReady: false, httpModel: "whisper-1", maxSegmentMs: 15000 },
 	tts: { engine: "browser", voice: "", rate: 1, httpReady: false, httpModel: "tts-1", localReady: false },
 	polish: { enabled: true, style: "clean", timeoutMs: 8000, available: false, model: "" },
-	session: { mode: "dedicated", requestedMode: "dedicated", title: "小凤语音会话", workspace: "", label: "小凤 · 常驻助手" },
+	session: { mode: "dedicated", requestedMode: "dedicated", title: "壹号语音会话", workspace: "", label: "壹号 · 常驻助手" },
 	agent: { enabled: false, sessionId: "", personaActive: false, steer: true },
 	// 两层架构：宿主缺失时路由视为关闭（没有 worker 可切）。
 	routing: { enabled: false, workers: [], reportPollMs: 1500 },
@@ -134,12 +134,12 @@ export function readConfig() {
 
 /** 统一日志前缀，便于在混杂的控制台里过滤。 */
 export function log(...args) {
-	console.log("[小凤]", ...args);
+	console.log("[壹号]", ...args);
 }
 
 /** 统一告警前缀。 */
 export function warn(...args) {
-	console.warn("[小凤]", ...args);
+	console.warn("[壹号]", ...args);
 }
 
 /**
@@ -526,7 +526,7 @@ export async function taskAppend(id, addition) {
  *
  * 需求 2 的「便于告诉用户进度」**已经有出口，而且比这个更好**：
  * 用户的"任务到哪了"是一句自然语言，走的是正常指令链路 →
- * 根助手（小凤）。而宿主侧 `registerTaskMemory()` 已经把进度**主动
+ * 根助手（壹号）。而宿主侧 `registerTaskMemory()` 已经把进度**主动
  * 注入了它的上下文**（每次组装 prompt 现读任务库）。
  *
  * 为什么不让客户端规则匹配"进度"字样、直接念这个接口的 `speech`：

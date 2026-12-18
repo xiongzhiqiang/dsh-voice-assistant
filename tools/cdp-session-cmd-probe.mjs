@@ -113,7 +113,7 @@ try {
 	const slots2 = await slots();
 	check("语音关会话真的移除了 slot", slots2 === slots0, `${slots1} → ${slots2}`);
 
-	const relevant = errors.filter((e) => /xfv|voice|小凤|session|route|专家/i.test(String(e)));
+	const relevant = errors.filter((e) => /xfv|voice|壹号|session|route|专家/i.test(String(e)));
 	check("无插件相关 JS 异常", relevant.length === 0, relevant.slice(0, 3).join(" | "));
 } catch (error) {
 	console.error("探针异常:", error?.stack ?? error);

@@ -78,7 +78,7 @@ for (const name of ["general", "bioinfo", "coder", "researcher", "operator", "or
 
 // ── 工作态投影 ────────────────────────────────────────────────────────
 const workers = [
-	{ id: "general", label: "小凤 · 通用" },
+	{ id: "general", label: "壹号 · 通用" },
 	{ id: "bioinfo", label: "小因 · 基因分析" },
 ];
 check("全员空闲", projectActivities(workers, [], 1000).workers.map((w) => w.busy), [false, false]);

@@ -5,7 +5,7 @@
  *
  * 唤醒短档（300ms 收尾 / 600 字节下限）只在**状态迁移**时下发过一次，
  * `swapEngine()` 换引擎时没重新下发 —— 新引擎退回构造时的常规档
- * （700ms / 2000 字节），「小凤」这种短片段被字节下限丢掉，且不报错。
+ * （700ms / 2000 字节），「壹号」这种短片段被字节下限丢掉，且不报错。
  * 换引擎又几乎总发生在待机中（异步探测完成 / 用户在面板里选引擎），
  * 于是表现为「浏览器识别能唤醒、本地 SenseVoice 怎么喊都没反应」。
  *
@@ -93,11 +93,11 @@ function makeEngine() {
 //
 // 0.5 秒两个字不足以判语种，SenseVoice 会判成日/韩/英，输出罗马字或空串，
 // 于是 findWake 命中不了 —— 这和 Whisper 那条老坑是同一件事。
-check("唤醒片段 + 汉字唤醒词：auto 钉成 zh", resolveClipLanguage("auto", "小凤", true), "zh");
-check("整句指令仍交给 auto", resolveClipLanguage("auto", "小凤", false), "auto");
-check("用户显式选的语言不被覆盖", resolveClipLanguage("en", "小凤", true), "en");
+check("唤醒片段 + 汉字唤醒词：auto 钉成 zh", resolveClipLanguage("auto", "壹号", true), "zh");
+check("整句指令仍交给 auto", resolveClipLanguage("auto", "壹号", false), "auto");
+check("用户显式选的语言不被覆盖", resolveClipLanguage("en", "壹号", true), "en");
 check("英文唤醒词保持 auto", resolveClipLanguage("auto", "hey", true), "auto");
-check("空语言回落 auto", resolveClipLanguage("", "小凤", false), "auto");
+check("空语言回落 auto", resolveClipLanguage("", "壹号", false), "auto");
 
 if (failures.length > 0) {
 	console.error(`\n${failures.length} 项失败：`);
