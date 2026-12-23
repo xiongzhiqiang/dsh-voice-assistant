@@ -11,8 +11,7 @@
  * 脚本对每个变异：改源码 → 跑指定测试 → 期望**出现失败** → 立刻还原。
  * 任何一条变异"改完还全绿"都说明对应断言无效，脚本以非零码退出。
  */
-import { execFileSync } from "node:child_process";
-import fs from "node:fs";
+import { runMutationSuite } from "./_mutate-runner.mjs";
 
 const STORE = "lib/task-store.js";
 const STATUS = "lib/task-status.js";
@@ -109,70 +108,4 @@ const MUTATIONS = [
 	},
 ];
 
-const originals = new Map();
-for (const file of [STORE, STATUS]) originals.set(file, fs.readFileSync(file, "utf8"));
-
-/** 把两个文件都还原（每条变异跑完立刻还原，避免串联污染）。 */
-function restoreAll() {
-	for (const [file, text] of originals) fs.writeFileSync(file, text, "utf8");
-}
-
-function runTests() {
-	try {
-		execFileSync(process.execPath, ["--test", TESTS], { stdio: "pipe" });
-		return { ok: true, out: "" };
-	} catch (error) {
-		return { ok: false, out: `${error.stdout ?? ""}${error.stderr ?? ""}` };
-	}
-}
-
-let failures = 0;
-
-// 基线：未变异时必须全绿（否则下面的对照没有意义）。
-const baseline = runTests();
-if (!baseline.ok) {
-	console.error("基线就是红的 —— 先修好再跑负向对照");
-	process.exit(1);
-}
-console.log("基线：全绿 ✓\n");
-
-for (const mutation of MUTATIONS) {
-	const original = originals.get(mutation.file);
-	const hits = original.split(mutation.anchor).length - 1;
-	if (hits !== 1) {
-		console.error(`ANCHOR-MISS: 「${mutation.name}」在 ${mutation.file} 命中 ${hits} 次（必须恰好 1 次）`);
-		failures += 1;
-		continue;
-	}
-	fs.writeFileSync(mutation.file, original.replace(mutation.anchor, mutation.replacement), "utf8");
-	const result = runTests();
-	restoreAll();
-	if (result.ok) {
-		console.error(`✗ 假绿：「${mutation.name}」改完测试**仍然全绿** —— 对应断言无效`);
-		failures += 1;
-	} else {
-		const failedCount = (result.out.match(/^not ok /gm) ?? []).length;
-		console.log(`✓ 「${mutation.name}」→ ${failedCount} 个测试变红`);
-	}
-}
-
-// 确保还原干净。
-restoreAll();
-for (const [file, text] of originals) {
-	if (fs.readFileSync(file, "utf8") !== text) {
-		console.error(`还原失败：${file} 与原始不一致`);
-		process.exit(1);
-	}
-}
-const finalCheck = runTests();
-if (!finalCheck.ok) {
-	console.error("还原后测试不是绿的 —— 文件可能被改坏了");
-	process.exit(1);
-}
-
-console.log("");
-if (failures > 0) {
-	console.error(`${failures} 条变异没被抓住（假绿）`);
-	process.exit(1);
-}
-console.log(`全部 ${MUTATIONS.length} 条变异都被抓住，且还原后全绿 ✓`);
+runMutationSuite({ files: [STORE, STATUS], tests: TESTS, mutations: MUTATIONS, unit: "个测试变红" });

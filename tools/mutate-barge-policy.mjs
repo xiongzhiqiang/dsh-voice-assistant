@@ -29,8 +29,7 @@
  * `anchor` 必须在文件里**恰好出现一次**（否则报 ANCHOR-MISS 退出）——
  * 避免"变异静默没生效、对照假绿"（本项目踩过）。
  */
-import { execFileSync } from "node:child_process";
-import fs from "node:fs";
+import { runMutationSuite } from "./_mutate-runner.mjs";
 
 const POLICY = "src/client/core/barge-policy.js";
 const CONTROLLER = "src/client/core/controller.js";
@@ -70,7 +69,7 @@ const MUTATIONS = [
 	{
 		file: POLICY,
 		name: "回音：重叠率判据拆掉（同音异形回音一路够格打断）",
-		anchor: "\tconst ratio = overlapRatio(probe, Array.isArray(spoken) ? spoken : [], options);\n\tif (ratio >= limit) {",
+		anchor: "\tconst ratio = overlapRatio(probe, spokenList, options);\n\tif (ratio >= limit) {",
 		replacement: "\tconst ratio = 0;\n\tif (ratio >= limit) {",
 	},
 	{
@@ -82,8 +81,8 @@ const MUTATIONS = [
 	{
 		file: POLICY,
 		name: "时限：旧话不设有效期（几分钟前的播报内容参与比对 → 新指令被挡）",
-		anchor: "\t\tif (typeof entry.at === \"number\" && now - entry.at > windowMs) continue;",
-		replacement: "\t\tif (false) continue;",
+		anchor: "\t\tif (typeof entry.at === \"number\" && now - entry.at > windowMs) continue;\n\t\tfor (const ch of normalizeForEcho(entry.text)) pool.set(ch, (pool.get(ch) ?? 0) + 1);",
+		replacement: "\t\tif (false) continue;\n\t\tfor (const ch of normalizeForEcho(entry.text)) pool.set(ch, (pool.get(ch) ?? 0) + 1);",
 	},
 	{
 		file: POLICY,
@@ -106,8 +105,8 @@ const MUTATIONS = [
 	{
 		file: CONTROLLER,
 		name: "接线：播报期没调判据（判据全对，分支没接上 → 一切摆设）",
-		anchor: "\t\t\tconst worthy = isBargeWorthy(bargeProbe, this.echoGuard.spoken, {\n\t\t\t\tminChars: bargeMinChars(this.config),\n\t\t\t});",
-		replacement: "\t\t\tconst worthy = { worthy: true, reason: \"\", chars: 0, ratio: 0 };",
+		anchor: "\t\t\t\tconst worthy = isBargeWorthy(bargeProbe, this.echoGuard.spoken, {\n\t\t\t\t\tminChars: bargeMinChars(this.config),\n\t\t\t\t});",
+		replacement: "\t\t\t\tconst worthy = { worthy: true, reason: \"\", chars: 0, ratio: 0 };",
 	},
 	{
 		file: CONTROLLER,
@@ -154,87 +153,4 @@ const MUTATIONS = [
 	},
 ];
 
-const FILES = [POLICY, CONTROLLER];
-const originals = new Map();
-for (const file of FILES) originals.set(file, fs.readFileSync(file, "utf8"));
-
-/** 还原（每条变异跑完立刻还原，避免串联污染）。 */
-function restoreAll() {
-	for (const [file, text] of originals) fs.writeFileSync(file, text, "utf8");
-}
-
-function runTests() {
-	try {
-		execFileSync(process.execPath, ["--test", TEST], { stdio: "pipe" });
-		return { ok: true, out: "" };
-	} catch (error) {
-		return { ok: false, out: `${error.stdout ?? ""}${error.stderr ?? ""}` };
-	}
-}
-
-/**
- * 数"变红的断言条数"。
- *
- * ## 为什么不能只数 `# FAIL `
- *
- * 测试文件里有两处 `failures.push`，其中**词表查重**那一处刻意不打印
- * `FAIL` 行（它在循环里直接 push）。只数 `# FAIL ` 会把这种情况记成
- * "0 处变红"，看起来像"变异生效了但没有任何断言管它" —— 实际上它是
- * 被抓住的（汇总行里有条数）。所以优先读汇总行的数字。
- */
-function countFailed(out) {
-	const summary = out.match(/(\d+) 项失败/);
-	if (summary !== null) return Number(summary[1]);
-	return (out.match(/# FAIL /g) ?? []).length;
-}
-
-let failures = 0;
-
-// 基线：未变异时必须全绿（否则下面的对照没有意义）。
-const baseline = runTests();
-if (!baseline.ok) {
-	console.error("基线就是红的 —— 先修好再跑负向对照");
-	console.error(baseline.out.slice(-2000));
-	process.exit(1);
-}
-console.log("基线：全绿 ✓\n");
-
-for (const mutation of MUTATIONS) {
-	const original = originals.get(mutation.file);
-	const hits = original.split(mutation.anchor).length - 1;
-	if (hits !== 1) {
-		console.error(`ANCHOR-MISS: 「${mutation.name}」在 ${mutation.file} 命中 ${hits} 次（必须恰好 1 次）`);
-		failures += 1;
-		continue;
-	}
-	fs.writeFileSync(mutation.file, original.replace(mutation.anchor, mutation.replacement), "utf8");
-	const result = runTests();
-	restoreAll();
-	if (result.ok) {
-		console.error(`✗ 假绿：「${mutation.name}」改完测试**仍然全绿** —— 对应断言无效`);
-		failures += 1;
-	} else {
-		console.log(`✓ 「${mutation.name}」→ ${countFailed(result.out)} 处变红`);
-	}
-}
-
-// 确保还原干净。
-restoreAll();
-for (const [file, text] of originals) {
-	if (fs.readFileSync(file, "utf8") !== text) {
-		console.error(`还原失败：${file} 与原始不一致`);
-		process.exit(1);
-	}
-}
-const finalCheck = runTests();
-if (!finalCheck.ok) {
-	console.error("还原后测试不是绿的 —— 文件可能被改坏了");
-	process.exit(1);
-}
-
-console.log("");
-if (failures > 0) {
-	console.error(`${failures} 条变异没被抓住（假绿）`);
-	process.exit(1);
-}
-console.log(`全部 ${MUTATIONS.length} 条变异都被抓住，且还原后全绿 ✓`);
+runMutationSuite({ files: [POLICY, CONTROLLER], tests: TEST, mutations: MUTATIONS, unit: "处变红" });

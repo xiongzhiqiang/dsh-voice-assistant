@@ -122,6 +122,11 @@ function formatRepeatReply(context) {
 	return last.length > 120 ? `${last.slice(0, 120)}。` : last;
 }
 
+function assistantNameOf(context) {
+	const raw = typeof context?.wakeWord === "string" ? context.wakeWord.trim() : "";
+	return raw !== "" ? raw : "壹号";
+}
+
 export const SMALL_TALK_RULES = [
 	{
 		id: "greeting",
@@ -133,6 +138,7 @@ export const SMALL_TALK_RULES = [
 		id: "greeting_extra",
 		action: "reply",
 		reply: "你好，壹号在线，请说。",
+		render: (ctx) => `你好，${assistantNameOf(ctx)}在线，请说。`,
 		phrases: [
 			"早安", "午安", "早", "hello", "hi", "有人吗",
 			"壹号你好", "壹号在吗", "你好壹号",
@@ -156,6 +162,7 @@ export const SMALL_TALK_RULES = [
 		id: "identity",
 		action: "reply",
 		reply: "我是壹号，你的语音助手。",
+		render: (ctx) => `我是${assistantNameOf(ctx)}，你的语音助手。`,
 		phrases: ["你是谁", "你叫什么", "你叫什么名字", "你是什么", "介绍一下你自己", "自我介绍一下"],
 	},
 	{
@@ -334,8 +341,22 @@ export function classifySmallTalk(text, context = {}) {
 	if (normalized === "") return null;
 	const stripped = stripTrailingFillers(normalized);
 
+	const dynamicName = typeof context?.wakeWord === "string" ? normalizeSmallTalk(context.wakeWord) : "";
+	const customGreeting =
+		dynamicName !== "" && dynamicName !== "壹号"
+			? new Set([`${dynamicName}你好`, `${dynamicName}在吗`, `你好${dynamicName}`])
+			: null;
+	const customThanks =
+		dynamicName !== "" && dynamicName !== "壹号" ? `谢谢${dynamicName}` : "";
+
 	for (const rule of SMALL_TALK_RULES) {
-		for (const phrase of rule.phrases) {
+		const extraPhrases =
+			rule.id === "greeting_extra" && customGreeting !== null
+				? [...customGreeting]
+				: rule.id === "thanks" && customThanks !== ""
+					? [customThanks]
+					: [];
+		for (const phrase of [...rule.phrases, ...extraPhrases]) {
 			const key = normalizeSmallTalk(phrase);
 			if (key === "") continue;
 			// 整串命中（原样）或剥尾助词后命中（「你好呀」）。**不做子串包含**。

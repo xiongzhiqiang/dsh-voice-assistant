@@ -40,6 +40,13 @@ const LAST_KIND_LABEL = {
 	report: "最近互动（任务汇报）",
 };
 
+/** 状态简短操作提示（按当前配置的唤醒词动态生成，避免改名后界面脱节）。 */
+function statusHint(status, wakeWord = "壹号") {
+	const name = typeof wakeWord === "string" && wakeWord.trim() !== "" ? wakeWord.trim() : "壹号";
+	if (status === STATES.STANDBY) return `说「${name}」唤醒，或单击`;
+	return HINTS[status] ?? "";
+}
+
 /** 状态的简短操作提示。 */
 const HINTS = {
 	[STATES.OFF]: "单击启用语音",
@@ -194,8 +201,8 @@ export function VoiceOrb() {
 				type: "button",
 				className: "xfv-orb",
 				style: dragStyle,
-				title: `${HINTS[status] ?? ""}（拖动可移动，长按设置）`,
-				"aria-label": `语音助手，当前${snapshot.label}。${HINTS[status] ?? ""}`,
+				title: `${statusHint(status, config?.wake?.word)}（拖动可移动，长按设置）`,
+				"aria-label": `语音助手，当前${snapshot.label}。${statusHint(status, config?.wake?.word)}`,
 				onPointerDown,
 				onPointerMove: drag.bind.onPointerMove,
 				onPointerUp,
@@ -628,7 +635,8 @@ function SelfCheckRow(props) {
 		}
 	}, [controller]);
 
-	let hint = "点一下，说「壹号」";
+	const wakeWord = controller.config?.wake?.word || "壹号";
+	let hint = `点一下，说「${wakeWord}」`;
 	if (busy) hint = "正在录 3 秒…";
 	else if (result) {
 		if (result.ok === false) hint = `失败：${result.error}`;
@@ -738,6 +746,7 @@ function AsrSection(props) {
 function KeepWakeSection(props) {
 	const { controller, snapshot } = props;
 	void snapshot.keepWakeWordAt; // 读它，确保开关变更后面板会重渲染
+	const wakeWord = controller.config?.wake?.word || "壹号";
 	const on = controller.keepWakeWord !== false;
 	return h(
 		"label",
@@ -750,7 +759,7 @@ function KeepWakeSection(props) {
 			"data-xfv": "keep-wake-toggle",
 			onChange: (event) => controller.setKeepWakeWord(event.target.checked),
 		}),
-		h("span", { className: "xfv-asr-hint" }, on ? "喊「壹号」随时唤醒（本地识别）" : "休眠时释放麦克风"),
+		h("span", { className: "xfv-asr-hint" }, on ? `喊「${wakeWord}」随时唤醒（本地识别）` : "休眠时释放麦克风"),
 	);
 }
 
@@ -798,6 +807,7 @@ function StopDurationSection(props) {
  * @param onClose - 关闭回调。
  */
 function renderPanel(controller, snapshot, onClose) {
+	const wakeWord = controller.config?.wake?.word || "壹号";
 	const engineLabel = {
 		webspeech: "浏览器识别",
 		"webspeech-fallback": "浏览器识别（已降级）",
@@ -825,7 +835,7 @@ function renderPanel(controller, snapshot, onClose) {
 		h(
 			"div",
 			{ className: "xfv-panel-head" },
-			h("span", { className: "xfv-title" }, "壹号 · 语音助手"),
+			h("span", { className: "xfv-title" }, `${wakeWord} · 语音助手`),
 			h("button", { type: "button", className: "xfv-close", onClick: onClose, "aria-label": "关闭" }, "×"),
 		),
 		row("状态", snapshot.label),
@@ -840,7 +850,7 @@ function renderPanel(controller, snapshot, onClose) {
 			"专家路由",
 			controller.config.routing?.enabled === true
 				? snapshot.routedWorker === ""
-					? `开启（${(controller.config.routing.workers ?? []).length} 位专家；最近一条未分派/派给壹号）`
+					? `开启（${(controller.config.routing.workers ?? []).length} 位专家；最近一条未分派/派给${wakeWord}）`
 					: `开启 → ${snapshot.routedWorker}`
 				: "已关闭",
 		),
@@ -905,7 +915,7 @@ function renderPanel(controller, snapshot, onClose) {
 			"常驻会话标注",
 			controller.config.session?.label === ""
 				? "未设置（用自动标题）"
-				: `${controller.config.session?.label ?? "壹号 · 常驻助手"}（侧边栏可见）`,
+				: `${controller.config.session?.label ?? `${wakeWord} · 常驻助手`}（侧边栏可见）`,
 		),
 		// 全局记忆：注册在根作用域的 prompt 段，对 DSH 全部会话生效。
 		row(
@@ -958,7 +968,7 @@ function renderPanel(controller, snapshot, onClose) {
 				{
 					type: "button",
 					className: "xfv-btn",
-					onClick: () => controller.say("你好，我是壹号。语音链路正常。"),
+					onClick: () => controller.say(`你好，我是${wakeWord}。语音链路正常。`),
 				},
 				"试听",
 			),
@@ -991,7 +1001,7 @@ function renderPanel(controller, snapshot, onClose) {
 						h(
 							"div",
 							{ className: "xfv-history-item", key: `${item.time}-${index}` },
-							h("b", null, item.role === "user" ? "你说：" : "壹号："),
+							h("b", null, item.role === "user" ? "你说：" : `${wakeWord}：`),
 							item.text.length > 60 ? `${item.text.slice(0, 60)}…` : item.text,
 						),
 					),

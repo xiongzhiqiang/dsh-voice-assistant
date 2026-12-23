@@ -306,6 +306,6 @@
           position: 'bottom-right'
           accent: '#2f6bff'
           showTranscript: true
+        # ── 专家目录（留空则自动使用 ~/.dsh/voice-assistant/experts）──────
         routing:
-          expertDirs:
-            - C:\Users\xqz19\.dsh\voice-assistant\experts
+          expertDirs: []

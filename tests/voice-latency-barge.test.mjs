@@ -18,6 +18,10 @@ import { createDelegationHub } from "../lib/delegation.js";
 import { projectActivities } from "../lib/activities.js";
 import { mapRateToSapi } from "../lib/tts-local.js";
 import { parseTaskListQuery, renderProgressSpeech, TASK_STATUS } from "../lib/task-status.js";
+import { installApiRoutes, API_PREFIX } from "../lib/routes.js";
+import { installAvatarRoutes } from "../lib/avatars.js";
+import { normalizeConfig } from "../lib/config.js";
+import { EventEmitter } from "node:events";
 
 const failures = [];
 const check = (name, actual, expected) => {
@@ -1341,6 +1345,199 @@ console.log("── 18. 唤醒后 ACTIVE 识别闭环与 pendingCount 防泄漏 
 	check("全状态调用 handlePartial 均不抛错", partialThrew, false);
 	check("可打断旁白期间 onPartial 不覆盖当前播报字幕", ctrl.snapshot.partial, "正在播报规则长文本");
 	ctrl.dispose();
+}
+
+// ── 19. 审计加固回归：路由防护、头像缓存、TTS 中断、动态唤醒词与 AEC 快路径 ──
+console.log("── 19. 审计加固回归（路由/缓存/TTS/动态唤醒词/AEC） ──");
+{
+	// (A) 路由 malformed URI 返回 400 invalid-uri + /asr/warm 16KB 体积限流
+	let apiHandler = null;
+	const fakeCtx = {
+		get: (name) => name === "webServer" ? { register: (entry) => { apiHandler = entry.handler; return () => {}; } } : undefined,
+		logger: () => ({ info() {}, warn() {}, error() {} }),
+	};
+	installApiRoutes(
+		fakeCtx,
+		normalizeConfig({}),
+		() => ({ capabilities: {} }),
+		null,
+		null,
+		{ remove: async () => ({ ok: true }) },
+		null,
+		{ status: () => ({ enabled: false }), warm: async () => ({ ok: true }) },
+		{ getTask: () => null },
+		null,
+	);
+	const invokeRoute = async (method, subPath, bodyBuf = null) => {
+		const req = new EventEmitter();
+		req.method = method;
+		req.url = `${API_PREFIX}${subPath}`;
+		req.headers = {};
+		req.destroy = () => {};
+		let statusCode = 0;
+		let rawBody = "";
+		const res = {
+			writeHead(code) { statusCode = code; },
+			end(data = "") { rawBody = Buffer.isBuffer(data) ? data.toString("utf8") : String(data); },
+		};
+		const done = apiHandler(req, res);
+		queueMicrotask(() => {
+			if (bodyBuf !== null) req.emit("data", bodyBuf);
+			req.emit("end");
+		});
+		await done;
+		return { statusCode, json: rawBody ? JSON.parse(rawBody) : null };
+	};
+	const badExpert = await invokeRoute("DELETE", "/experts/%E0%A4%A");
+	check("非法百分号编码 /experts/:id 返回 400", badExpert.statusCode, 400);
+	check("非法百分号编码错误码为 invalid-uri", badExpert.json?.error, "invalid-uri");
+	const badTask = await invokeRoute("POST", "/tasks/%E0%A4%A/reply", Buffer.from("{}"));
+	check("非法百分号编码 /tasks/:id/reply 返回 400", badTask.statusCode, 400);
+	const hugeWarm = await invokeRoute("POST", "/asr/warm", Buffer.alloc(20 * 1024, 0x61));
+	check("/asr/warm 超过 16KB 返回 413", hugeWarm.statusCode, 413);
+
+	// (B) 头像内存缓存：同一白名单头像连续读取返回一致字节流
+	let avatarHandler = null;
+	const avatarCtx = {
+		get: (name) => name === "webServer" ? { register: (entry) => { avatarHandler = entry.handler; return () => {}; } } : undefined,
+		logger: () => ({ info() {}, warn() {}, error() {} }),
+	};
+	installAvatarRoutes(avatarCtx, API_PREFIX);
+	const fetchAvatar = async (name) => {
+		let code = 0;
+		let body = null;
+		await avatarHandler(
+			{ method: "GET", url: `${API_PREFIX}/avatars/${name}.png` },
+			{ writeHead(c) { code = c; }, end(b) { body = b; } },
+		);
+		return { code, body };
+	};
+	const av1 = await fetchAvatar("general");
+	const av2 = await fetchAvatar("general");
+	check("头像路由首读 200", av1.code, 200);
+	check("头像路由缓存复读 200 且字节一致", av2.code === 200 && Buffer.isBuffer(av2.body) && av1.body.equals(av2.body), true);
+
+	// (C) TTS cancel() 立即中止在途 /tts/local 请求且不回退浏览器朗读
+	const origFetch = globalThis.fetch;
+	const origAudio = globalThis.Audio;
+	const origUrl = globalThis.URL;
+	const origAudioCtx = globalThis.AudioContext;
+	let fetchAborted = false;
+	let synthSpoken = 0;
+	const origSpeechSynth = globalThis.speechSynthesis;
+	try {
+		globalThis.AudioContext = class FakeAudioContextForLocalTts {
+			constructor() { this.state = "running"; this.destination = {}; }
+			async resume() {}
+		};
+		globalThis.speechSynthesis = {
+			speak() { synthSpoken += 1; },
+			cancel() {},
+			getVoices: () => [],
+		};
+		globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
+			init?.signal?.addEventListener("abort", () => {
+				fetchAborted = true;
+				reject(new DOMException("aborted", "AbortError"));
+			});
+		});
+		const speaker = new Speaker({
+			getConfig: () => ({ tts: { engine: "local", rate: 1, voice: "", localReady: true, httpReady: false }, language: "zh-CN" }),
+		});
+		const sp = speaker.speak("这是一段等待本地合成的话。");
+		await new Promise((r) => setTimeout(r, 15));
+		speaker.cancel();
+		const res = await Promise.race([
+			sp,
+			new Promise((r) => setTimeout(() => r("timeout"), 150)),
+		]);
+		check("Speaker.cancel 立即中止在途 /tts/local fetch", fetchAborted, true);
+		check("Speaker.cancel 后 speak 立刻结束不悬挂", res !== "timeout", true);
+		check("Speaker.cancel 后不回退触发浏览器 speechSynthesis", synthSpoken, 0);
+
+		// (D) HTMLAudioElement 兜底播放：cancel() 立即 resolve 且清理 activeFinish
+		globalThis.AudioContext = undefined;
+		globalThis.URL = { createObjectURL: () => "blob:test-audio", revokeObjectURL() {} };
+		globalThis.Audio = class FakeHtmlAudio {
+			constructor() {
+				this.playbackRate = 1;
+				this.duration = NaN;
+				this.onended = null;
+				this.onerror = null;
+				this.onloadedmetadata = null;
+			}
+			play() { return Promise.resolve(); }
+			pause() {}
+		};
+		const fallbackSpeaker = new Speaker({
+			getConfig: () => ({ tts: { engine: "local", rate: 1, voice: "", localReady: true, httpReady: false }, language: "zh-CN" }),
+		});
+		const playP = fallbackSpeaker.playAudioBlob(new Blob([new Uint8Array(32)], { type: "audio/wav" }), 1, fallbackSpeaker.generation);
+		await new Promise((r) => setTimeout(r, 15));
+		fallbackSpeaker.cancel();
+		const htmlResolved = await Promise.race([
+			playP.then(() => true),
+			new Promise((r) => setTimeout(() => r(false), 150)),
+		]);
+		check("HTMLAudioElement 兜底被 cancel 时立即 resolve", htmlResolved, true);
+		check("HTMLAudioElement 兜底结束后 activeFinish 已清空", fallbackSpeaker.activeFinish, null);
+	} finally {
+		globalThis.fetch = origFetch;
+		globalThis.Audio = origAudio;
+		globalThis.URL = origUrl;
+		globalThis.AudioContext = origAudioCtx;
+		globalThis.speechSynthesis = origSpeechSynth;
+	}
+
+	// (E) 规则库动态助手名：自定义 wakeWord 时自动替换名称与称呼匹配
+	check("规则库默认身份回复含壹号", classifySmallTalk("你是谁")?.reply, "我是壹号，你的语音助手。");
+	check("规则库动态身份回复跟随 wakeWord", classifySmallTalk("你是谁", { wakeWord: "阿尔法" })?.reply, "我是阿尔法，你的语音助手。");
+	check("规则库动态问候匹配自定义 wakeWord", classifySmallTalk("你好阿尔法", { wakeWord: "阿尔法" })?.reply, "你好，阿尔法在线，请说。");
+	check("规则库动态致谢匹配自定义 wakeWord", classifySmallTalk("谢谢阿尔法", { wakeWord: "阿尔法" })?.reply, "不用客气。");
+
+	// (F) AEC 长录音快路径：8 秒录音仅前 1 秒与参考音频重叠，跳过无回声尾段卷积且无损保留用户人声
+	{
+		const aec = new AcousticEchoCanceller();
+		const sr = 16000;
+		const t0 = Date.now() - 8500;
+		const refLen = sr; // 1s reference
+		const ref = new Float32Array(refLen);
+		for (let i = 0; i < refLen; i += 1) {
+			ref[i] = 0.25 * Math.sin((2 * Math.PI * 310 * i) / sr) + 0.15 * Math.cos((2 * Math.PI * 730 * i) / sr);
+		}
+		aec.feedReference(ref, sr, { startedAtMs: t0 });
+		const recLen = sr * 8; // 8s recording
+		const rec = new Float32Array(recLen);
+		const delay = Math.round(0.04 * sr); // 40ms acoustic path delay
+		let origHeadSq = 0;
+		for (let i = 0; i < refLen && i + delay < recLen; i += 1) {
+			const e = ref[i] * 0.6;
+			rec[i + delay] += e;
+			origHeadSq += e * e;
+		}
+		const origHeadRms = Math.sqrt(origHeadSq / refLen);
+		// 2s..8s: pure user speech (non-overlapping tail)
+		let origTailSq = 0;
+		for (let i = sr * 2; i < recLen; i += 1) {
+			const s = 0.22 * Math.sin((2 * Math.PI * 440 * i) / sr);
+			rec[i] = s;
+			origTailSq += s * s;
+		}
+		const origTailRms = Math.sqrt(origTailSq / (recLen - sr * 2));
+		const startPerf = Date.now();
+		const sub = aec.subtractEchoFromSegment(rec, sr, t0, 0.005);
+		const elapsedMs = Date.now() - startPerf;
+		let outHeadSq = 0;
+		for (let i = delay; i < delay + refLen; i += 1) outHeadSq += sub.samples[i] * sub.samples[i];
+		const outHeadRms = Math.sqrt(outHeadSq / refLen);
+		let outTailSq = 0;
+		for (let i = sr * 2; i < sub.samples.length; i += 1) outTailSq += sub.samples[i] * sub.samples[i];
+		const outTailRms = Math.sqrt(outTailSq / (sub.samples.length - sr * 2));
+		check("AEC 长录音快路径执行完成且未误杀整段", sub.applied && !sub.droppedAsEcho, true);
+		check("AEC 重叠头段回声被显著抵消", outHeadRms < origHeadRms * 0.5, true);
+		check("AEC 长录音 8s 耗时可控 (< 300ms)", elapsedMs < 300, true);
+		check("AEC 快路径无损保留非重叠尾段用户人声", outTailRms >= origTailRms * 0.95, true);
+	}
 }
 
 if (failures.length > 0) {

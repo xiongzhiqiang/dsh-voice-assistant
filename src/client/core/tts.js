@@ -109,6 +109,8 @@ export class Speaker {
 		this.playCtx = null;
 		this.activeSource = null;
 		this.activeFinish = null;
+		/** 当前播报轮次的 WAV 拉取取消器（cancel 时立即中止后台预取，避免占满本机 TTS 队列）。 */
+		this.activeFetchAbort = null;
 		this.speaking = false;
 		/** 当前播到第几句（onChunk 的 index，从 0 起）。 */
 		this.chunkCursor = 0;
@@ -118,6 +120,15 @@ export class Speaker {
 	cancel() {
 		this.generation += 1;
 		this.speaking = false;
+		if (this.activeFetchAbort !== null) {
+			const abort = this.activeFetchAbort;
+			this.activeFetchAbort = null;
+			try {
+				abort.abort();
+			} catch {
+				// 忽略。
+			}
+		}
 		if (this.activeSource !== null) {
 			const src = this.activeSource;
 			this.activeSource = null;
@@ -182,12 +193,17 @@ export class Speaker {
 		this.onPlaybackStart();
 		this.speaking = true;
 		let usedWebAudio = false;
+		const fetchAbort = typeof AbortController === "function" ? new AbortController() : null;
+		this.activeFetchAbort = fetchAbort;
 		try {
 			if (config.tts.engine === "http" && config.tts.httpReady) {
 				try {
-					usedWebAudio = await this.speakViaFetchedWav(chunks, config, generation, (chunk) => synthesize(chunk));
+					usedWebAudio = await this.speakViaFetchedWav(chunks, config, generation, (chunk) =>
+						synthesize(chunk, { signal: fetchAbort?.signal }),
+					);
 					return { spoken: true, reason: "http" };
 				} catch (error) {
+					if (generation !== this.generation) return { spoken: true, reason: "http" };
 					// 上游不可用时**不能哑火**：退回本机/系统语音，用户至少能听见。
 					warn("上游 TTS 失败，退回本机语音：", error?.message ?? error);
 				}
@@ -197,16 +213,19 @@ export class Speaker {
 			if (config.tts.localReady === true && this.canUseWebAudio()) {
 				try {
 					usedWebAudio = await this.speakViaFetchedWav(chunks, config, generation, (chunk) =>
-						synthesizeLocal(chunk, { rate: config.tts.rate, voice: config.tts.voice }),
+						synthesizeLocal(chunk, { rate: config.tts.rate, voice: config.tts.voice, signal: fetchAbort?.signal }),
 					);
 					return { spoken: true, reason: "local-wav" };
 				} catch (error) {
+					if (generation !== this.generation) return { spoken: true, reason: "local-wav" };
 					warn("本机 WAV TTS 失败，退回浏览器 speechSynthesis：", error?.message ?? error);
 				}
 			}
+			if (generation !== this.generation) return { spoken: true, reason: "cancelled" };
 			await this.speakViaBrowser(chunks, config, generation);
 			return { spoken: true, reason: "browser" };
 		} finally {
+			if (this.activeFetchAbort === fetchAbort) this.activeFetchAbort = null;
 			const interrupted = generation !== this.generation;
 			if (!interrupted) this.speaking = false;
 			this.onPlaybackEnd({ interrupted, webAudio: usedWebAudio });
@@ -371,22 +390,39 @@ export class Speaker {
 			}
 		}
 
-		// 降级：AudioContext 不可用或被自动播放策略挂起时走 HTMLAudioElement。
+		// 降级：AudioContext 不可用或被自动播放策略挂起时走 HTMLAudioElement（带安全超时防悬挂）。
 		const url = URL.createObjectURL(blob);
 		try {
 			await new Promise((resolve, reject) => {
 				const audio = new Audio(url);
 				this.audio = audio;
+				const effectiveRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
 				let settled = false;
+				let safetyTimer = null;
 				const finish = (err = null) => {
 					if (settled) return;
 					settled = true;
-					if (this.activeFinish === finish) this.activeFinish = null;
+					if (safetyTimer !== null) {
+						clearTimeout(safetyTimer);
+						safetyTimer = null;
+					}
+					if (this.activeFinish === cancelFinish) this.activeFinish = null;
 					if (err) reject(err);
 					else resolve();
 				};
-				this.activeFinish = () => finish();
-				audio.playbackRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+				const cancelFinish = () => finish();
+				this.activeFinish = cancelFinish;
+				// 初始 20s 兜底，元数据就绪后收紧到真实时长 + 2.5s，防止自动播放挂起导致 Promise 永不结束。
+				safetyTimer = setTimeout(() => finish(), 20000);
+				audio.onloadedmetadata = () => {
+					if (settled) return;
+					if (Number.isFinite(audio.duration) && audio.duration > 0) {
+						if (safetyTimer !== null) clearTimeout(safetyTimer);
+						const ms = Math.ceil((audio.duration / effectiveRate) * 1000);
+						safetyTimer = setTimeout(() => finish(), Math.max(4000, ms + 2500));
+					}
+				};
+				audio.playbackRate = effectiveRate;
 				audio.onended = () => finish();
 				audio.onerror = () => finish(new Error("audio-playback-failed"));
 				audio.play().catch((err) => finish(err));

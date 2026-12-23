@@ -28,8 +28,7 @@
  * `anchor` 必须在文件里**恰好出现一次**（否则报 ANCHOR-MISS 退出）——
  * 避免"变异静默没生效、对照假绿"（本项目踩过）。
  */
-import { execFileSync } from "node:child_process";
-import fs from "node:fs";
+import { runMutationSuite } from "./_mutate-runner.mjs";
 
 const SMALL_TALK = "src/client/core/small-talk.js";
 const CONTROLLER = "src/client/core/controller.js";
@@ -102,8 +101,8 @@ const MUTATIONS = [
 	{
 		file: CONTROLLER,
 		name: "接线：sleep 先睡后念（`sleep()` 会 cancel 播报 → 告别根本没出声）",
-		anchor: "\t\tawait this.speakAside(hit.reply);\n\n\t\t// `sleep`：念完再睡",
-		replacement: "\t\tif (hit.action === \"sleep\") this.sleep();\n\t\tawait this.speakAside(hit.reply);\n\n\t\t// `sleep`：念完再睡",
+		anchor: "\t\tawait this.speakAside(hit.reply, { interruptible: true });\n\n\t\t// `sleep`：念完再睡",
+		replacement: "\t\tif (hit.action === \"sleep\") this.sleep();\n\t\tawait this.speakAside(hit.reply, { interruptible: true });\n\n\t\t// `sleep`：念完再睡",
 	},
 	{
 		file: CONTROLLER,
@@ -125,96 +124,4 @@ const MUTATIONS = [
 	},
 ];
 
-const FILES = [SMALL_TALK, CONTROLLER];
-const originals = new Map();
-for (const file of FILES) originals.set(file, fs.readFileSync(file, "utf8"));
-
-/** 还原（每条变异跑完立刻还原，避免串联污染）。 */
-function restoreAll() {
-	for (const [file, text] of originals) fs.writeFileSync(file, text, "utf8");
-}
-
-function runTests() {
-	try {
-		execFileSync(process.execPath, ["--test", TEST], { stdio: "pipe" });
-		return { ok: true, out: "" };
-	} catch (error) {
-		return { ok: false, out: `${error.stdout ?? ""}${error.stderr ?? ""}` };
-	}
-}
-
-/**
- * 数"变红的断言条数"。
- *
- * ## 为什么不能只数 `# FAIL `
- *
- * 测试文件里有两处 `failures.push`，其中**词表查重**那一处刻意不打印
- * `FAIL` 行（它是在循环里直接 push 的）。只数 `# FAIL ` 会把这种情况
- * 记成"0 处变红"，看起来像"变异生效了但没有任何断言管它" —— 实际上
- * 它是被抓住的（汇总行里有条数）。所以优先读汇总行的数字。
- */
-function countFailed(out) {
-	const summary = out.match(/(\d+) 项失败/);
-	if (summary !== null) return Number(summary[1]);
-	return (out.match(/# FAIL /g) ?? []).length;
-}
-
-let failures = 0;
-
-// 基线：未变异时必须全绿（否则下面的对照没有意义）。
-const baseline = runTests();
-if (!baseline.ok) {
-	console.error("基线就是红的 —— 先修好再跑负向对照");
-	console.error(baseline.out.slice(-2000));
-	process.exit(1);
-}
-console.log("基线：全绿 ✓\n");
-
-for (const mutation of MUTATIONS) {
-	const original = originals.get(mutation.file);
-	const hits = original.split(mutation.anchor).length - 1;
-	if (hits !== 1) {
-		console.error(`ANCHOR-MISS: 「${mutation.name}」在 ${mutation.file} 命中 ${hits} 次（必须恰好 1 次）`);
-		failures += 1;
-		continue;
-	}
-	fs.writeFileSync(mutation.file, original.replace(mutation.anchor, mutation.replacement), "utf8");
-	const result = runTests();
-	restoreAll();
-	if (mutation.expectCatch === false) {
-		// 已知不可达：**必须仍然全绿**。若它反而变红了，说明有人把上面
-		// 那两道守卫之一拆了 —— 那时这条变异变成可达的，应当升级成正式断言。
-		if (result.ok) {
-			console.log(`○ 「${mutation.name}」→ 仍然全绿（与注释里的不可达判定一致）`);
-		} else {
-			console.error(`✗ 「${mutation.name}」居然变红了 —— 它现在是可达的，请把它升级成正式断言`);
-			failures += 1;
-		}
-	} else if (result.ok) {
-		console.error(`✗ 假绿：「${mutation.name}」改完测试**仍然全绿** —— 对应断言无效`);
-		failures += 1;
-	} else {
-		console.log(`✓ 「${mutation.name}」→ ${countFailed(result.out)} 处变红`);
-	}
-}
-
-// 确保还原干净。
-restoreAll();
-for (const [file, text] of originals) {
-	if (fs.readFileSync(file, "utf8") !== text) {
-		console.error(`还原失败：${file} 与原始不一致`);
-		process.exit(1);
-	}
-}
-const finalCheck = runTests();
-if (!finalCheck.ok) {
-	console.error("还原后测试不是绿的 —— 文件可能被改坏了");
-	process.exit(1);
-}
-
-console.log("");
-if (failures > 0) {
-	console.error(`${failures} 条变异没被抓住（假绿）`);
-	process.exit(1);
-}
-console.log(`全部 ${MUTATIONS.length} 条变异都被抓住，且还原后全绿 ✓`);
+runMutationSuite({ files: [SMALL_TALK, CONTROLLER], tests: TEST, mutations: MUTATIONS, unit: "处变红" });

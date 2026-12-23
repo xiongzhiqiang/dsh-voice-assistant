@@ -2622,6 +2622,7 @@ export class VoiceController {
 			lastAnswer: this.snapshot.answer,
 			workers: this.config.routing?.workers ?? [],
 			pendingDelegations: this.snapshot.pendingDelegations ?? 0,
+			wakeWord: this.config.wake?.word,
 		});
 		if (hit === null) return false;
 

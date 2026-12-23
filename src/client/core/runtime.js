@@ -142,31 +142,66 @@ export function warn(...args) {
 	console.warn("[壹号]", ...args);
 }
 
+/** 客户端请求默认超时（毫秒）：避免宿主重启或断流时 fetch 永久挂死状态机。 */
+const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
+
 /**
- * 调本机 API。
+ * 调本机 API（带超时与可选外部 AbortSignal）。
  *
  * @param path - 相对前缀的路径，如 `/polish`。
- * @param options - `{ method, body, headers }`。
+ * @param options - `{ method, body, headers, timeoutMs?, signal? }`。
  * @returns 解析后的响应；非 2xx 时抛错（`error` 字段作为 message）。
  */
 async function request(path, options = {}) {
-	const response = await fetch(`${API_PREFIX}${path}`, {
-		method: options.method ?? "POST",
-		headers: options.headers,
-		body: options.body,
-	});
-	if (!response.ok) {
-		let detail = `http-${response.status}`;
-		try {
-			const payload = await response.json();
-			if (typeof payload?.error === "string") detail = payload.error;
-			if (typeof payload?.detail === "string") detail += `: ${payload.detail}`;
-		} catch {
-			// 响应不是 JSON（例如 405 纯文本），保留状态码即可。
+	const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+		? options.timeoutMs
+		: DEFAULT_REQUEST_TIMEOUT_MS;
+	const externalSignal = options.signal ?? null;
+	let controller = null;
+	let timer = null;
+	let onExternalAbort = null;
+	if (typeof AbortController === "function") {
+		controller = new AbortController();
+		if (externalSignal?.aborted) {
+			controller.abort(externalSignal.reason);
+		} else if (externalSignal && typeof externalSignal.addEventListener === "function") {
+			onExternalAbort = () => controller.abort(externalSignal.reason);
+			externalSignal.addEventListener("abort", onExternalAbort, { once: true });
 		}
-		throw new Error(detail);
+		timer = setTimeout(() => {
+			try {
+				controller.abort(new Error("request-timeout"));
+			} catch {
+				controller.abort();
+			}
+		}, timeoutMs);
 	}
-	return response;
+	try {
+		const fetchInit = {
+			method: options.method ?? "POST",
+			headers: options.headers,
+			body: options.body,
+		};
+		if (controller !== null) fetchInit.signal = controller.signal;
+		const response = await fetch(`${API_PREFIX}${path}`, fetchInit);
+		if (!response.ok) {
+			let detail = `http-${response.status}`;
+			try {
+				const payload = await response.json();
+				if (typeof payload?.error === "string") detail = payload.error;
+				if (typeof payload?.detail === "string") detail += `: ${payload.detail}`;
+			} catch {
+				// 响应不是 JSON（例如 405 纯文本），保留状态码即可。
+			}
+			throw new Error(detail);
+		}
+		return response;
+	} finally {
+		if (timer !== null) clearTimeout(timer);
+		if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === "function") {
+			externalSignal.removeEventListener("abort", onExternalAbort);
+		}
+	}
 }
 
 /**
@@ -237,6 +272,7 @@ export async function asrTranscribe(engine, audioBase64, language = "auto") {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ engine, audioBase64, language }),
+		timeoutMs: 30000,
 	});
 	return response.json();
 }
@@ -255,6 +291,7 @@ export async function asrTranscribeWav(engine, wavBytes, language = "auto") {
 		method: "POST",
 		headers: { "content-type": "audio/wav" },
 		body: wavBytes,
+		timeoutMs: 30000,
 	});
 	return response.json();
 }
@@ -272,6 +309,7 @@ export async function asrWarm(engine = "") {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify(body),
+			timeoutMs: 60000,
 		});
 		return await response.json();
 	} catch (error) {
@@ -402,7 +440,7 @@ export async function closeSession(workerId, sessionId) {
  */
 export async function reports(after) {
 	const query = after === undefined || after === null ? "" : `?after=${encodeURIComponent(String(after))}`;
-	const response = await request(`/reports${query}`, { method: "GET" });
+	const response = await request(`/reports${query}`, { method: "GET", timeoutMs: 8000 });
 	return response.json();
 }
 
@@ -419,7 +457,7 @@ export async function reports(after) {
  */
 export async function interactions(after) {
 	const query = after === undefined || after === null ? "" : `?after=${encodeURIComponent(String(after))}`;
-	const response = await request(`/interactions${query}`, { method: "GET" });
+	const response = await request(`/interactions${query}`, { method: "GET", timeoutMs: 8000 });
 	return response.json();
 }
 
@@ -556,7 +594,7 @@ export async function tasks() {
  */
 export async function activities() {
 	try {
-		const response = await request("/activities", { method: "GET" });
+		const response = await request("/activities", { method: "GET", timeoutMs: 8000 });
 		return await response.json();
 	} catch {
 		return null;
@@ -577,6 +615,7 @@ export async function transcribe(blob, language) {
 			"x-voice-language": language,
 		},
 		body: blob,
+		timeoutMs: 30000,
 	});
 	return response.json();
 }
@@ -584,13 +623,16 @@ export async function transcribe(blob, language) {
 /**
  * 请求上游合成（仅 http 引擎使用）。
  * @param text - 要念的文本。
+ * @param options - `{ signal? }`。
  * @returns `{ blob }`。
  */
-export async function synthesize(text) {
+export async function synthesize(text, options = {}) {
 	const response = await request("/tts", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ text }),
+		timeoutMs: 12000,
+		signal: options?.signal ?? null,
 	});
 	return { blob: await response.blob() };
 }
@@ -598,7 +640,7 @@ export async function synthesize(text) {
 /**
  * 请求本机 WAV 合成（Windows SAPI5 宿主直出 WAV，供 WebAudio 播放与信号级回音相减）。
  * @param text - 要念的文本。
- * @param options - `{ rate?, voice? }`。
+ * @param options - `{ rate?, voice?, signal? }`。
  * @returns `{ blob }`。
  */
 export async function synthesizeLocal(text, options = {}) {
@@ -610,6 +652,8 @@ export async function synthesizeLocal(text, options = {}) {
 			rate: options.rate ?? 1,
 			voice: options.voice ?? "",
 		}),
+		timeoutMs: 12000,
+		signal: options?.signal ?? null,
 	});
 	return { blob: await response.blob() };
 }
@@ -620,7 +664,7 @@ export async function synthesizeLocal(text, options = {}) {
  */
 export async function health() {
 	try {
-		const response = await request("/health", { method: "GET" });
+		const response = await request("/health", { method: "GET", timeoutMs: 8000 });
 		return await response.json();
 	} catch {
 		return null;
