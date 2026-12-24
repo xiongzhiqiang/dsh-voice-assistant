@@ -1404,8 +1404,13 @@ export class VoiceController {
 		if (this.snapshot.engine === "sensevoice" || this.snapshot.engine === "http") {
 			void this.warmAsr();
 		}
-		// 若之前已有委托在途（例如休眠/停用期间提交的），恢复后继续取汇报。
-		if (this.interactionQueue.length > 0 || this.snapshot.pendingDelegations > 0) {
+		// 若启用了专家路由或已有委托在途（含宿主侧根助手通过 delegate_task 投递的任务），
+		// 尽早拉起互动/汇报轮询并锚定游标，确保专家完成汇报与权限审批不会漏播。
+		if (
+			this.config.routing?.enabled === true ||
+			this.interactionQueue.length > 0 ||
+			this.snapshot.pendingDelegations > 0
+		) {
 			this.startReportPolling();
 			this.pollReports();
 			this.pollInteractions();
@@ -4186,12 +4191,8 @@ export class VoiceController {
 
 		const speech = String(payload?.speech ?? "").trim();
 
-		if (kind === "query" || kind === "list") {
-			this.recordTaskRef(kind, {
-				short: payload?.short ?? null,
-				total: payload?.total ?? null,
-				found: payload?.found === true,
-			});
+		if (kind === "query") {
+			this.recordTaskRef("query", { short: payload?.short, found: payload?.found === true });
 			if (speech !== "") {
 				this.pushHistory("assistant", speech);
 				await this.speakAside(speech, { interruptible: true });
@@ -4771,6 +4772,11 @@ export class VoiceController {
 			log("丢弃标记已超期，按正常回答处理");
 		}
 
+		// 宿主侧根助手可能在本轮通过 delegate_task 直接向专家投递了任务：
+		// 若路由开启且轮询尚未启动，立即补起轮询。
+		if (this.config.routing?.enabled === true && this.reportTimer === null) {
+			this.startReportPolling();
+		}
 		const reason = payload?.reason;
 		const kind = reason !== null && typeof reason === "object" ? String(reason.kind ?? "") : "";
 		const isError = kind === "error";

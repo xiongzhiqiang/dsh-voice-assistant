@@ -50,6 +50,9 @@ import { createLocalAsr } from "./lib/asr/runtime.js";
 import { createLocalTts } from "./lib/tts-local.js";
 import { describeEnvDeclarations } from "./lib/env-check.js";
 import { createTaskStore } from "./lib/task-store.js";
+import { registerTaskQueryTool } from "./lib/task-db-tool.js";
+import { registerExpertSessionTool } from "./lib/expert-session-tool.js";
+import { registerExpertDelegateTool } from "./lib/expert-delegate-tool.js";
 
 /** 插件名（fiber 诊断与日志前缀）。 */
 export const name = "dsh-voice-assistant";
@@ -331,6 +334,12 @@ export function apply(ctx, config = {}) {
 	 * 工具；health 可见，`{mounted,id?|reason?}`）。
 	 */
 	let presetStatus = null;
+	/** 根 agent 只读任务库查询工具（`query_tasks`）挂载结果（health 可见）。 */
+	let taskDbToolStatus = null;
+	/** 根 agent 新开专家会话工具（`open_expert_session`）挂载结果（health 可见）。 */
+	let expertSessionToolStatus = null;
+	/** 根 agent 专家任务投递工具（`delegate_task`）挂载结果（health 可见）。 */
+	let expertDelegateToolStatus = null;
 
 	/**
 	 * 宿主自省：客户端据此判断"这条能力到底可用不可用"，而不是先请求再失败。
@@ -352,6 +361,12 @@ export function apply(ctx, config = {}) {
 			agentError,
 			/** preset 挂载结果（`{mounted,id}` 或 `{mounted:false,reason}`）。 */
 			preset: presetStatus,
+			/** 常驻助手只读任务库查询工具挂载结果（`{registered,name,reason}`）。 */
+			taskDbTool: taskDbToolStatus,
+			/** 常驻助手新开专家会话工具挂载结果（`{registered,name,reason}`）。 */
+			expertSessionTool: expertSessionToolStatus,
+			/** 常驻助手专家任务投递工具挂载结果（`{registered,name,reason}`）。 */
+			expertDelegateTool: expertDelegateToolStatus,
 			memoryActive,
 			labeled,
 			/** 归档自愈：`{checked,archived,lifted,reason}` 或 null（未跑）。 */
@@ -372,6 +387,7 @@ export function apply(ctx, config = {}) {
 					model: row.model,
 					error: row.error,
 					archivedFix: row.archivedFix,
+					workspaceAttach: row.workspaceAttach ?? null,
 					preset: row.preset,
 					/** 技能声明与可用性（需求①：专家掌握哪些流程）。 */
 					skills: row.skills ?? null,
@@ -424,6 +440,12 @@ export function apply(ctx, config = {}) {
 				memoryActive,
 				/** V2.5 需求 2：任务进度段是否进了助手上下文（`false` 时看 reason）。 */
 				taskMemory: { active: taskMemoryActive, reason: taskMemoryReason },
+				/** 只读任务库查询工具是否已挂到常驻助手（按需查库组织回答）。 */
+				taskDbTool: taskDbToolStatus,
+				/** 新开专家会话工具是否已挂到常驻助手。 */
+				expertSessionTool: expertSessionToolStatus,
+				/** 专家任务投递工具是否已挂到常驻助手。 */
+				expertDelegateTool: expertDelegateToolStatus,
 			},
 			sleep: { idleTimeoutMs: normalized.sleep.idleTimeoutMs, keepWakeWord: normalized.sleep.keepWakeWord },
 			wake: { word: normalized.wake.word, aliases: normalized.wake.aliases },
@@ -465,6 +487,7 @@ export function apply(ctx, config = {}) {
 		store: sessionStore,
 		normalized,
 		delegation,
+		skillCatalog,
 		getScope: () => agentLoopScope,
 		ctx,
 		workerOf: (id) => normalized.routing.workers.find((w) => w.id === id) ?? null,
@@ -600,9 +623,26 @@ export function apply(ctx, config = {}) {
 
 			// V2.4.5：根 agent 用**独立的 rootPreset**（默认 none），专家仍用
 			// normalized.agent.preset（standard）。助手只理解/分发/跟进/汇总，
-			// 不给自己挂文件/命令工具；否则提示词的边界会被工具能力架空。
+			// 不给自己挂文件/命令工具；仅通过 `attachTools` 挂载三个受控作用域工具：
+			// 1) `query_tasks`（只读查询 SQLite 任务数据库）；
+			// 2) `open_expert_session`（查看或为指定专家新开活跃会话）；
+			// 3) `delegate_task`（把任务正式投递到专家活跃会话或新开活跃会话并落库）。
 			const rootConfig = { ...normalized, agent: { ...normalized.agent, preset: normalized.agent.rootPreset } };
-			ensurePersistentAgent(scope, rootConfig)
+			ensurePersistentAgent(scope, rootConfig, {
+				attachTools: (agentCtx) => ({
+					taskDb: registerTaskQueryTool(agentCtx, taskStore, {
+						getWorkers: () => normalized.routing.workers,
+					}),
+					expertSession: registerExpertSessionTool(agentCtx, sessionManager, {
+						getWorkers: () => normalized.routing.workers,
+					}),
+					expertDelegate: registerExpertDelegateTool(agentCtx, {
+						delegation,
+						sessionManager,
+						getWorkers: () => normalized.routing.workers,
+					}),
+				}),
+			})
 				.then((result) => {
 					settled = true;
 					if (result === null) {
@@ -612,6 +652,30 @@ export function apply(ctx, config = {}) {
 					}
 				agentRef = result;
 				presetStatus = result.preset;
+				taskDbToolStatus = result.tools?.taskDb ?? null;
+				expertSessionToolStatus = result.tools?.expertSession ?? null;
+				expertDelegateToolStatus = result.tools?.expertDelegate ?? null;
+				if (taskDbToolStatus?.registered === true) {
+					scope.logger?.info?.(`voice-assistant: 常驻助手已挂只读任务库查询工具 ${taskDbToolStatus.name}`);
+				} else if (taskDbToolStatus !== null) {
+					scope.logger?.warn?.(
+						`voice-assistant: 只读任务库查询工具未挂载（${taskDbToolStatus.reason || "unknown"}）`,
+					);
+				}
+				if (expertSessionToolStatus?.registered === true) {
+					scope.logger?.info?.(`voice-assistant: 常驻助手已挂专家会话工具 ${expertSessionToolStatus.name}`);
+				} else if (expertSessionToolStatus !== null) {
+					scope.logger?.warn?.(
+						`voice-assistant: 专家会话工具未挂载（${expertSessionToolStatus.reason || "unknown"}）`,
+					);
+				}
+				if (expertDelegateToolStatus?.registered === true) {
+					scope.logger?.info?.(`voice-assistant: 常驻助手已挂专家任务投递工具 ${expertDelegateToolStatus.name}`);
+				} else if (expertDelegateToolStatus !== null) {
+					scope.logger?.warn?.(
+						`voice-assistant: 专家任务投递工具未挂载（${expertDelegateToolStatus.reason || "unknown"}）`,
+					);
+				}
 				if (result.preset?.mounted === true) {
 					scope.logger?.info?.(`voice-assistant: 常驻 agent 已挂 preset「${result.preset.id}」（文件/命令工具可用）`);
 				} else if (normalized.agent.rootPreset !== "none") {

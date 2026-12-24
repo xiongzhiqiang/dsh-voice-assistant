@@ -1,7 +1,7 @@
 /** 宿主半纯函数的快速自检（不依赖 DSH 运行时）。 */
 import { normalizeConfig, clientConfig } from "../lib/config.js";
 import { quickClean, looksLikeRewrite, STYLE_PROMPTS } from "../lib/polish.js";
-import { ensureSessionNotArchived } from "../lib/identity.js";
+import { ensureSessionNotArchived, ensureSessionNonBlank, attachSessionToWorkspace } from "../lib/identity.js";
 import { normalizeWorkers, workerTargets, DEFAULT_WORKERS } from "../lib/workers.js";
 import { parseRouteOutput } from "../lib/router.js";
 import { mountAgentPreset, composeAgentScope } from "../lib/agent.js";
@@ -303,6 +303,33 @@ check("标注下发给客户端（面板要显示）", clientConfig(normalizeCon
 		const outcome = await ensureSessionNotArchived(ctx, "session-x", { attempts: 5, intervalMs: 1 });
 		check("自愈：能等晚到的服务", outcome.lifted, true);
 	}
+
+	// ⑧ 侧边栏可见性：ensureSessionNonBlank 写入平衡 1-based turn 空轮且幂等
+	{
+		const appended = [];
+		const fakeAgent = {
+			session: {
+				snapshotEvents: () => appended.slice(),
+				append: (type, data) => appended.push({ type, data }),
+			},
+		};
+		const r1 = ensureSessionNonBlank(fakeAgent);
+		check("非空白标记：首次写入 turn/start + turn/end", r1.marked === true && appended.length === 2 && appended[0].type === "turn/start" && appended[0].data.turn === 1 && appended[1].type === "turn/end" && appended[1].data.turn === 1, true);
+		const r2 = ensureSessionNonBlank(fakeAgent);
+		check("非空白标记：已有 turn/start 时幂等跳过", r2.marked === false && r2.alreadyNonBlank === true && appended.length === 2, true);
+	}
+
+	// ⑨ 工作区挂载：attachSessionToWorkspace 优先匹配 cwd 工作区且幂等
+	{
+		const attachedTo = [];
+		const ws1 = { id: "ws-1", path: "D:\\work\\other", sessionIds: [], attachSession: async (sid) => { attachedTo.push(["ws-1", sid]); ws1.sessionIds.unshift(sid); } };
+		const ws2 = { id: "ws-2", path: "D:\\work\\main", sessionIds: [], attachSession: async (sid) => { attachedTo.push(["ws-2", sid]); ws2.sessionIds.unshift(sid); } };
+		const wsCtx = { get: (k) => k === "workspaceRegistry" ? { list: () => [ws1, ws2] } : undefined };
+		const a1 = await attachSessionToWorkspace(wsCtx, "session-voice-worker-pathology-s1", "d:/work/main/", { attempts: 1 });
+		check("工作区挂载：按归一化 cwd 匹配目标工作区", a1.attached === true && a1.workspaceId === "ws-2" && a1.alreadyAttached === false, true);
+		const a2 = await attachSessionToWorkspace(wsCtx, "session-voice-worker-pathology-s1", "d:/work/main", { attempts: 1 });
+		check("工作区挂载：已挂载时幂等跳过不重复写", a2.attached === true && a2.alreadyAttached === true && attachedTo.length === 1, true);
+	}
 }
 
 // ── 规则清理 ──────────────────────────────────────────────────────────
@@ -454,14 +481,16 @@ check("null 输出返回 null", parseRouteOutput(null, known, "原文"), null);
 	// 反面断言：绝不能让模型理解成"拒绝此类请求"。这类请求恰恰是本助手
 	// 最该接的活（派给专家），写成拒绝就把核心功能砍了。
 	check("persona 明确不要因为敏感就拒绝", /不要因为话题敏感就拒绝或敷衍/.test(DEFAULT_PERSONA), true);
-	// 反向断言：**不能**让壹号去"派单"。它没有那个工具（派单发生在客户端，
-	// 在它收到消息之前），写进去只会诱发假承诺或自己上手聊。
-	check("persona 不让壹号去派单（它没有这个工具）", /把任务派给/.test(DEFAULT_PERSONA), false);
+	// 反向断言：绝不能让模型在没调工具时凭空承诺已派单；同时明确授予受控 delegate_task 权限。
+	check("persona 不再用旧口头话术诱发假派单", /把任务派给/.test(DEFAULT_PERSONA), false);
 	check("persona 改为可兑现的动作（请用户说明具体需求）", /请他说明具体要做什么/.test(DEFAULT_PERSONA), true);
 	check("persona 仍保留输出形态约束", /输出形态约束/.test(DEFAULT_PERSONA), true);
 	// V2.4.5：职责收窄。助手只理解/识别/分发/跟进/汇总，动手活归专家。
 	check("persona 写明工作范围四件事", /工作范围/.test(DEFAULT_PERSONA) && /识别语义/.test(DEFAULT_PERSONA) && /汇总结果/.test(DEFAULT_PERSONA), true);
 	check("persona 明令不操作文件/不生成报告/不调工具", /不操作文件或文件夹/.test(DEFAULT_PERSONA) && /不生成报告/.test(DEFAULT_PERSONA) && /不调用工具/.test(DEFAULT_PERSONA), true);
+	check("persona 明确授予只读 query_tasks 权限并禁止听到任务就机械罗列", /query_tasks/.test(DEFAULT_PERSONA) && /不要一听到「任务」这个词就机械罗列所有任务/.test(DEFAULT_PERSONA), true);
+	check("persona 明确授予专家新开活跃会话权限 open_expert_session", /open_expert_session/.test(DEFAULT_PERSONA) && /新开活跃会话/.test(DEFAULT_PERSONA), true);
+	check("persona 明确授予专家任务投递权限 delegate_task 且禁止空口宣称已投递", /delegate_task/.test(DEFAULT_PERSONA) && /严禁在未调用 delegate_task/.test(DEFAULT_PERSONA), true);
 	check("persona 不再宣称通用执行能力", /通用执行能力/.test(DEFAULT_PERSONA), false);
 	check("persona 不再让助手直接调用工具", /需要执行操作时直接调用工具/.test(DEFAULT_PERSONA), false);
 	check("general 描述不再把通用执行当卖点", /通用执行/.test(general.description), false);

@@ -21,7 +21,18 @@ import { parseTaskListQuery, renderProgressSpeech, TASK_STATUS } from "../lib/ta
 import { installApiRoutes, API_PREFIX } from "../lib/routes.js";
 import { installAvatarRoutes } from "../lib/avatars.js";
 import { normalizeConfig } from "../lib/config.js";
+import { createTaskStore } from "../lib/task-store.js";
+import { createTaskQueryTool, registerTaskQueryTool, TASK_DB_TOOL_NAME } from "../lib/task-db-tool.js";
+import { createExpertSessionTool, registerExpertSessionTool, EXPERT_SESSION_TOOL_NAME } from "../lib/expert-session-tool.js";
+import { createExpertDelegateTool, registerExpertDelegateTool, EXPERT_DELEGATE_TOOL_NAME } from "../lib/expert-delegate-tool.js";
+import { createExpertSessionStore } from "../lib/expert-sessions.js";
+import { createSessionManager } from "../lib/session-manager.js";
+import { composeAgentScope } from "../lib/agent.js";
+import { ensureSessionNonBlank } from "../lib/identity.js";
 import { EventEmitter } from "node:events";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const failures = [];
 const check = (name, actual, expected) => {
@@ -1010,28 +1021,7 @@ console.log("── 15. 语音确认快响应与 SQLite 任务查询 ──");
 				delegated.push([id, task]);
 				return { ok: true, short: 7, openedSession: false };
 			},
-			taskRef: async (text) => {
-				const q = parseTaskListQuery(text);
-				if (q.kind === "list") {
-					return {
-						ok: true,
-						kind: "list",
-						found: true,
-						total: 2,
-						speech: renderProgressSpeech(
-							{
-								total: 2,
-								items: [
-									{ short: 7, workerId: "pathology", label: "小理 · 病理分析", task: "分析脑肿瘤切片", status: TASK_STATUS.RUNNING },
-									{ short: 6, workerId: "genetic", label: "小因 · 基因分析", task: "整理基因突变数据", status: TASK_STATUS.USER_CONFIRMED },
-								],
-							},
-							{ maxDetail: 5, includeTaskSnippet: true },
-						),
-					};
-				}
-				return { ok: true, kind: "none" };
-			},
+			taskRef: async () => ({ ok: true, kind: "none" }),
 		},
 	});
 	ctrl.engine = {
@@ -1065,18 +1055,14 @@ console.log("── 15. 语音确认快响应与 SQLite 任务查询 ──");
 	check("确认完成后恢复常规 VAD 档", wakeModes.at(-1), false);
 	check("确认派单后给用户播报任务号语音回执", spoken.at(-1)?.includes("任务7") && spoken.at(-1)?.includes("病理分析"), true);
 
-	// (B) SQLite 任务列表与任务进度查询
-	check("查询 sqlite 任务列表和进度命中 list", parseTaskListQuery("查询sqlite中的任务列表和任务进度").kind, "list");
-	check("查询 sqlite 自动含已完成历史任务", parseTaskListQuery("查询sqlite中的任务列表和任务进度").includeConfirmed, true);
-	check("有哪些任务命中 list", parseTaskListQuery("有哪些任务").kind, "list");
-	check("有任务吗命中 list 且不被闲聊规则库吞掉", parseTaskListQuery("有任务吗").kind === "list" && classifySmallTalk("有任务吗") === null, true);
-	check("新建派单指令不被误拦截为列表查询", parseTaskListQuery("帮我把切片分析任务派给病理专家").kind, "none");
-	check("带具体编号的查询让路给单任务 parseTaskRef", parseTaskListQuery("任务6怎么样了").kind, "none");
-
-	const beforeListSpoken = spoken.length;
+	// (B) 泛化「任务」问句不再硬拦截罗列全部任务：交给主对话链路，由助手按需调用 query_tasks 查库组织回复
+	let routedTexts = [];
+	ctrl.runCommand = async (t) => { routedTexts.push(t); };
+	const beforeTaskQuerySpoken = spoken.length;
 	await ctrl.handleTurnCommit({ text: "查询sqlite中的任务列表和任务进度", reason: "silence" });
-	check("控制器直查 SQLite 任务列表并语音播报", spoken.length > beforeListSpoken, true);
-	check("播报内容含具体任务号与已确认状态", spoken.at(-1)?.includes("任务7") && spoken.at(-1)?.includes("已确认完成"), true);
+	check("泛化任务查询不触发机械全量播报", spoken.length, beforeTaskQuerySpoken);
+	check("泛化任务查询正常进入助手对话链路（由 query_tasks 按需查库）", routedTexts.at(-1), "查询sqlite中的任务列表和任务进度");
+	check("「有任务吗」不被闲聊规则库吞掉", classifySmallTalk("有任务吗"), null);
 	ctrl.dispose();
 }
 
@@ -1538,6 +1524,459 @@ console.log("── 19. 审计加固回归（路由/缓存/TTS/动态唤醒词/A
 		check("AEC 长录音 8s 耗时可控 (< 300ms)", elapsedMs < 300, true);
 		check("AEC 快路径无损保留非重叠尾段用户人声", outTailRms >= origTailRms * 0.95, true);
 	}
+}
+
+// ── 20. 任务数据库只读查询工具（query_tasks）与「不因听到任务就罗列全部」回归 ──
+console.log("── 20. 任务数据库只读权限（query_tasks）与防机械罗列 ──");
+{
+	const tmpDir = mkdtempSync(join(tmpdir(), "xfv-task-tool-"));
+	const store = createTaskStore({ file: join(tmpDir, "tasks.db") });
+	const workers = [
+		{ id: "general", label: "壹号 · 常驻助手", description: "常驻调度与任务进度问答" },
+		{ id: "pathology", label: "小理 · 病理分析", description: "病理切片读片与肿瘤分析" },
+		{ id: "genetic", label: "小因 · 基因分析", description: "基因变异注释与临床分级" },
+	];
+
+	const t1 = store.createTask({
+		workerId: "pathology",
+		label: "小理 · 病理分析",
+		task: "分析脑胶质瘤病理切片 WSI_01",
+		status: TASK_STATUS.ENV_OK,
+	}).task;
+	store.setStatus(t1.id, TASK_STATUS.RUNNING, { detail: "开始读片" });
+
+	const t2 = store.createTask({
+		workerId: "genetic",
+		label: "小因 · 基因分析",
+		task: "注释 EGFR_L858R 100% 测序位点",
+		status: TASK_STATUS.ENV_OK,
+	}).task;
+	store.setStatus(t2.id, TASK_STATUS.RUNNING);
+	store.setStatus(t2.id, TASK_STATUS.RUN_DONE, { summary: "检出致病突变 EGFR L858R", result: "完整基因报告正文..." });
+	store.setStatus(t2.id, TASK_STATUS.ANNOUNCED);
+	store.setStatus(t2.id, TASK_STATUS.USER_CONFIRMED);
+
+	const t3 = store.createTask({
+		workerId: "pathology",
+		label: "小理 · 病理分析",
+		task: "复核肺腺癌切片分级",
+		status: TASK_STATUS.ENV_OK,
+	}).task;
+	store.setStatus(t3.id, TASK_STATUS.RUNNING);
+	store.setStatus(t3.id, TASK_STATUS.RUN_FAILED, { reason: "切片文件缺失", detail: "路径不存在" });
+
+	// (A) /tasks/ref 绝不拦截不含具体编号的「任务」问句（返回 kind: "none"），只处理明确编号点名
+	let refHandler = null;
+	const refCtx = {
+		get: (name) => name === "webServer" ? { register: (entry) => { refHandler = entry.handler; return () => {}; } } : undefined,
+		logger: () => ({ info() {}, warn() {}, error() {} }),
+	};
+	installApiRoutes(refCtx, normalizeConfig({}), () => ({ capabilities: {} }), null, null, null, null, null, store, null);
+	const postTaskRef = async (text) => {
+		const req = new EventEmitter();
+		req.method = "POST";
+		req.url = `${API_PREFIX}/tasks/ref`;
+		req.headers = {};
+		req.destroy = () => {};
+		let code = 0;
+		let raw = "";
+		const res = {
+			writeHead(c) { code = c; },
+			end(d = "") { raw = Buffer.isBuffer(d) ? d.toString("utf8") : String(d); },
+		};
+		const done = refHandler(req, res);
+		queueMicrotask(() => {
+			req.emit("data", Buffer.from(JSON.stringify({ text })));
+			req.emit("end");
+		});
+		await done;
+		return { code, json: JSON.parse(raw) };
+	};
+	for (const sentence of [
+		"有哪些任务",
+		"查一下任务进度",
+		"查询sqlite中的任务列表和任务进度",
+		"帮我看看病理专家最近做的任务结果",
+		"任务失败的原因是什么",
+	]) {
+		const r = await postTaskRef(sentence);
+		check(`/tasks/ref 不拦截泛化问句「${sentence}」`, r.code === 200 && r.json.kind === "none", true);
+	}
+	const numbered = await postTaskRef(`任务${t1.short}怎么样了`);
+	check("/tasks/ref 仍精准处理明确编号点名查询", numbered.code === 200 && numbered.json.kind === "query" && numbered.json.found === true, true);
+
+	// (B) 只读工具 query_tasks：summary / list / detail / search 全能力验证
+	const tool = createTaskQueryTool(store, { getWorkers: () => workers });
+	check("query_tasks 工具名正确", tool.name, TASK_DB_TOOL_NAME);
+
+	const sumRes = await tool.execute({ action: "summary" });
+	check("summary 返回总条数 3 与未了结 2", sumRes.ok && sumRes.dbTotal === 3 && sumRes.dbOpen === 2 && sumRes.matchedTotal === 2, true);
+
+	const failedRes = await tool.execute({ action: "list", status: "failed" });
+	check("list(status=failed) 仅返回失败任务", failedRes.returned === 1 && failedRes.items[0].short === t3.short, true);
+
+	const byChineseWorker = await tool.execute({ action: "list", worker: "病理", status: "all" });
+	check("list(worker=病理) 按中文名精准筛出病理专家任务", byChineseWorker.returned === 2 && byChineseWorker.items.every((i) => i.workerId === "pathology"), true);
+
+	const detailRes = await tool.execute({ action: "detail", short: t2.short });
+	check("detail 返回历史任务的完整摘要、结果与时间线", detailRes.found && detailRes.task.summary.includes("EGFR L858R") && detailRes.timeline.length >= 4, true);
+
+	const searchRes = await tool.execute({ action: "search", keyword: "100%" });
+	check("search 安全转义百分号并检索到已完成历史任务", searchRes.returned === 1 && searchRes.items[0].short === t2.short, true);
+
+	const missingRes = await tool.execute({ action: "detail", short: 9999 });
+	check("detail 查不存在编号时温和返回 found=false", missingRes.ok && missingRes.found === false, true);
+
+	// (C) composeAgentScope 在 rootPreset=none 时仍成功挂载 query_tasks 只读工具
+	const registeredTools = [];
+	const mockAgentCtx = {
+		get: (name) => {
+			if (name === "tools") return { register: (def) => registeredTools.push(def) };
+			if (name === "systemPrompt") return { section() {}, getSectionOrder: () => 100 };
+			return undefined;
+		},
+	};
+	const rootCfg = normalizeConfig({ agent: { preset: "none" } });
+	const scopeOutcome = await composeAgentScope(mockAgentCtx, rootCfg, {
+		attachTools: (ctx) => registerTaskQueryTool(ctx, store, { getWorkers: () => workers }),
+	});
+	check("rootPreset=none 时仍成功挂载只读 query_tasks 工具", scopeOutcome.tools?.registered === true && registeredTools.length === 1 && registeredTools[0].name === "query_tasks", true);
+	check("rootPreset=none 不挂写文件/命令 preset", scopeOutcome.preset?.mounted, false);
+
+	// (D) 路由兜底：问某位专家的任务状态/失败原因落 general（由助手查库回复），新任务才派给专家
+	check("问病理专家任务失败原因兜底落 general", inferWorkerByMention("帮我查一下病理专家最近任务失败的原因", workers), "general");
+	check("问小理有哪些任务兜底落 general", inferWorkerByMention("小理那边有哪些任务在跑", workers), "general");
+	check("给病理专家派新任务仍落 pathology", inferWorkerByMention("让病理专家分析一下这份脑肿瘤切片", workers), "pathology");
+
+	store.close();
+}
+
+// ── 21. 助手新开专家会话权限（open_expert_session）与无会话投递自动新开活跃会话 ──
+console.log("── 21. 新开专家会话权限与无会话投递自动建活跃会话 ──");
+{
+	const tmpDir = mkdtempSync(join(tmpdir(), "xfv-exp-sess-tool-"));
+	const sessStore = createExpertSessionStore(tmpDir);
+	const taskStore = createTaskStore({ file: join(tmpDir, "tasks.db") });
+	const workers = [
+		{ id: "general", label: "壹号 · 常驻助手", description: "常驻调度" },
+		{ id: "pathology", label: "小理 · 病理分析", description: "病理切片分析" },
+		{ id: "genetic", label: "小因 · 基因分析", description: "基因变异分析" },
+	];
+
+	const slots = new Set();
+	const activeMap = new Map();
+	const submitted = [];
+	const mockDelegation = {
+		hasSlot: (id, sid) => slots.has(`${id}::${sid}`),
+		addWorker: (row) => {
+			slots.add(`${row.id}::${row.sessionId}`);
+			if (row.active === true) activeMap.set(row.id, row.sessionId);
+			return true;
+		},
+		setActiveSession: (id, sid) => {
+			if (!slots.has(`${id}::${sid}`)) return false;
+			activeMap.set(id, sid);
+			return true;
+		},
+		clearActiveSession: (id) => activeMap.delete(String(id ?? "")),
+		activeOf: (id) => activeMap.get(id) ?? "",
+		closeSession: (id, sid) => slots.delete(`${id}::${sid}`),
+		submit: (workerId, task, sessionId, opts = {}) => {
+			const sid = sessionId || activeMap.get(workerId) || "";
+			if (!slots.has(`${workerId}::${sid}`)) return { ok: false, error: "worker-unavailable" };
+			submitted.push({ workerId, task, sessionId: sid, taskId: opts.taskId ?? "" });
+			return { ok: true, jobId: opts.taskId || `job-${submitted.length}`, sessionId: sid, short: submitted.length };
+		},
+	};
+	const sessionMgr = createSessionManager({
+		store: sessStore,
+		normalized: { routing: { workers } },
+		delegation: mockDelegation,
+		getScope: () => null,
+		ctx: {},
+		workerOf: (id) => workers.find((w) => w.id === id) ?? null,
+		buildAgent: async (w, session) => ({
+			id: w.id,
+			sessionId: session.sessionId,
+			agent: { followup() {}, whenIdle: async () => {} },
+		}),
+	});
+
+	// (A) open_expert_session 工具能力：list + open（中文名/ID 均支持）
+	const sessTool = createExpertSessionTool(sessionMgr, { getWorkers: () => workers });
+	check("open_expert_session 工具名正确", sessTool.name, EXPERT_SESSION_TOOL_NAME);
+
+	const list0 = await sessTool.execute({ action: "list" });
+	check("初始无会话时 list 正确报告 hasActiveSession=false", list0.ok && list0.workers.every((w) => w.hasActiveSession === false), true);
+
+	const open1 = await sessTool.execute({ action: "open", worker: "病理", label: "胶质瘤专项" });
+	check("按中文关键词为病理专家新开活跃会话成功", open1.ok && open1.workerId === "pathology" && open1.status === "active" && open1.agentReady === true, true);
+	check("新开会话已写入注册表并设为活跃", sessStore.activeOf("pathology"), open1.sessionId);
+
+	const open2 = await sessTool.execute({ action: "open", worker: "小理", label: "肺腺癌复核" });
+	check("再次为同一专家新开会话时自动挂起旧活跃会话", open2.ok && open2.suspendedPrevious.includes(open1.sessionId) && sessStore.activeOf("pathology") === open2.sessionId, true);
+
+	const badWorker = await sessTool.execute({ action: "open", worker: "不存在的专家" });
+	check("未知专家返回 worker-not-found", badWorker.ok === false && badWorker.error === "worker-not-found", true);
+	const emptyWorker = await sessTool.execute({ action: "open" });
+	check("未传专家返回 worker-required", emptyWorker.ok === false && emptyWorker.error === "worker-required", true);
+
+	// (B) composeAgentScope 同时挂载 query_tasks 与 open_expert_session（保持 rootPreset=none）
+	const mountedTools = [];
+	const mockAgentCtx = {
+		get: (name) => {
+			if (name === "tools") return { register: (def) => mountedTools.push(def.name) };
+			if (name === "systemPrompt") return { section() {}, getSectionOrder: () => 100 };
+			return undefined;
+		},
+	};
+	const rootOutcome = await composeAgentScope(mockAgentCtx, normalizeConfig({ agent: { preset: "none" } }), {
+		attachTools: (ctx) => ({
+			taskDb: registerTaskQueryTool(ctx, taskStore, { getWorkers: () => workers }),
+			expertSession: registerExpertSessionTool(ctx, sessionMgr, { getWorkers: () => workers }),
+		}),
+	});
+	check("常驻助手在 rootPreset=none 下同时挂上 query_tasks 与 open_expert_session", rootOutcome.tools?.taskDb?.registered === true && rootOutcome.tools?.expertSession?.registered === true && mountedTools.includes("query_tasks") && mountedTools.includes("open_expert_session"), true);
+
+	// (C) 全投递链路无会话自动新开活跃会话：/delegate、/tasks/:id/append、/tasks/:id/reply(reopen)
+	let routeFn = null;
+	const routeCtx = {
+		get: (name) => name === "webServer" ? { register: (entry) => { routeFn = entry.handler; return () => {}; } } : undefined,
+		logger: () => ({ info() {}, warn() {}, error() {} }),
+	};
+	installApiRoutes(
+		routeCtx,
+		normalizeConfig({ routing: { enabled: true } }),
+		() => ({ capabilities: {} }),
+		mockDelegation,
+		null,
+		null,
+		sessionMgr,
+		null,
+		taskStore,
+		null,
+	);
+	const callApi = async (method, subPath, bodyObj) => {
+		const req = new EventEmitter();
+		req.method = method;
+		req.url = `${API_PREFIX}${subPath}`;
+		req.headers = {};
+		req.destroy = () => {};
+		let code = 0;
+		let raw = "";
+		const res = {
+			writeHead(c) { code = c; },
+			end(d = "") { raw = Buffer.isBuffer(d) ? d.toString("utf8") : String(d); },
+		};
+		const done = routeFn(req, res);
+		queueMicrotask(() => {
+			if (bodyObj !== undefined) req.emit("data", Buffer.from(JSON.stringify(bodyObj)));
+			req.emit("end");
+		});
+		await done;
+		return { code, json: raw ? JSON.parse(raw) : null };
+	};
+
+	// ① genetic 从未开过任何会话 → /delegate 投递时自动新开活跃会话并投递成功
+	check("投递前 genetic 没有任何会话", sessStore.listFor("genetic").sessions.length, 0);
+	const delRes = await callApi("POST", "/delegate", { worker: "genetic", task: "注释 BRCA1 变异位点" });
+	check("专家无会话时 /delegate 自动新开活跃会话并成功投递", delRes.code === 200 && delRes.json.ok === true && delRes.json.openedSession === true, true);
+	check("自动新开的活跃会话已写入注册表并承接任务", sessStore.activeOf("genetic") !== "" && submitted.at(-1)?.sessionId === sessStore.activeOf("genetic"), true);
+
+	// ② 挂起 genetic 当前活跃会话 → 追加历史任务（原 sessionId 已失效）自动新开活跃会话并重派成功
+	await sessionMgr.setStatus("genetic", sessStore.activeOf("genetic"), "suspended");
+	check("挂起后 genetic 无活跃会话", sessStore.activeOf("genetic"), "");
+	const oldTask = taskStore.createTask({
+		workerId: "genetic",
+		sessionId: "session-deleted-old",
+		label: "小因 · 基因分析",
+		task: "分析 BRCA1",
+		status: TASK_STATUS.ENV_OK,
+	}).task;
+	taskStore.setStatus(oldTask.id, TASK_STATUS.RUNNING);
+	const appendRes = await callApi("POST", `/tasks/${encodeURIComponent(oldTask.id)}/append`, { addition: "改用 hg38 参考基因组" });
+	check("原会话失效且无活跃会话时 /tasks/:id/append 自动新开活跃会话并重派成功", appendRes.code === 200 && appendRes.json.ok === true && appendRes.json.openedSession === true, true);
+
+	// ③ 挂起后对失败任务触发 reopen → 自动新开活跃会话并重跑成功
+	await sessionMgr.setStatus("genetic", sessStore.activeOf("genetic"), "suspended");
+	const failedTask = taskStore.createTask({
+		workerId: "genetic",
+		sessionId: "session-gone-2",
+		label: "小因 · 基因分析",
+		task: "分析 TP53",
+		status: TASK_STATUS.ENV_OK,
+	}).task;
+	taskStore.setStatus(failedTask.id, TASK_STATUS.RUNNING);
+	taskStore.setStatus(failedTask.id, TASK_STATUS.RUN_FAILED, { reason: "网络超时" });
+	const reopenRes = await callApi("POST", `/tasks/${encodeURIComponent(failedTask.id)}/reply`, { text: "重跑一下" });
+	check("原会话失效且无活跃会话时 /tasks/:id/reply(reopen) 自动新开活跃会话并重跑成功", reopenRes.code === 200 && reopenRes.json.ok === true && reopenRes.json.openedSession === true, true);
+
+	// (D) 路由兜底：要求给专家新开/查看会话落 general，不误当任务派给专家
+	check("给病理专家新开会话兜底落 general", inferWorkerByMention("帮我给病理专家新开一个会话", workers), "general");
+	check("查看小理会话状态兜底落 general", inferWorkerByMention("看看小理现在有没有活跃会话", workers), "general");
+
+	taskStore.close();
+}
+
+// ── 22. 根助手向专家会话正式投递任务工具（delegate_task） ──────────────────
+console.log("── 22. 根助手向专家会话正式投递任务（delegate_task） ──");
+{
+	const tmpDir = mkdtempSync(join(tmpdir(), "xfv-exp-del-tool-"));
+	const sessStore = createExpertSessionStore(tmpDir);
+	const taskStore = createTaskStore({ file: join(tmpDir, "tasks.db") });
+	const workers = [
+		{ id: "general", label: "壹号 · 常驻助手", description: "常驻调度" },
+		{ id: "pathology", label: "小理 · 病理分析", description: "病理切片分析" },
+		{ id: "genetic", label: "小因 · 基因分析", description: "基因变异分析" },
+	];
+
+	const slots = new Set();
+	const activeMap = new Map();
+	const submitted = [];
+	const mockDelegation = {
+		hasSlot: (id, sid) => slots.has(`${id}::${sid}`),
+		addWorker: (row) => {
+			slots.add(`${row.id}::${row.sessionId}`);
+			if (row.active === true) activeMap.set(row.id, row.sessionId);
+			return true;
+		},
+		setActiveSession: (id, sid) => {
+			if (!slots.has(`${id}::${sid}`)) return false;
+			activeMap.set(id, sid);
+			return true;
+		},
+		clearActiveSession: (id) => activeMap.delete(String(id ?? "")),
+		activeOf: (id) => activeMap.get(id) ?? "",
+		closeSession: (id, sid) => slots.delete(`${id}::${sid}`),
+		submit: (workerId, task, sessionId, opts = {}) => {
+			const sid = sessionId || activeMap.get(workerId) || "";
+			if (!slots.has(`${workerId}::${sid}`)) return { ok: false, error: "worker-unavailable" };
+			const created = taskStore.createTask({
+				workerId,
+				sessionId: sid,
+				label: workers.find((w) => w.id === workerId)?.label ?? workerId,
+				task,
+				status: TASK_STATUS.ENV_OK,
+			});
+			submitted.push({ workerId, task, sessionId: sid, jobId: created.task.id, short: created.task.short });
+			return {
+				ok: true,
+				jobId: created.task.id,
+				short: created.task.short,
+				workerId,
+				sessionId: sid,
+				label: workers.find((w) => w.id === workerId)?.label ?? workerId,
+			};
+		},
+	};
+	const sessionMgr = createSessionManager({
+		store: sessStore,
+		normalized: { routing: { workers } },
+		delegation: mockDelegation,
+		getScope: () => null,
+		ctx: {},
+		workerOf: (id) => workers.find((w) => w.id === id) ?? null,
+		buildAgent: async (w, session) => ({
+			id: w.id,
+			sessionId: session.sessionId,
+			agent: { followup() {}, whenIdle: async () => {} },
+		}),
+	});
+
+	const sessTool = createExpertSessionTool(sessionMgr, { getWorkers: () => workers });
+	const delTool = createExpertDelegateTool({
+		delegation: mockDelegation,
+		sessionManager: sessionMgr,
+		getWorkers: () => workers,
+	});
+	check("delegate_task 工具名正确", delTool.name, EXPERT_DELEGATE_TOOL_NAME);
+
+	// (A) 先 open_expert_session 新开活跃会话，再用 delegate_task 把任务投进这个新会话
+	const opened = await sessTool.execute({ action: "open", worker: "基因", label: "基因测试会话" });
+	check("先为小因新开活跃会话成功", opened.ok && opened.workerId === "genetic", true);
+	const d1 = await delTool.execute({ worker: "小因", task: "用测试输入文件跑一个测试分析" });
+	check(
+		"delegate_task 把任务准确投递进刚新开的活跃会话并生成任务编号",
+		d1.ok === true && d1.openedSession === false && d1.sessionId === opened.sessionId && d1.short === 1 && d1.taskCode === "任务1",
+		true,
+	);
+	check("投递记录已真实落入 SQLite 任务库", taskStore.listTasks({ workerId: "genetic" }).length, 1);
+
+	// (B) openNewSession=true 一步完成「新开活跃会话 + 投递任务」
+	const d2 = await delTool.execute({
+		worker: "病理",
+		task: "对脑肿瘤测试切片做分类评估",
+		openNewSession: true,
+		label: "病理测试评估",
+	});
+	check(
+		"openNewSession=true 一步新开活跃会话并投递成功",
+		d2.ok === true && d2.openedSession === true && d2.workerId === "pathology" && d2.sessionId === sessStore.activeOf("pathology") && d2.short === 2,
+		true,
+	);
+
+	// (C) 专家当前无活跃会话（已挂起）时 delegate_task 自动新开活跃会话再投递
+	await sessionMgr.setStatus("pathology", d2.sessionId, "suspended");
+	check("挂起后 pathology 无活跃会话", sessStore.activeOf("pathology"), "");
+	const d3 = await delTool.execute({ worker: "pathology", task: "补测第二份病理切片" });
+	check(
+		"无活跃会话时 delegate_task 自动新开活跃会话并投递",
+		d3.ok === true && d3.openedSession === true && d3.sessionId === sessStore.activeOf("pathology") && d3.sessionId !== d2.sessionId && d3.short === 3,
+		true,
+	);
+
+	// (D) 异常入参返回清晰错误
+	const bad1 = await delTool.execute({ worker: "不存在", task: "跑一下" });
+	check("未知专家返回 worker-not-found", bad1.ok === false && bad1.error === "worker-not-found", true);
+	const bad2 = await delTool.execute({ worker: "genetic", task: "" });
+	check("空任务返回 worker-and-task-required", bad2.ok === false && bad2.error === "worker-and-task-required", true);
+
+	// (E) composeAgentScope 在 rootPreset=none 下同时挂齐三个受控工具
+	const mountedNames = [];
+	const mockAgentCtx = {
+		get: (name) => {
+			if (name === "tools") return { register: (def) => mountedNames.push(def.name) };
+			if (name === "systemPrompt") return { section() {}, getSectionOrder: () => 100 };
+			return undefined;
+		},
+	};
+	const scopeRes = await composeAgentScope(mockAgentCtx, normalizeConfig({ agent: { preset: "none" } }), {
+		attachTools: (ctx) => ({
+			taskDb: registerTaskQueryTool(ctx, taskStore, { getWorkers: () => workers }),
+			expertSession: registerExpertSessionTool(ctx, sessionMgr, { getWorkers: () => workers }),
+			expertDelegate: registerExpertDelegateTool(ctx, {
+				delegation: mockDelegation,
+				sessionManager: sessionMgr,
+				getWorkers: () => workers,
+			}),
+		}),
+	});
+	check(
+		"rootPreset=none 下三件受控工具全部挂载成功且不挂文件/命令 preset",
+		scopeRes.preset?.mounted === false &&
+			scopeRes.tools?.taskDb?.registered === true &&
+			scopeRes.tools?.expertSession?.registered === true &&
+			scopeRes.tools?.expertDelegate?.registered === true &&
+			mountedNames.includes("query_tasks") &&
+			mountedNames.includes("open_expert_session") &&
+			mountedNames.includes("delegate_task"),
+		true,
+	);
+
+	// (F) ensureSessionNonBlank 遵循 DSH v4 1-based turn 契约 + snapshotEvents 幂等检查
+	const logA = [{ type: "model/selection", seq: 0, data: {} }];
+	const fakeSessionA = {
+		snapshotEvents: () => logA,
+		append: (type, data) => logA.push({ type, seq: logA.length, data }),
+	};
+	const nb1 = ensureSessionNonBlank({ session: fakeSessionA });
+	check("空白会话标记非空白时写入合法 1-based turn", nb1.marked === true && logA[1]?.type === "turn/start" && logA[1]?.data?.turn === 1 && logA[2]?.type === "turn/end" && logA[2]?.data?.turn === 1, true);
+	const nb2 = ensureSessionNonBlank({ session: fakeSessionA });
+	check("已有 turn/start 时幂等跳过，绝不重复追加", nb2.marked === false && nb2.alreadyNonBlank === true && logA.length === 3, true);
+	const nbUnknown = ensureSessionNonBlank({ session: { append() { throw new Error("should not append"); } } });
+	check("无法检查事件列表时拒绝盲目写入", nbUnknown.marked === false && nbUnknown.reason === "cannot-inspect-events", true);
+
+	taskStore.close();
 }
 
 if (failures.length > 0) {
